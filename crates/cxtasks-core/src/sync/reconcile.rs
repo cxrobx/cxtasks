@@ -67,6 +67,75 @@ impl ReconcileReport {
     }
 }
 
+/// How many times a reconcile retries when another connection writes to a
+/// synced table between the sweep and the pull's commit.
+///
+/// One concurrent write (the MCP adding a dependency, the runner claiming a
+/// session) settles on attempt 2. Four covers a short burst without looping
+/// forever against a busy writer — if all four see new writes, the pull holds
+/// back (`held_back = true`) and the next pass picks it up.
+const MAX_PULL_ATTEMPTS: usize = 4;
+
+fn data_version(conn: &Connection) -> Result<i64, AppError> {
+    Ok(conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+}
+
+/// Hash every synced table's visible columns straight from SQLite without
+/// allocating JSON values.
+///
+/// Used on the slow path when `PRAGMA data_version` reports another connection
+/// committed during the HTTP round trips: a host-local write (`run_events`
+/// streaming during a run, `tasks.reminded_at`) leaves this fingerprint
+/// unchanged so it does not starve pulls, while any write to a synced table
+/// changes it and aborts the stale snapshot apply.
+fn synced_fingerprint(conn: &Connection) -> Result<u64, AppError> {
+    use rusqlite::types::ValueRef;
+    use std::hash::{Hash, Hasher};
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for table in crate::sync::tables::synced_tables() {
+        table.hash(&mut h);
+        let skip: Vec<&str> = crate::sync::tables::skipped_columns(table).collect();
+        let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
+        let keep: Vec<usize> = stmt
+            .column_names()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, name)| !skip.contains(name))
+            .map(|(i, _)| i)
+            .collect();
+        keep.len().hash(&mut h);
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            for &i in &keep {
+                match row.get_ref(i)? {
+                    ValueRef::Null => 0u8.hash(&mut h),
+                    ValueRef::Integer(n) => {
+                        1u8.hash(&mut h);
+                        n.hash(&mut h);
+                    }
+                    ValueRef::Real(f) => {
+                        2u8.hash(&mut h);
+                        f.to_bits().hash(&mut h);
+                    }
+                    ValueRef::Text(bytes) => {
+                        3u8.hash(&mut h);
+                        bytes.len().hash(&mut h);
+                        bytes.hash(&mut h);
+                    }
+                    ValueRef::Blob(bytes) => {
+                        4u8.hash(&mut h);
+                        bytes.len().hash(&mut h);
+                        bytes.hash(&mut h);
+                    }
+                }
+            }
+            0xffu8.hash(&mut h);
+        }
+    }
+    Ok(h.finish())
+}
+
 /// Reconcile this database with its peer.
 pub fn reconcile(conn: &mut Connection, peer: &dyn Peer) -> Result<ReconcileReport, AppError> {
     if !state::enabled(conn) {
@@ -79,47 +148,85 @@ pub fn reconcile(conn: &mut Connection, peer: &dyn Peer) -> Result<ReconcileRepo
     }
     let mut report = ReconcileReport::default();
 
-    // 1. Sweep, so changes that bypassed the verb table — the MCP's, the
-    //    runner's — become intents before anything is sent.
-    {
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        report.swept = sweep::run(&tx)?;
-        tx.commit()?;
-    }
+    let mut pulled_and_committed = false;
+    for _attempt in 0..MAX_PULL_ATTEMPTS {
+        // 1. Sweep, so changes that bypassed the verb table — the MCP's, the
+        //    runner's — become intents before anything is sent.
+        //    Capture `PRAGMA data_version` and a fingerprint of synced state
+        //    under the same write lock so step 3 can tell whether another
+        //    connection mutated a synced table while the HTTP calls were in
+        //    flight (closing invariant 32's between-sweep-and-pull window).
+        let (version_after_sweep, fp_after_sweep) = {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            report.swept += sweep::run(&tx)?;
+            let version = data_version(&tx)?;
+            let fp = synced_fingerprint(&tx)?;
+            tx.commit()?;
+            (version, fp)
+        };
 
-    // 2. Push, oldest first.
-    let pending = outbox::pending(conn, PUSH_BATCH)?;
-    if !pending.is_empty() {
-        let result = peer.push(&pending)?;
-        outbox::clear(conn, &result.accepted)?;
-        report.pushed = result.accepted.len();
-        report.failed = result.failed;
-        if let Some(highest) = result.accepted.iter().max() {
-            state::set_pushed_through(conn, *highest)?;
+        // 2. Push, oldest first.
+        let pending = outbox::pending(conn, PUSH_BATCH)?;
+        if !pending.is_empty() {
+            let result = peer.push(&pending)?;
+            outbox::clear(conn, &result.accepted)?;
+            report.pushed += result.accepted.len();
+            report.failed = result.failed;
+            if let Some(highest) = result.accepted.iter().max() {
+                state::set_pushed_through(conn, *highest)?;
+            }
         }
+
+        // 3. Pull — but only when nothing is left behind.
+        //
+        // `outbox::count` rather than `report.failed.is_empty()`: the peer stops at
+        // its first failure, so everything after it is still queued and equally
+        // un-represented upstream. Asking the outbox covers both, and covers a
+        // batch that was merely larger than PUSH_BATCH.
+        if outbox::count(conn)? > 0 {
+            report.held_back = true;
+            return Ok(report);
+        }
+
+        let snapshot = peer.snapshot()?;
+
+        // 3a. Apply atomically — only if no other connection wrote a synced row
+        //     or queued an outbox verb while push/snapshot were in flight.
+        //     Fast path: unchanged `data_version` proves no other connection
+        //     committed anything, so we skip hashing. Slow path: re-hash synced
+        //     tables so host-local writes (`run_events`, `reminded_at`) don't
+        //     cause needless retries, while a synced write aborts this stale
+        //     apply and loops back to sweep + push it.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let outbox_grew = outbox::count(&tx)? > 0;
+        let synced_moved = outbox_grew
+            || (data_version(&tx)? != version_after_sweep
+                && synced_fingerprint(&tx)? != fp_after_sweep);
+        if synced_moved {
+            drop(tx);
+            continue;
+        }
+
+        report.pulled = crate::sync::apply::apply_snapshot_in_tx(&tx, &snapshot)?;
+        // What just arrived is the peer's, not ours — see `adopt_digests`.
+        // Runs inside the same write lock as the apply so a local write to a
+        // Whole-swept table right after commit can never be absorbed into the
+        // peer's digest.
+        sweep::adopt_digests(&tx)?;
+        crate::db::meta::set(
+            &tx,
+            state::KEY_LAST_PULL_AT,
+            &crate::recurrence::to_iso(chrono::Utc::now()),
+        )?;
+        tx.commit()?;
+        pulled_and_committed = true;
+        break;
     }
 
-    // 3. Pull — but only when nothing is left behind.
-    //
-    // `outbox::count` rather than `report.failed.is_empty()`: the peer stops at
-    // its first failure, so everything after it is still queued and equally
-    // un-represented upstream. Asking the outbox covers both, and covers a
-    // batch that was merely larger than PUSH_BATCH.
-    let still_queued = outbox::count(conn)?;
-    if still_queued > 0 {
+    if !pulled_and_committed {
         report.held_back = true;
         return Ok(report);
     }
-
-    let snapshot = peer.snapshot()?;
-    report.pulled = crate::sync::apply::apply_snapshot(conn, &snapshot)?;
-    // What just arrived is the peer's, not ours — see `adopt_digests`.
-    sweep::adopt_digests(conn)?;
-    crate::db::meta::set(
-        conn,
-        state::KEY_LAST_PULL_AT,
-        &crate::recurrence::to_iso(chrono::Utc::now()),
-    )?;
 
     // 3b. Attachment bytes, AFTER the rows — see `sync::blobs`. The peer only
     //     accepts bytes for a row it already holds, so this has to follow both
@@ -730,5 +837,367 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tasks WHERE title = 'filed by the mcp'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(landed, 1, "the sweep is what makes the MCP's writes travel");
+    }
+
+    /// A file-backed database in its own temp directory, so two real SQLite
+    /// connections can race against each other the way `cxtasks-mcp`, the app,
+    /// and `cxtasks-runner` do in production.
+    struct TempDb {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    impl TempDb {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("cxtasks-reconcile-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("cxtasks.db");
+            Self { dir, path }
+        }
+
+        fn open(&self) -> Connection {
+            let conn = Connection::open(&self.path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            crate::db::schema::initialize(&conn).unwrap();
+            conn
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A `TwinPeer` that invokes a caller-supplied hook during `snapshot()` or
+    /// `push()` — modelling another process writing to the local SQLite file
+    /// while an HTTP round trip is in flight.
+    struct RacingPeer {
+        inner: TwinPeer,
+        snapshots: RefCell<usize>,
+        on_snapshot: RefCell<Option<Box<dyn FnMut(usize)>>>,
+        on_push: RefCell<Option<Box<dyn FnMut(usize)>>>,
+    }
+
+    impl RacingPeer {
+        fn new() -> Self {
+            Self {
+                inner: TwinPeer::new(),
+                snapshots: RefCell::new(0),
+                on_snapshot: RefCell::new(None),
+                on_push: RefCell::new(None),
+            }
+        }
+    }
+
+    impl Peer for RacingPeer {
+        fn info(&self) -> Result<PeerInfo, AppError> {
+            self.inner.info()
+        }
+        fn seed(&self, snap: &Snapshot, from: &str) -> Result<(), AppError> {
+            self.inner.seed(snap, from)
+        }
+        fn request_lease(&self, host: &str, size: i64) -> Result<leases::Lease, AppError> {
+            self.inner.request_lease(host, size)
+        }
+        fn snapshot(&self) -> Result<Snapshot, AppError> {
+            let n = {
+                let mut count = self.snapshots.borrow_mut();
+                *count += 1;
+                *count
+            };
+            let snap = self.inner.snapshot()?;
+            if let Some(hook) = self.on_snapshot.borrow_mut().as_mut() {
+                hook(n);
+            }
+            Ok(snap)
+        }
+        fn push(&self, intents: &[Intent]) -> Result<PushResult, AppError> {
+            let res = self.inner.push(intents)?;
+            let n = *self.inner.pushes.borrow();
+            if let Some(hook) = self.on_push.borrow_mut().as_mut() {
+                hook(n);
+            }
+            Ok(res)
+        }
+        fn wanted_blobs(&self) -> Result<Vec<String>, AppError> {
+            self.inner.wanted_blobs()
+        }
+        fn get_blob(&self, stored_name: &str) -> Result<Vec<u8>, AppError> {
+            self.inner.get_blob(stored_name)
+        }
+        fn put_blob(&self, stored_name: &str, bytes: &[u8]) -> Result<(), AppError> {
+            self.inner.put_blob(stored_name, bytes)
+        }
+    }
+
+    /// **Invariant 32's same-second window, reproduced end to end.**
+    ///
+    /// A dependency added on another connection (e.g. `cxtasks-mcp`) while a
+    /// reconcile is fetching the hub's snapshot used to be deleted by
+    /// `delete_absent` as soon as that stale snapshot applied. It must now
+    /// survive locally and be swept + pushed on the retry.
+    #[test]
+    fn a_dependency_added_during_a_pull_survives_and_reaches_the_peer() {
+        let tmp = TempDb::new();
+        let mut conn = tmp.open();
+        crate::sync::state::set_enabled(&conn, true).unwrap();
+        let peer = RacingPeer::new();
+
+        let a = tasks::create(&conn, &NewTask { title: "task A".into(), ..Default::default() }).unwrap();
+        let b = tasks::create(&conn, &NewTask { title: "task B".into(), ..Default::default() }).unwrap();
+        reconcile(&mut conn, &peer).unwrap();
+        *peer.snapshots.borrow_mut() = 0;
+
+        let path = tmp.path.clone();
+        let (a_id, b_id) = (a.id.clone(), b.id.clone());
+        *peer.on_snapshot.borrow_mut() = Some(Box::new(move |n| {
+            if n == 1 {
+                let other = Connection::open(&path).unwrap();
+                other.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+                crate::db::deps::add(&other, &a_id, &b_id).unwrap();
+            }
+        }));
+
+        let report = reconcile(&mut conn, &peer).unwrap();
+        assert!(!report.held_back, "should settle on attempt 2, got {report:?}");
+        assert_eq!(*peer.snapshots.borrow(), 2, "stale snapshot must be discarded and retried");
+
+        for (who, db) in [("local", &conn), ("peer", &*peer.inner.db.borrow())] {
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM task_deps WHERE task_id = ?1 AND blocked_by_id = ?2",
+                    [&a.id, &b.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "{who}: dependency added during pull must survive");
+        }
+    }
+
+    /// A local edit committed during `peer.push()` (not only `peer.snapshot()`)
+    /// must also be caught and re-swept rather than overwritten by the pull.
+    #[test]
+    fn a_local_edit_during_a_push_survives_and_reaches_the_peer() {
+        let tmp = TempDb::new();
+        let mut conn = tmp.open();
+        crate::sync::state::set_enabled(&conn, true).unwrap();
+        let peer = RacingPeer::new();
+
+        let t = tasks::create(&conn, &NewTask { title: "v1".into(), ..Default::default() }).unwrap();
+        reconcile(&mut conn, &peer).unwrap();
+        // Trigger a push on the next reconcile so `on_push` fires.
+        tasks::create(&conn, &NewTask { title: "trigger push".into(), ..Default::default() }).unwrap();
+
+        let path = tmp.path.clone();
+        let tid = t.id.clone();
+        let mut edited = false;
+        *peer.on_push.borrow_mut() = Some(Box::new(move |_| {
+            if !edited {
+                edited = true;
+                let other = Connection::open(&path).unwrap();
+                other.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+                tasks::update(
+                    &other,
+                    &tid,
+                    &tasks::TaskPatch { title: Some("v2".into()), ..Default::default() },
+                )
+                .unwrap();
+            }
+        }));
+
+        let report = reconcile(&mut conn, &peer).unwrap();
+        assert!(!report.held_back);
+
+        for (who, db) in [("local", &conn), ("peer", &*peer.inner.db.borrow())] {
+            let title: String = db
+                .query_row("SELECT title FROM tasks WHERE id = ?1", [&t.id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(title, "v2", "{who}: edit made during push must not be reverted");
+        }
+    }
+
+    /// A deletion recorded via `dispatch_synced` during `peer.snapshot()` must
+    /// not be resurrected by applying the stale snapshot on top of the new
+    /// outbox entry.
+    #[test]
+    fn a_deletion_during_a_pull_survives_and_reaches_the_peer() {
+        let tmp = TempDb::new();
+        let mut conn = tmp.open();
+        crate::sync::state::set_enabled(&conn, true).unwrap();
+        let peer = RacingPeer::new();
+
+        let a = tasks::create(&conn, &NewTask { title: "A".into(), ..Default::default() }).unwrap();
+        let b = tasks::create(&conn, &NewTask { title: "B".into(), ..Default::default() }).unwrap();
+        crate::db::deps::add(&conn, &a.id, &b.id).unwrap();
+        reconcile(&mut conn, &peer).unwrap();
+        *peer.snapshots.borrow_mut() = 0;
+
+        let path = tmp.path.clone();
+        let (a_id, b_id) = (a.id.clone(), b.id.clone());
+        *peer.on_snapshot.borrow_mut() = Some(Box::new(move |n| {
+            if n == 1 {
+                let mut other = Connection::open(&path).unwrap();
+                other.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+                crate::api::dispatch_synced(
+                    &mut other,
+                    "remove_dependency",
+                    &serde_json::json!({ "task_id": a_id, "blocked_by_id": b_id }),
+                )
+                .unwrap();
+            }
+        }));
+
+        let report = reconcile(&mut conn, &peer).unwrap();
+        assert!(!report.held_back);
+        assert_eq!(*peer.snapshots.borrow(), 2);
+
+        for (who, db) in [("local", &conn), ("peer", &*peer.inner.db.borrow())] {
+            let count: i64 = db
+                .query_row("SELECT COUNT(*) FROM task_deps", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{who}: deletion during pull must not be undone");
+        }
+    }
+
+    /// A write to a `Whole`-swept table (`task_tags`) during `peer.snapshot()`
+    /// survives and travels on the retry.
+    #[test]
+    fn a_tag_attached_during_a_pull_survives_and_reaches_the_peer() {
+        let tmp = TempDb::new();
+        let mut conn = tmp.open();
+        crate::sync::state::set_enabled(&conn, true).unwrap();
+        let peer = RacingPeer::new();
+
+        let t = tasks::create(&conn, &NewTask { title: "tag me".into(), ..Default::default() }).unwrap();
+        reconcile(&mut conn, &peer).unwrap();
+        *peer.snapshots.borrow_mut() = 0;
+
+        let path = tmp.path.clone();
+        let tid = t.id.clone();
+        *peer.on_snapshot.borrow_mut() = Some(Box::new(move |n| {
+            if n == 1 {
+                let other = Connection::open(&path).unwrap();
+                other.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+                crate::db::tags::attach(&other, &tid, "concurrent").unwrap();
+            }
+        }));
+
+        let report = reconcile(&mut conn, &peer).unwrap();
+        assert!(!report.held_back);
+        assert_eq!(*peer.snapshots.borrow(), 2);
+
+        for (who, db) in [("local", &conn), ("peer", &*peer.inner.db.borrow())] {
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM task_tags tt JOIN tags g ON g.id = tt.tag_id \
+                      WHERE tt.task_id = ?1 AND g.name = 'concurrent'",
+                    [&t.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "{who}: tag attached during pull must survive");
+        }
+    }
+
+    /// Host-local writes (`run_events` streaming from a live background run, or
+    /// `tasks.reminded_at`) bump SQLite's `data_version` without touching any
+    /// synced data. The fingerprint distinguishes them so a streaming run does
+    /// not starve or repeatedly retry pulls.
+    #[test]
+    fn a_host_local_write_during_a_pull_does_not_retry_the_pull() {
+        let tmp = TempDb::new();
+        let mut conn = tmp.open();
+        crate::sync::state::set_enabled(&conn, true).unwrap();
+        let peer = RacingPeer::new();
+
+        let t = tasks::create(&conn, &NewTask { title: "streaming".into(), ..Default::default() }).unwrap();
+        let run = crate::db::runs::start(
+            &conn,
+            &t.id,
+            "background",
+            None,
+            crate::executor::BackgroundExecutor::Claude,
+            crate::intent::BackgroundIntent::Work,
+            None,
+        )
+        .unwrap();
+        reconcile(&mut conn, &peer).unwrap();
+        *peer.snapshots.borrow_mut() = 0;
+
+        let v_before = data_version(&conn).unwrap();
+        let path = tmp.path.clone();
+        let (tid, rid) = (t.id.clone(), run.id.clone());
+        *peer.on_snapshot.borrow_mut() = Some(Box::new(move |n| {
+            if n == 1 {
+                let other = Connection::open(&path).unwrap();
+                other.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+                other
+                    .execute(
+                        "INSERT INTO run_events (run_id, seq, kind, phase, summary) VALUES (?1, 1, 'tool', 'start', 'Read foo.rs')",
+                        [&rid],
+                    )
+                    .unwrap();
+                other
+                    .execute(
+                        "UPDATE tasks SET reminded_at = '2026-12-01 00:00:00' WHERE id = ?1",
+                        [&tid],
+                    )
+                    .unwrap();
+            }
+        }));
+
+        let report = reconcile(&mut conn, &peer).unwrap();
+        assert!(!report.held_back);
+        assert_ne!(
+            data_version(&conn).unwrap(),
+            v_before,
+            "the concurrent host-local write must have bumped data_version"
+        );
+        assert_eq!(
+            *peer.snapshots.borrow(),
+            1,
+            "host-local noise must not trigger a retry"
+        );
+    }
+
+    /// If another process mutates synced state on every single attempt, the
+    /// reconcile stops after `MAX_PULL_ATTEMPTS` and holds back the pull rather
+    /// than looping forever or clobbering local work.
+    #[test]
+    fn a_nonstop_writer_holds_back_the_pull_instead_of_clobbering_local_work() {
+        let tmp = TempDb::new();
+        let mut conn = tmp.open();
+        crate::sync::state::set_enabled(&conn, true).unwrap();
+        let peer = RacingPeer::new();
+
+        let main = tasks::create(&conn, &NewTask { title: "main".into(), ..Default::default() }).unwrap();
+        let mut blockers = Vec::new();
+        for i in 0..MAX_PULL_ATTEMPTS {
+            blockers.push(
+                tasks::create(&conn, &NewTask { title: format!("b{i}"), ..Default::default() }).unwrap().id,
+            );
+        }
+        reconcile(&mut conn, &peer).unwrap();
+        *peer.snapshots.borrow_mut() = 0;
+
+        let path = tmp.path.clone();
+        let main_id = main.id.clone();
+        let blocker_ids = blockers.clone();
+        *peer.on_snapshot.borrow_mut() = Some(Box::new(move |n| {
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            crate::db::deps::add(&other, &main_id, &blocker_ids[n - 1]).unwrap();
+        }));
+
+        let report = reconcile(&mut conn, &peer).unwrap();
+        assert!(report.held_back, "must hold back after {MAX_PULL_ATTEMPTS} racing attempts");
+        assert_eq!(*peer.snapshots.borrow(), MAX_PULL_ATTEMPTS);
+
+        // Every locally inserted dependency must still be present locally.
+        let local_deps: i64 = conn
+            .query_row("SELECT COUNT(*) FROM task_deps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(local_deps as usize, MAX_PULL_ATTEMPTS);
     }
 }

@@ -410,9 +410,9 @@ rejected list is the expensive half: field-level merge, an oplog table,
 know why they were ruled out.
 
 **Every phase is now built.** Phase 3 (a second executor host) and Phase 4
-(repo-less runs) landed 2026-08-21; the NAS executor is packaged and
-deliberately **not started** — `deploy/nas/runner/deploy.sh` loads the image
-and `--start` is a separate decision. Phase 5's second release (agent
+(repo-less runs) landed 2026-08-21; the NAS executor (`cxtasks-runner`) runs on
+the NAS with `takes_unassigned = 0` and `restart: "no"` — `deploy/nas/runner/deploy.sh`
+loads the image and `--start` brings it up. Phase 5's second release (agent
 tripwires, `agent:<condition>`) landed 2026-09-02 with no schema change.
 
 Historically: Phase 2 (sync) is built, deployed

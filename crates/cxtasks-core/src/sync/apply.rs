@@ -232,19 +232,41 @@ pub fn apply_snapshot(conn: &mut Connection, snap: &Snapshot) -> Result<ApplySta
             crate::db::schema::CURRENT_VERSION
         )));
     }
-    let mut stats = ApplyStats::default();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    defer_foreign_keys(&tx)?;
+    let stats = apply_snapshot_in_tx(&tx, snap)?;
+    tx.commit()?;
+    Ok(stats)
+}
+
+/// Apply `snap` inside a `BEGIN IMMEDIATE` transaction the caller already owns.
+///
+/// Used by [`crate::sync::reconcile::reconcile`] so the concurrency check
+/// (`PRAGMA data_version` / synced-table fingerprint), the apply, and
+/// `sweep::adopt_digests` all commit under one write lock.
+pub(crate) fn apply_snapshot_in_tx(
+    tx: &Connection,
+    snap: &Snapshot,
+) -> Result<ApplyStats, AppError> {
+    if snap.schema_version != crate::db::schema::CURRENT_VERSION {
+        return Err(AppError::Validation(format!(
+            "snapshot is schema v{} and this build is v{} — refusing to apply it. \
+             Columns would silently not travel, which whole-row sync cannot detect on its own.",
+            snap.schema_version,
+            crate::db::schema::CURRENT_VERSION
+        )));
+    }
+    let mut stats = ApplyStats::default();
+    defer_foreign_keys(tx)?;
 
     let order: Vec<&str> = tables::synced_tables().collect();
     for table in &order {
         if let Some(data) = snap.tables.get(*table) {
-            stats.inserted_or_updated += upsert(&tx, table, data)?;
+            stats.inserted_or_updated += upsert(tx, table, data)?;
         }
     }
     for table in order.iter().rev() {
         if let Some(data) = snap.tables.get(*table) {
-            stats.deleted += delete_absent(&tx, table, data)?;
+            stats.deleted += delete_absent(tx, table, data)?;
         }
     }
 
@@ -252,11 +274,10 @@ pub fn apply_snapshot(conn: &mut Connection, snap: &Snapshot) -> Result<ApplySta
     // might describe.
     for (key, value) in &snap.meta {
         if tables::meta_key_travels(key) {
-            crate::db::meta::set(&tx, key, value)?;
+            crate::db::meta::set(tx, key, value)?;
         }
     }
 
-    tx.commit()?;
     Ok(stats)
 }
 

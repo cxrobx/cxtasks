@@ -99,7 +99,7 @@ ENV CXTASKS_HOST_PRIORITY=100
 # and a read-only exploration's entire deliverable is a written brief. A weaker
 # model produces a confidently wrong one, which costs more to discover than the
 # run saved.
-ENV CXTASKS_BG_MODEL=claude-sonnet-5
+ENV CXTASKS_BG_MODEL=claude-sonnet-5-5
 
 # 1536, against a 2 GiB container limit. Node's default heap is a fraction of
 # HOST memory, which in a container means it happily grows past the cgroup limit

@@ -1213,8 +1213,17 @@ invariant 31 a repeat run would also commit twice.
 - The same second goes to the arrival, because stamps have no finer resolution.
 - It trusts the machines' clocks. All three use network time, and a skew of a few
   seconds could only drop an edit made within those seconds of another machine's.
-- Still open: a pull overwrites a local write made in the moment between that
-  host's sweep and its pull. That window is about a second.
+- Closed (2026-12-01): a local write made between a host's sweep and its pull
+  used to be overwritten or deleted when the stale snapshot applied. `reconcile`
+  now captures `PRAGMA data_version` and a fingerprint of the synced tables
+  inside the sweep's `BEGIN IMMEDIATE` transaction, then re-checks both (plus
+  `sync_outbox`) inside the pull's `BEGIN IMMEDIATE` transaction before applying.
+  Host-local writes (`run_events`, `tasks.reminded_at`) leave the fingerprint
+  unchanged so a streaming run does not starve pulls; any synced write aborts
+  the stale apply and retries sweep → push → pull (up to 4 attempts, holding
+  back if a writer never pauses). `sweep::adopt_digests` also runs inside the
+  pull's write lock so a concurrent write to a `Whole`-swept table can never be
+  absorbed into the peer's baseline digest.
 
 ### Invariant 23 — attachment BYTES are canonical on the peer (v22)
 
