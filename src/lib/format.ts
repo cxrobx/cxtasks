@@ -243,7 +243,10 @@ export function isTripwireArmed(
     task.tripwire !== null &&
     task.tripwire_state === "armed" &&
     !task.tripwire_health_warning &&
-    !isClosed(task.status)
+    !isClosed(task.status) &&
+    // Work that has started is past the check's "not yet": a run watch's
+    // result stays visible while its tripwire watches for the next event.
+    !["in_progress", "queued", "in_review"].includes(task.status)
   );
 }
 
@@ -255,7 +258,10 @@ export function isTripwireArmed(
 export function isMonitor(
   task: Pick<Task, "tripwire" | "tripwire_on_trip">,
 ): boolean {
-  return task.tripwire !== null && task.tripwire_on_trip === "monitor";
+  return (
+    task.tripwire !== null &&
+    (task.tripwire_on_trip === "monitor" || task.tripwire_on_trip === "run")
+  );
 }
 
 /**
@@ -353,7 +359,8 @@ export function describeTripwire(
   now = new Date(),
 ): string {
   const parts: string[] = [`Tripwire ${task.tripwire ?? ""} · ${formatCadence(task.tripwire_every_minutes)}`];
-  if (isMonitor(task)) parts.push("monitor: completing it re-arms it");
+  if (task.tripwire_on_trip === "run") parts.push("run watch: each trip runs this task");
+  else if (isMonitor(task)) parts.push("monitor: completing it re-arms it");
   if (runtime?.checked_at) {
     const outcome = tripwireOutcomeLabel(task, runtime.last_outcome);
     const note = runtime.last_note?.trim() ? ` — ${runtime.last_note.trim()}` : "";

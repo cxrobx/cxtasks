@@ -246,19 +246,22 @@ export function TripwireField({
                     onValueChange={(v) =>
                       void patch(task.id, {
                         tripwire_on_trip:
-                          v === "complete" || v === "monitor" ? v : null,
+                          v === "complete" || v === "monitor" || v === "run" ? v : null,
                       })
                     }
                     options={[
                       { value: "surface", label: "Surface it" },
                       { value: "complete", label: "Complete it" },
                       { value: "monitor", label: "Monitor (repeat)" },
+                      { value: "run", label: "Run it (repeat)" },
                     ]}
                     aria-label="Tripwire on trip"
                   />
                   <p className="text-[11px] leading-snug text-content-faint">
                     {task.tripwire_on_trip === "complete"
                       ? "Marks it done at once and releases anything blocked by it — nobody reads the evidence first."
+                      : task.tripwire_on_trip === "run"
+                        ? "Each trip runs this task in the background. A good run re-arms the check, or retires it when the run says the watch is finished; a failed run waits for you."
                       : monitor
                         ? "A standing check. It comes back every time the check fails; completing it means handled and re-arms it. Archive it to stop."
                         : "Back on the board with the evidence, for you to read."}

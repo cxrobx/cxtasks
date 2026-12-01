@@ -227,7 +227,7 @@ pub struct FileTaskParams {
     )]
     pub tripwire_check_every: Option<String>,
     #[schemars(
-        description = "What a trip does: 'surface' (default) puts the task back on the board with the evidence for a human to read; 'complete' ALSO marks it done at once so anything blocked_by it is released — which means nobody reads the evidence first. Use 'complete' only for a pure gate task whose whole job is to wait for the condition. 'monitor' makes it a STANDING check that fires every time something breaks (a weekly audit, a budget watch): it surfaces like 'surface', but completing the task means 'handled' — the tripwire re-arms and is checked again on the runner's next tick, it keeps being checked while the task is done, and a trip reopens it. Archive the task (or clear the tripwire) to retire a monitor. A TRIPPED monitor keeps being checked and clears itself when its check comes back false (a STATE check: disk, version, service). Tag it 'sticky' for an EVENT check (a new email, a nightly report) whose next check is false merely because nothing new happened — a sticky monitor stays tripped until completed. A monitor can't also have a recurrence."
+        description = "What a trip does: 'surface' (default) puts the task back on the board with the evidence for a human to read; 'complete' ALSO marks it done at once so anything blocked_by it is released — which means nobody reads the evidence first. Use 'complete' only for a pure gate task whose whole job is to wait for the condition. 'monitor' makes it a STANDING check that fires every time something breaks (a weekly audit, a budget watch): it surfaces like 'surface', but completing the task means 'handled' — the tripwire re-arms and is checked again on the runner's next tick, it keeps being checked while the task is done, and a trip reopens it. Archive the task (or clear the tripwire) to retire a monitor. A TRIPPED monitor keeps being checked and clears itself when its check comes back false (a STATE check: disk, version, service). Tag it 'sticky' for an EVENT check (a new email, a nightly report) whose next check is false merely because nothing new happened — a sticky monitor stays tripped until completed. A monitor can't also have a recurrence. 'run' is a standing check that does the work itself: each trip QUEUES this task for a background run with the evidence in its log (needs repo_path and bg_allowed). The script gets CXTASKS_SINCE (start of the last successful run) so it can report only new events. A successful run re-arms the check, or retires it when its result says watch finished; a failed run leaves it tripped for a human. Use it instead of a gate task plus a copy of the work per event."
     )]
     pub tripwire_on_trip: Option<String>,
 }
@@ -474,7 +474,7 @@ pub struct UpdateTaskParams {
     )]
     pub tripwire_check_every: Option<String>,
     #[schemars(
-        description = "'surface' (default), 'complete' — a trip also completes the task and releases what it blocks, unread — or 'monitor': a standing check. Completing a monitor means 'handled': it re-arms and is re-checked on the runner's next tick, it keeps being checked while done, and a trip reopens it. Archive it to retire it. A TRIPPED monitor keeps being checked and clears itself when its check comes back false (a STATE check: disk, version, service). Tag it 'sticky' for an EVENT check (a new email, a nightly report) whose next check is false merely because nothing new happened — a sticky monitor stays tripped until completed."
+        description = "'surface' (default), 'complete' — a trip also completes the task and releases what it blocks, unread — or 'monitor': a standing check. Completing a monitor means 'handled': it re-arms and is re-checked on the runner's next tick, it keeps being checked while done, and a trip reopens it. Archive it to retire it. A TRIPPED monitor keeps being checked and clears itself when its check comes back false (a STATE check: disk, version, service). Tag it 'sticky' for an EVENT check (a new email, a nightly report) whose next check is false merely because nothing new happened — a sticky monitor stays tripped until completed. 'run': a standing check whose trip queues THIS task for a background run (needs repo_path and bg_allowed); a successful run re-arms or retires the check from its own report."
     )]
     pub tripwire_on_trip: Option<String>,
     #[schemars(
@@ -1523,6 +1523,12 @@ fn format_tripwire(
         == crate::tripwire::OnTrip::Complete
     {
         s.push_str("              on trip:    completes the task (releases anything blocked by it)\n");
+    }
+    if t.is_run_watch() {
+        s.push_str(
+            "              on trip:    runs this task in the background; a successful run re-arms \
+             the check, or retires it when the run reports watch finished\n",
+        );
     }
     if monitor {
         s.push_str(

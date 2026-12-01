@@ -621,10 +621,38 @@ pub enum OnTrip {
     /// standing check that also interprets is a second axis and would need a
     /// column.
     Interpret,
+    /// A STANDING check whose trip starts the work itself: the task is queued
+    /// for a background run with the evidence in its log, instead of waiting
+    /// for a person or a gate task to release a copy. One task does what a
+    /// gate plus a fresh copy of the work used to do on every event.
+    ///
+    /// Standing like [`Self::Monitor`] (done does not stop it, archiving does,
+    /// it can't recur), with three differences:
+    ///
+    /// * A trip QUEUES the task when it is background-runnable and the
+    ///   evidence is not the same as the trip the last successful run handled;
+    ///   otherwise it surfaces and says why (`db::tripwires::record`).
+    /// * A tripped watch is never re-checked, like a sticky monitor: the run
+    ///   is what clears it. A run that succeeds re-arms the check
+    ///   (`"watch":"continue"`) or retires it (`"watch":"finished"`); a run
+    ///   that fails leaves it tripped under the run's hold, so a broken run
+    ///   cannot loop. Completing the task by hand re-arms it, as for a monitor.
+    /// * The script sees `CXTASKS_SINCE`, the start of the last successful run,
+    ///   so it reports only what arrived after the work last caught up.
+    ///
+    /// An older build reads it as `Surface`: it trips and waits for a person.
+    Run,
 }
 
 impl OnTrip {
-    pub const ALL: [OnTrip; 4] = [Self::Surface, Self::Complete, Self::Monitor, Self::Interpret];
+    pub const ALL: [OnTrip; 5] =
+        [Self::Surface, Self::Complete, Self::Monitor, Self::Interpret, Self::Run];
+
+    /// A check that outlives the work: done does not stop it, completing the
+    /// task re-arms it, and it can't also recur. Monitor and Run.
+    pub fn is_standing(self) -> bool {
+        matches!(self, Self::Monitor | Self::Run)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -632,6 +660,7 @@ impl OnTrip {
             Self::Complete => "complete",
             Self::Monitor => "monitor",
             Self::Interpret => "interpret",
+            Self::Run => "run",
         }
     }
 
@@ -641,9 +670,10 @@ impl OnTrip {
             "complete" => Ok(Self::Complete),
             "monitor" => Ok(Self::Monitor),
             "interpret" => Ok(Self::Interpret),
+            "run" => Ok(Self::Run),
             other => Err(format!(
-                "unknown tripwire_on_trip '{other}' (expected surface, complete, monitor or \
-                 interpret)"
+                "unknown tripwire_on_trip '{other}' (expected surface, complete, monitor, \
+                 interpret or run)"
             )),
         }
     }

@@ -1090,9 +1090,34 @@ lane's worker starts one `claude -p` with intent `interpret`
 empty app-owned scratch dir, with **zero tools** (not even `Read`), so there
 is no workspace for it to be bounded by; 2 turns, 1M tokens, 5 minutes
 (`tripwire::INTERPRET_*`). The Mac still refuses repo-less WORK at every tier.
-It is one of four `OnTrip` values, so it can't also be a monitor. Every
+It is one of five `OnTrip` values, so it can't also be a monitor. Every
 refusal to interpret is a log line only, because the evidence is already on
 the task as a comment.
+
+**A run watch's trip starts its own work, and its run decides what happens
+to the check.** `tripwire_on_trip = 'run'` (no migration; an older build reads
+it as `surface`) is a standing check like a monitor (`OnTrip::is_standing`,
+`Task::is_monitor`, `MONITOR_SQL` all include it) for an EVENT stream where
+each event needs the same work: replies to a batch of emails, say. It replaces
+a gate plus a fresh copy of the work task per event. Its lifecycle:
+
+| Moment | What happens |
+|---|---|
+| Set | Refused unless the task has a `repo_path` and `bg_allowed` (`refuse_unrunnable_watch`, create and update). |
+| Check | The script also gets `CXTASKS_SINCE`: the start of the last background WORK run that ended `ready_for_review`/`succeeded` (`tripwires::watch_since`, derived from `task_runs`, unset before the first). It reports only events after that. |
+| Trip | Evidence comment as always, then `status = queued` in the same transaction. Not queued, with a "Run not started: …" comment naming why, when the task is held, a decision, not runnable, or the evidence equals the trip the last successful run handled (a script ignoring `CXTASKS_SINCE` would otherwise loop). A done watch is queued straight from done. |
+| While tripped | Never re-checked (unlike a non-sticky monitor): the run clears it. |
+| Run succeeds | `in_review` as for any run, and `runner::settle_watch` reads `"watch"` off the `CXTASKS_RESULT` line: `continue` (or absent, or unreadable) re-arms the check; `finished` clears the spec with a "Watch finished" comment, so completing the task closes it for good. |
+| Run fails | The usual hold; the check stays tripped, so a broken run cannot start another. Completing the task re-arms it, as for a monitor. Archive (or `archive_at`) retires it. |
+
+An armed tripwire HOLDS a task only while its work has not started:
+`TRIPWIRE_ARMED` and `NOT_DEFERRED` exclude `in_progress`/`queued`/`in_review`
+(the app's `isTripwireArmed` and the iPhone's match). Without that, a re-armed
+watch would hide the result it just asked a person to review.
+
+Run watches are pinned by `db::tripwires::tests` (`a_run_watch_*`,
+`watch_since_*`, the same/new-evidence pair), `runner::tests` (`a_watch_run_*`,
+the prompt's WATCH block) and `runner::tripwire::tests` (`CXTASKS_SINCE`).
 
 Pinned by `db::tripwires::tests` (the CAS pair, discard on a changed spec, the
 request-retention rule, the thresholds, the trip transaction releasing a

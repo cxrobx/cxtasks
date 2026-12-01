@@ -2084,6 +2084,52 @@ fn after_run_patch(
     })
 }
 
+/// A run watch's run succeeded: re-arm its tripwire so the next event is
+/// noticed while the result waits for review, or retire it when the run says
+/// nothing is left to watch. A run that did NOT succeed never reaches here, so
+/// its tripwire stays tripped under the run's hold — no re-check, no second
+/// run on the same event — until a person completes the task, which re-arms
+/// it the way it re-arms a monitor.
+///
+/// Read off the row as it is now, not the task the run started with: a watch
+/// whose tripwire was changed or removed mid-run belongs to whoever did that.
+fn settle_watch(conn: &Connection, task: &Task, outcome: &RunOutcome) -> Result<(), AppError> {
+    if task.bg_intent != crate::intent::BackgroundIntent::Work {
+        return Ok(());
+    }
+    let Some(now) = db::tasks::get(conn, &task.id)? else { return Ok(()) };
+    if !now.is_run_watch() || now.tripwire != task.tripwire {
+        return Ok(());
+    }
+    let spec = now.tripwire.clone().unwrap_or_default();
+    match completion::watch(outcome.result_text.as_deref().unwrap_or("")) {
+        completion::Watch::Continue => {
+            db::tasks::update(
+                conn,
+                &task.id,
+                &db::tasks::TaskPatch { tripwire_state: Some("armed".into()), ..Default::default() },
+            )?;
+        }
+        completion::Watch::Finished => {
+            db::tasks::update(
+                conn,
+                &task.id,
+                &db::tasks::TaskPatch { tripwire: Some(None), ..Default::default() },
+            )?;
+            db::comments::add(
+                conn,
+                &task.id,
+                db::comments::AUTHOR_RUNNER,
+                &format!(
+                    "Watch finished: the run reported nothing left to watch, so `{spec}` is \
+                     retired. Completing this task now closes it for good."
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Record a finished run and request review, or hold unfinished work with its reason.
 ///
 /// The task never goes to `done` on its own: an unattended agent's own
@@ -2191,7 +2237,11 @@ fn finish_run_with_conn(
         outcome.stop_detail.as_deref(),
     ) {
         Some(patch) => {
+            let reviewing = patch.status.as_deref() == Some("in_review");
             db::tasks::update(conn, &task.id, &patch)?;
+            if reviewing {
+                settle_watch(conn, task, outcome)?;
+            }
         }
         None => log::info!(
             "runner: leaving task {} at status {:?} — it changed while the run was in flight",

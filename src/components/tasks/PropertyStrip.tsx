@@ -28,6 +28,7 @@ import {
   formatDue,
   isDeferred,
   isOverdue,
+  isMonitor,
   isTripwireArmed,
   isTripwireWatching,
   tripwireOutcomeLabel,
@@ -693,7 +694,7 @@ function tripwireTone(task: Task, runtime: TripwireRuntime | undefined): Tone {
   if (task.tripwire_state === "error" || tripwireUnchecked(task, runtime)) return "error";
   if (task.tripwire_state === "tripped") return "success";
   // A watching monitor is the calm, normal state — nothing is held by it.
-  return isTripwireArmed(task) && task.tripwire_on_trip !== "monitor" ? "warning" : "neutral";
+  return isTripwireArmed(task) && !isMonitor(task) ? "warning" : "neutral";
 }
 
 type ChipProps = React.ButtonHTMLAttributes<HTMLButtonElement> & {

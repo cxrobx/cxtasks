@@ -969,6 +969,11 @@ fn build_prompt_scoped(
         // and a prompt that describes the wrong one is worse than a vague one.
         PromptTarget::Background(executor) => {
             s.push_str(&crate::runner::Provider::for_executor(executor).prompt_tail(task));
+            // A run watch's report also says whether to keep watching. A
+            // review of one is not the watch's work, so it gets no say.
+            if task.is_run_watch() && !task.bg_intent.is_review() {
+                s.push_str(crate::runner::completion::WATCH_CONTRACT);
+            }
         }
         // Foreground honours the intent too. The Review control sits next to
         // BOTH "Delegate to X" and "Open in Claude", so a foreground dispatch

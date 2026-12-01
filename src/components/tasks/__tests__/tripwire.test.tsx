@@ -324,3 +324,18 @@ describe("monitors", () => {
     expect(isTripwireWatching(task({ status: "done" }))).toBe(false);
   });
 });
+
+describe("run watches", () => {
+  it("are standing checks whose armed tripwire never hides started work", () => {
+    const watch = (over: Partial<Task> = {}) => task({ tripwire_on_trip: "run", ...over });
+    expect(isMonitor(watch())).toBe(true);
+    expect(isTripwireWatching(watch({ status: "done" }))).toBe(true);
+    // Armed and not yet started: held, like any tripwire.
+    expect(isTripwireArmed(watch())).toBe(true);
+    // A run's result waiting for review stays visible while the check is re-armed.
+    for (const status of ["in_review", "queued", "in_progress"] as const) {
+      expect(isTripwireArmed(watch({ status }))).toBe(false);
+    }
+    expect(describeTripwire(watch(), undefined)).toContain("run watch: each trip runs this task");
+  });
+});

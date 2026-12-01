@@ -173,9 +173,9 @@ pub fn runtime_map(conn: &Connection) -> Result<HashMap<String, Runtime>, AppErr
     Ok(rows.into_iter().map(|r| (r.task_id.clone(), r)).collect())
 }
 
-/// "Still being checked" as far as STATUS goes: open, or a monitor, which the
-/// runner keeps checking while it is done.
-const OPEN_OR_MONITOR: &str = "tripwire_on_trip = 'monitor'";
+/// "Still being checked" as far as STATUS goes: open, or a standing check
+/// (monitor or run watch), which the runner keeps checking while it is done.
+const OPEN_OR_MONITOR: &str = "tripwire_on_trip IN ('monitor', 'run')";
 
 /// A tripped monitor that keeps being checked so it can CLEAR ITSELF: any
 /// tripped monitor not tagged [`tasks::STICKY_TAG`]. Written over the alias
@@ -188,8 +188,11 @@ fn rechecks_while_tripped_sql() -> String {
 }
 
 /// The Rust twin of [`rechecks_while_tripped_sql`], for `record`'s re-read.
+/// Monitors only: a tripped RUN watch is cleared by its run, never by a
+/// re-check, so it can't start a second run on the same event.
 fn rechecks_while_tripped(conn: &Connection, task: &Task) -> Result<bool, AppError> {
-    if !task.is_monitor()
+    if OnTrip::from_db(task.tripwire_on_trip.as_deref()) != OnTrip::Monitor
+        || task.tripwire.is_none()
         || task.tripwire_state.as_deref().map(TripwireState::from_db) != Some(TripwireState::Tripped)
     {
         return Ok(false);
@@ -565,6 +568,13 @@ fn record_with_run(
                     params![task_id],
                 )?;
                 let evidence = if note.is_empty() { "(no output)" } else { note.as_str() };
+                // Decided BEFORE this trip's comment is written, so the
+                // same-evidence test compares against earlier trips only.
+                let watch = if task.is_run_watch() {
+                    Some(watch_refusal(conn, &task, &format!("Tripwire tripped · {spec}\n\n{evidence}"))?)
+                } else {
+                    None
+                };
                 // An `agent:` check's lease IS its run id (`runs::start_check`),
                 // and that run row holds the check's whole final message. The
                 // note above keeps NOTE_CHARS of it, so say where the rest is —
@@ -592,7 +602,9 @@ fn record_with_run(
                     // would misdescribe what happened.
                     crate::recurrence::complete_with_recurrence(conn, task_id, None)?;
                 }
-                if monitor && closed {
+                if let Some(refusal) = watch {
+                    start_watch_run(conn, &task, refusal)?;
+                } else if monitor && closed {
                     reopen(conn, task_id)?;
                 }
                 Some(Transition::Tripped { title: task.title.clone(), note: note.clone(), completed })
@@ -661,6 +673,104 @@ fn record_with_run(
             Err(e)
         }
     }
+}
+
+/// The start of this task's most recent background WORK run that succeeded
+/// (`ready_for_review` or `succeeded`), as UTC ISO-8601 with a trailing `Z` —
+/// what a run watch's script receives as `CXTASKS_SINCE`. Derived from
+/// `task_runs`, so it needs no column and travels with the run rows.
+pub fn watch_since(conn: &Connection, task_id: &str) -> Result<Option<String>, AppError> {
+    Ok(conn
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', started_at) FROM task_runs
+              WHERE task_id = ?1 AND mode = 'background' AND intent = 'work'
+                AND status IN ('ready_for_review', 'succeeded')
+              ORDER BY datetime(started_at) DESC LIMIT 1",
+            params![task_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// The evidence of the trip the last successful run handled: the newest
+/// tripwire comment written before that run started. `None` when no run has
+/// succeeded yet. Compared without the agent check's "Full report" pointer,
+/// which names a fresh run id every time.
+fn handled_evidence(conn: &Connection, task_id: &str) -> Result<Option<String>, AppError> {
+    let Some(since) = watch_since(conn, task_id)? else { return Ok(None) };
+    Ok(conn
+        .query_row(
+            "SELECT body FROM task_comments
+              WHERE task_id = ?1 AND author = ?2 AND body LIKE 'Tripwire tripped%'
+                AND datetime(created_at) <= datetime(?3)
+              ORDER BY datetime(created_at) DESC, rowid DESC LIMIT 1",
+            params![task_id, crate::db::comments::AUTHOR_TRIPWIRE, since],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|b| strip_report(&b).to_string()))
+}
+
+fn strip_report(body: &str) -> &str {
+    body.split("\n\nFull report:").next().unwrap_or(body).trim_end()
+}
+
+/// Why a run watch's trip can't start its run, or `None` when it can.
+fn watch_refusal(conn: &Connection, task: &Task, evidence: &str) -> Result<Option<String>, AppError> {
+    if task.repo_path.as_deref().map(str::trim).is_none_or(str::is_empty) {
+        return Ok(Some("it has no repo, so there is nowhere to run it. Set repo_path".into()));
+    }
+    if !task.bg_allowed {
+        return Ok(Some("background runs are off for it. Turn them on (bg_allowed)".into()));
+    }
+    if task.blocked_reason.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+        return Ok(Some("it is held, waiting on something else. Clear the hold".into()));
+    }
+    let decision: bool = conn.query_row(
+        &format!("SELECT {} FROM tasks WHERE id = ?1", tasks::is_decision_sql()),
+        params![task.id],
+        |r| r.get(0),
+    )?;
+    if decision {
+        return Ok(Some("it is tagged as a decision, which only a person makes".into()));
+    }
+    if handled_evidence(conn, &task.id)?.as_deref() == Some(strip_report(evidence)) {
+        return Ok(Some(
+            "this is the same evidence the last successful run already handled, so the check \
+             script is probably ignoring CXTASKS_SINCE. Fix the script, then complete this task \
+             to re-arm it"
+                .into(),
+        ));
+    }
+    Ok(None)
+}
+
+/// A run watch tripped: queue the task for its run, or surface it and say why
+/// not ([`watch_refusal`]). Inside `record`'s transaction, after the evidence
+/// comment.
+fn start_watch_run(conn: &Connection, task: &Task, refusal: Option<String>) -> Result<(), AppError> {
+    match refusal {
+        None => {
+            tasks::update(
+                conn,
+                &task.id,
+                &tasks::TaskPatch { status: Some("queued".into()), ..Default::default() },
+            )?;
+        }
+        Some(why) => {
+            if CLOSED_STATUSES.contains(&task.status.as_str()) {
+                reopen(conn, &task.id)?;
+            }
+            crate::db::comments::add(
+                conn,
+                &task.id,
+                crate::db::comments::AUTHOR_TRIPWIRE,
+                &format!("Run not started: {why}."),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// A done monitor that tripped goes back to `todo` — the ordinary status
@@ -1097,6 +1207,165 @@ mod tests {
         let map = runtime_map(&conn).unwrap();
         assert_eq!(map.len(), 1);
         assert!(map.contains_key(&a.id));
+    }
+
+    // ── run watches ────────────────────────────────────────────────────────
+
+    fn run_watch(conn: &Connection) -> Task {
+        create(
+            conn,
+            &NewTask {
+                title: "watch Acme replies".into(),
+                repo_path: Some("/tmp".into()),
+                bg_allowed: Some(true),
+                tripwire: Some("script:acme-replies".into()),
+                tripwire_every_minutes: Some(15),
+                tripwire_on_trip: Some("run".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn trip_with(conn: &Connection, t: &Task, lease: &str, note: &str) -> Recorded {
+        assert!(claimed(conn, t, lease));
+        record(conn, &t.id, lease, &Outcome::Tripped(note.into())).unwrap()
+    }
+
+    /// A finished work run of the watch, started at `started_at`.
+    fn ran(conn: &Connection, t: &Task, status: &str, started_at: &str) {
+        let run = crate::db::runs::start(
+            conn, &t.id, "background", None, crate::executor::BackgroundExecutor::Claude,
+            crate::intent::BackgroundIntent::Work, Some(20),
+        )
+        .unwrap();
+        crate::db::runs::finish(
+            conn,
+            &run.id,
+            &crate::db::runs::RunOutcome { status: status.into(), ..Default::default() },
+        )
+        .unwrap();
+        conn.execute("UPDATE task_runs SET started_at = ?2 WHERE id = ?1", params![run.id, started_at])
+            .unwrap();
+    }
+
+    fn comments(conn: &Connection, t: &Task) -> Vec<String> {
+        crate::db::comments::for_task(conn, &t.id).unwrap().into_iter().map(|c| c.body).collect()
+    }
+
+    #[test]
+    fn a_run_watch_is_refused_on_a_task_that_could_never_run() {
+        let conn = test_conn();
+        let no_repo = create(
+            &conn,
+            &NewTask {
+                title: "x".into(),
+                bg_allowed: Some(true),
+                tripwire: Some("script:a".into()),
+                tripwire_on_trip: Some("run".into()),
+                ..Default::default()
+            },
+        );
+        assert!(no_repo.unwrap_err().to_string().contains("repo_path"));
+        let bg_off = create(
+            &conn,
+            &NewTask {
+                title: "x".into(),
+                repo_path: Some("/tmp".into()),
+                tripwire: Some("script:a".into()),
+                tripwire_on_trip: Some("run".into()),
+                ..Default::default()
+            },
+        );
+        assert!(bg_off.unwrap_err().to_string().contains("bg_allowed"));
+        // Turning background runs off later is refused the same way.
+        let w = run_watch(&conn);
+        let off = update(&conn, &w.id, &TaskPatch { bg_allowed: Some(false), ..Default::default() });
+        assert!(off.unwrap_err().to_string().contains("bg_allowed"));
+    }
+
+    #[test]
+    fn a_run_watch_trip_queues_the_task_and_is_not_rechecked_while_tripped() {
+        let conn = test_conn();
+        let w = run_watch(&conn);
+        let r = trip_with(&conn, &w, "l1", "Globex replied");
+        assert!(matches!(r.transition, Some(Transition::Tripped { completed: false, .. })));
+        let after = tasks::get(&conn, &w.id).unwrap().unwrap();
+        assert_eq!(after.status, "queued", "the trip starts the work itself");
+        assert_eq!(after.tripwire_state.as_deref(), Some("tripped"));
+        assert!(comments(&conn, &w).iter().any(|c| c.contains("Globex replied")), "evidence is logged");
+        // Unlike a non-sticky monitor, a tripped watch is never re-checked:
+        // its run is what clears it.
+        assert!(list_due(&conn, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_done_run_watch_that_trips_is_queued_again() {
+        let conn = test_conn();
+        let w = run_watch(&conn);
+        let done = tasks::complete(&conn, &w.id).unwrap();
+        assert_eq!(done.tripwire_state.as_deref(), Some("armed"));
+        let due = list_due(&conn, 10).unwrap();
+        assert_eq!(due.len(), 1, "a done watch is still checked");
+        trip_with(&conn, &due[0].0, "l1", "Initech replied");
+        let after = tasks::get(&conn, &w.id).unwrap().unwrap();
+        assert_eq!(after.status, "queued");
+        assert!(after.completed_at.is_none());
+    }
+
+    #[test]
+    fn a_held_run_watch_surfaces_and_says_why_it_did_not_run() {
+        let conn = test_conn();
+        let w = run_watch(&conn);
+        update(&conn, &w.id, &TaskPatch { blocked_reason: Some(Some("waiting on Acme".into())), ..Default::default() })
+            .unwrap();
+        let w = tasks::get(&conn, &w.id).unwrap().unwrap();
+        trip_with(&conn, &w, "l1", "Globex replied");
+        let after = tasks::get(&conn, &w.id).unwrap().unwrap();
+        assert_eq!(after.status, "todo", "not queued");
+        assert_eq!(after.blocked_reason.as_deref(), Some("waiting on Acme"), "the hold is not released");
+        assert!(comments(&conn, &w).iter().any(|c| c.starts_with("Run not started: it is held")));
+    }
+
+    #[test]
+    fn the_same_evidence_a_run_already_handled_does_not_start_another_run() {
+        let conn = test_conn();
+        let w = run_watch(&conn);
+        trip_with(&conn, &w, "l1", "Globex replied at 09:00");
+        // Its run started after that trip and succeeded; the watch re-armed.
+        ran(&conn, &w, "ready_for_review", "2999-01-01 00:00:00");
+        update(&conn, &w.id, &TaskPatch { status: Some("in_review".into()), tripwire_state: Some("armed".into()), ..Default::default() })
+            .unwrap();
+        let w = tasks::get(&conn, &w.id).unwrap().unwrap();
+        trip_with(&conn, &w, "l2", "Globex replied at 09:00");
+        let after = tasks::get(&conn, &w.id).unwrap().unwrap();
+        assert_eq!(after.status, "in_review", "a loop on one event is refused");
+        assert!(comments(&conn, &w).iter().any(|c| c.contains("probably ignoring CXTASKS_SINCE")));
+    }
+
+    #[test]
+    fn new_evidence_after_a_handled_trip_starts_the_next_run() {
+        let conn = test_conn();
+        let w = run_watch(&conn);
+        trip_with(&conn, &w, "l1", "Globex replied");
+        ran(&conn, &w, "ready_for_review", "2999-01-01 00:00:00");
+        update(&conn, &w.id, &TaskPatch { status: Some("in_review".into()), tripwire_state: Some("armed".into()), ..Default::default() })
+            .unwrap();
+        let w = tasks::get(&conn, &w.id).unwrap().unwrap();
+        trip_with(&conn, &w, "l2", "Initech replied");
+        assert_eq!(tasks::get(&conn, &w.id).unwrap().unwrap().status, "queued");
+    }
+
+    #[test]
+    fn watch_since_is_the_start_of_the_last_successful_work_run() {
+        let conn = test_conn();
+        let w = run_watch(&conn);
+        assert_eq!(watch_since(&conn, &w.id).unwrap(), None, "unset before any run");
+        ran(&conn, &w, "failed", "2026-12-02 10:00:00");
+        assert_eq!(watch_since(&conn, &w.id).unwrap(), None, "a failed run handled nothing");
+        ran(&conn, &w, "ready_for_review", "2026-12-01 19:20:14");
+        ran(&conn, &w, "succeeded", "2026-12-01 08:00:00");
+        assert_eq!(watch_since(&conn, &w.id).unwrap().as_deref(), Some("2026-12-01T19:20:14Z"));
     }
 
     // ── monitors ───────────────────────────────────────────────────────────

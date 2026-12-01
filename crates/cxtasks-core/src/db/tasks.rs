@@ -384,12 +384,18 @@ impl Task {
                 == Some(TripwireState::Armed)
     }
 
-    /// A STANDING tripwire (`tripwire_on_trip = 'monitor'`): completing the
-    /// task means "handled" and re-arms it, and the runner keeps checking it
-    /// while it is done. See [`OnTrip::Monitor`].
+    /// A STANDING tripwire (`tripwire_on_trip` 'monitor' or 'run'): completing
+    /// the task means "handled" and re-arms it, and the runner keeps checking
+    /// it while it is done. See [`OnTrip::is_standing`].
     pub fn is_monitor(&self) -> bool {
         self.tripwire.is_some()
-            && OnTrip::from_db(self.tripwire_on_trip.as_deref()) == OnTrip::Monitor
+            && OnTrip::from_db(self.tripwire_on_trip.as_deref()).is_standing()
+    }
+
+    /// A self-running watch (`tripwire_on_trip = 'run'`): a trip queues the
+    /// task itself. See [`OnTrip::Run`].
+    pub fn is_run_watch(&self) -> bool {
+        self.tripwire.is_some() && OnTrip::from_db(self.tripwire_on_trip.as_deref()) == OnTrip::Run
     }
 
     /// The prompt actually sent to Claude: explicit `prompt`, else title + body.
@@ -675,12 +681,42 @@ fn resolve_tripwire(
 /// would end on the first completion — the exact failure a monitor exists to
 /// prevent. Refused at write time, on create and update alike.
 fn refuse_recurring_monitor(on_trip: Option<&str>, recurrence: Option<&str>) -> Result<(), AppError> {
-    let monitor = on_trip.is_some() && OnTrip::from_db(on_trip) == OnTrip::Monitor;
+    let monitor = on_trip.is_some() && OnTrip::from_db(on_trip).is_standing();
     let repeats = recurrence.map(str::trim).is_some_and(|r| !r.is_empty());
     if monitor && repeats {
         return Err(AppError::Validation(
             "a monitor tripwire can't also repeat — completing a monitor already re-arms it; \
              drop the recurrence, or use tripwire_on_trip 'surface'"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A run watch (`OnTrip::Run`) starts a background run on every trip, so it
+/// is refused on a task that could never run: one with no repo, or with
+/// background runs off. Refused at write time rather than discovered at the
+/// first trip, when the event it was meant to act on is already waiting.
+fn refuse_unrunnable_watch(
+    on_trip: Option<&str>,
+    repo_path: Option<&str>,
+    bg_allowed: bool,
+) -> Result<(), AppError> {
+    if on_trip.is_none() || OnTrip::from_db(on_trip) != OnTrip::Run {
+        return Ok(());
+    }
+    if repo_path.map(str::trim).is_none_or(str::is_empty) {
+        return Err(AppError::Validation(
+            "tripwire_on_trip 'run' starts a background run on every trip, and this task has no \
+             repo_path to run in — set repo_path, or use 'surface'"
+                .into(),
+        ));
+    }
+    if !bg_allowed {
+        return Err(AppError::Validation(
+            "tripwire_on_trip 'run' starts a background run on every trip, and background runs \
+             are off for this task — set bg_allowed true (and bg_writes_allowed if the work \
+             edits files), or use 'surface'"
                 .into(),
         ));
     }
@@ -745,6 +781,11 @@ pub fn create(conn: &Connection, new: &NewTask) -> Result<Task, AppError> {
     refuse_recurring_monitor(
         tripwire_cols.as_ref().and_then(|t| t.on_trip.as_deref()),
         new.recurrence.as_deref(),
+    )?;
+    refuse_unrunnable_watch(
+        tripwire_cols.as_ref().and_then(|t| t.on_trip.as_deref()),
+        new.repo_path.as_deref(),
+        new.bg_allowed.unwrap_or(false),
     )?;
     // Default to the LOWEST priority. With P0 = highest, defaulting to 0 would
     // silently mark every captured thought as drop-everything urgent.
@@ -1102,12 +1143,18 @@ pub const DEFERRED_SQL: &str =
 /// `COALESCE` is load-bearing for the same reason it always was — this is used
 /// NEGATED (`waiting: false`, and now `exclude_waiting`), and `NULL = 'armed'`
 /// is NULL, so a task with no tripwire would vanish from "not waiting".
-pub const TRIPWIRE_ARMED: &str = "COALESCE(tripwire_state, '') = 'armed'";
+///
+/// An armed check holds a task only while its work has not started: a task
+/// that is queued, running or waiting for review is past the "not yet" the
+/// check stands for. That is what keeps a run watch's result on Today while
+/// its tripwire is already watching for the next event (`OnTrip::Run`).
+pub const TRIPWIRE_ARMED: &str = "(COALESCE(tripwire_state, '') = 'armed' \
+     AND status NOT IN ('in_progress', 'queued', 'in_review'))";
 
 /// **A monitor**: a STANDING tripwire (`tripwire_on_trip = 'monitor'`), the
 /// SQL twin of [`Task::is_monitor`]. Never NULL, so it is safe negated.
 pub const MONITOR_SQL: &str =
-    "(tripwire IS NOT NULL AND COALESCE(tripwire_on_trip, '') = 'monitor')";
+    "(tripwire IS NOT NULL AND COALESCE(tripwire_on_trip, '') IN ('monitor', 'run'))";
 
 /// **A surfaced tripwire**: ANY tripwire — monitor or one-shot — whose check
 /// tripped or broke. Today lists these and the Inbox leaves them out. A trip
@@ -1146,7 +1193,8 @@ fn dep_blocked_sql() -> String {
 /// the whole of it. Reach for this one only where a blocker genuinely does not
 /// apply (the tripwire lane's own gate).
 pub const NOT_DEFERRED: &str = "((defer_until IS NULL OR datetime(defer_until) <= datetime('now')) \
-     AND (tripwire_state IS NULL OR tripwire_state <> 'armed'))";
+     AND (tripwire_state IS NULL OR tripwire_state <> 'armed' \
+          OR status IN ('in_progress', 'queued', 'in_review')))";
 
 /// **Not held**: the exact complement of [`waiting_sql`], and the one predicate
 /// every actionable surface carries — Inbox, Today, Open, `next_task`, the
@@ -2074,7 +2122,24 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
         None => current.recurrence.clone(),
     };
     refuse_recurring_monitor(eff_on_trip.as_deref(), eff_recurrence.as_deref())?;
-    let monitor = OnTrip::from_db(eff_on_trip.as_deref()) == OnTrip::Monitor;
+    // Only when this patch touches what the rule reads, so an unrelated edit
+    // never fails on a row an older build left inconsistent.
+    if patch.tripwire.is_some()
+        || patch.tripwire_on_trip.is_some()
+        || patch.repo_path.is_some()
+        || patch.bg_allowed.is_some()
+    {
+        let eff_repo: Option<String> = match &patch.repo_path {
+            Some(v) => v.clone(),
+            None => current.repo_path.clone(),
+        };
+        refuse_unrunnable_watch(
+            eff_on_trip.as_deref(),
+            eff_repo.as_deref(),
+            patch.bg_allowed.unwrap_or(current.bg_allowed),
+        )?;
+    }
+    let monitor = OnTrip::from_db(eff_on_trip.as_deref()).is_standing();
     if closing && monitor && !state_written {
         let fired = current
             .tripwire_state

@@ -1878,3 +1878,133 @@ fn the_task_is_told_what_was_committed_and_what_was_left() {
     .unwrap();
     assert!(only_left.ends_with("`f9` and 2 more."), "{only_left}");
 }
+
+// ── run watches: what a finished run does to its tripwire ─────────────────
+
+fn tripped_run_watch(conn: &Connection) -> Task {
+    let t = create(
+        conn,
+        &NewTask {
+            title: "watch Acme replies".into(),
+            repo_path: Some("/tmp".into()),
+            bg_allowed: Some(true),
+            tripwire: Some("script:acme-replies".into()),
+            tripwire_every_minutes: Some(15),
+            tripwire_on_trip: Some("run".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET tripwire_state = 'tripped', tripwire_tripped_at = datetime('now') WHERE id = ?1",
+        [&t.id],
+    )
+    .unwrap();
+    db::tasks::update(conn, &t.id, &db::tasks::TaskPatch { status: Some("in_progress".into()), ..Default::default() })
+        .unwrap();
+    db::tasks::get(conn, &t.id).unwrap().unwrap()
+}
+
+fn finish_watch_run(conn: &Connection, t: &Task, status: &str, report: &str) -> Task {
+    let run = db::runs::start(
+        conn, &t.id, "background", None, BackgroundExecutor::Claude,
+        crate::intent::BackgroundIntent::Work, Some(20),
+    )
+    .unwrap();
+    let outcome = db::runs::RunOutcome {
+        status: status.into(),
+        stop_detail: (status != completion::READY).then(|| "Send the reply".to_string()),
+        result_text: Some(format!("Handled Globex's reply.\n\n{report}")),
+        ..Default::default()
+    };
+    super::finish_run_with_conn(conn, t, &run.id, &outcome).unwrap();
+    db::tasks::get(conn, &t.id).unwrap().unwrap()
+}
+
+fn visible_on_today_and_open(conn: &Connection, id: &str) -> bool {
+    conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND {})", db::tasks::not_held_sql()),
+        [id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_watch_run_that_continues_re_arms_and_its_result_stays_visible() {
+    let conn = crate::db::schema::test_conn();
+    let t = tripped_run_watch(&conn);
+    let after = finish_watch_run(
+        &conn,
+        &t,
+        completion::READY,
+        r#"CXTASKS_RESULT: {"status":"ready_for_review","verified":["read it"],"remaining":[],"watch":"continue"}"#,
+    );
+    assert_eq!(after.status, "in_review", "a person still reviews the result");
+    assert_eq!(after.tripwire_state.as_deref(), Some("armed"), "already watching for the next event");
+    assert!(visible_on_today_and_open(&conn, &t.id), "an armed check must not bury a result awaiting review");
+    assert_eq!(db::tripwires::list_due(&conn, 10).unwrap().len(), 1, "checked on the next tick");
+}
+
+#[test]
+fn a_watch_run_with_no_watch_field_continues() {
+    let conn = crate::db::schema::test_conn();
+    let t = tripped_run_watch(&conn);
+    let after = finish_watch_run(
+        &conn,
+        &t,
+        completion::READY,
+        r#"CXTASKS_RESULT: {"status":"ready_for_review","verified":["read it"],"remaining":[]}"#,
+    );
+    assert_eq!(after.tripwire_state.as_deref(), Some("armed"));
+}
+
+#[test]
+fn a_watch_run_that_finishes_retires_the_tripwire_and_completing_closes_it() {
+    let conn = crate::db::schema::test_conn();
+    let t = tripped_run_watch(&conn);
+    let after = finish_watch_run(
+        &conn,
+        &t,
+        completion::READY,
+        r#"CXTASKS_RESULT: {"status":"ready_for_review","verified":["both replied"],"remaining":[],"watch":"finished"}"#,
+    );
+    assert_eq!(after.status, "in_review");
+    assert!(after.tripwire.is_none(), "nothing left to watch");
+    assert!(db::comments::for_task(&conn, &t.id).unwrap().iter().any(|c| c.body.starts_with("Watch finished")));
+    let done = db::tasks::complete(&conn, &t.id).unwrap();
+    assert_eq!(done.status, "done");
+    assert!(done.tripwire.is_none() && done.tripwire_state.is_none(), "completing re-arms nothing");
+    assert!(db::tripwires::list_due(&conn, 10).unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_watch_run_stays_tripped_until_a_person_completes_it() {
+    let conn = crate::db::schema::test_conn();
+    let t = tripped_run_watch(&conn);
+    let after = finish_watch_run(
+        &conn,
+        &t,
+        completion::NEEDS_ACTION,
+        r#"CXTASKS_RESULT: {"status":"needs_action","verified":[],"remaining":["Send the reply"],"watch":"finished"}"#,
+    );
+    assert_eq!(after.status, "todo");
+    assert!(after.blocked_reason.is_some(), "held under the run's reason");
+    assert_eq!(after.tripwire_state.as_deref(), Some("tripped"), "a failed run never retires or re-arms");
+    assert!(after.tripwire.is_some());
+    assert!(db::tripwires::list_due(&conn, 10).unwrap().is_empty(), "no re-check, so no loop");
+    let done = db::tasks::complete(&conn, &t.id).unwrap();
+    assert_eq!(done.tripwire_state.as_deref(), Some("armed"), "completing re-arms it, like a monitor");
+}
+
+#[test]
+fn a_run_watch_prompt_carries_the_watch_contract_and_a_plain_task_does_not() {
+    let conn = crate::db::schema::test_conn();
+    let t = tripped_run_watch(&conn);
+    let repo = std::path::Path::new("/tmp");
+    let p = crate::dispatch::build_prompt(&t, repo, PromptTarget::Background(BackgroundExecutor::Claude));
+    assert!(p.contains("WATCH:") && p.contains("\"watch\":\"continue\""), "{p}");
+    let plain = create(&conn, &NewTask { title: "plain".into(), repo_path: Some("/tmp".into()), ..Default::default() }).unwrap();
+    let p = crate::dispatch::build_prompt(&plain, repo, PromptTarget::Background(BackgroundExecutor::Claude));
+    assert!(!p.contains("WATCH:"));
+}

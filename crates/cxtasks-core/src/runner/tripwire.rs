@@ -618,7 +618,7 @@ pub fn run_claimed(
                     &path,
                     arg.as_deref(),
                     &cwd_for(&c.task, dir),
-                    &env_for(&c.task),
+                    &env_for(conn, &c.task),
                     Duration::from_secs(SCRIPT_TIMEOUT_SECS),
                 ),
             },
@@ -926,7 +926,23 @@ fn cwd_for(task: &Task, dir: &Path) -> PathBuf {
     dir.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.to_path_buf())
 }
 
-fn env_for(task: &Task) -> Vec<(&'static str, String)> {
+/// A run watch also gets `CXTASKS_SINCE`: the start of its last successful
+/// run (`db::tripwires::watch_since`), so the script can report only events
+/// the work has not caught up on. Unset before the first such run, and on
+/// every other kind of tripwire.
+fn env_for(conn: &Connection, task: &Task) -> Vec<(&'static str, String)> {
+    let mut env = base_env(task);
+    if task.is_run_watch() {
+        match db::tripwires::watch_since(conn, &task.id) {
+            Ok(Some(since)) => env.push(("CXTASKS_SINCE", since)),
+            Ok(None) => {}
+            Err(e) => log::warn!("tripwire: could not read CXTASKS_SINCE for {}: {e}", task.id),
+        }
+    }
+    env
+}
+
+fn base_env(task: &Task) -> Vec<(&'static str, String)> {
     vec![
         ("CXTASKS_TASK_ID", task.id.clone()),
         (
@@ -1743,6 +1759,49 @@ mod tests {
         assert!(note.contains("arg=[it's; $HOME `x`]"), "{note}");
         assert!(note.contains(&format!("ref=T{}", t.short_id.unwrap())), "{note}");
         assert!(note.contains("tw=1") && note.contains("title=gate"), "{note}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn a_run_watch_script_sees_cxtasks_since_once_a_run_has_succeeded() {
+        let conn = test_conn();
+        let r = root("since");
+        script(&r, "acme-replies", r#"echo "since=[$CXTASKS_SINCE]"; exit 1"#);
+        let t = create(
+            &conn,
+            &NewTask {
+                title: "watch".into(),
+                repo_path: Some("/tmp".into()),
+                bg_allowed: Some(true),
+                tripwire: Some("script:acme-replies".into()),
+                tripwire_on_trip: Some("run".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let check = |conn: &Connection| {
+            crate::db::tasks::update(conn, &t.id, &TaskPatch { tripwire_check_requested: Some(true), ..Default::default() }).unwrap();
+            pass(conn, &r);
+            crate::db::tripwires::for_task(conn, &t.id).unwrap().unwrap().last_note.unwrap()
+        };
+        assert!(check(&conn).contains("since=[]"), "unset before any successful run");
+        let run = crate::db::runs::start(
+            &conn, &t.id, "background", None, crate::executor::BackgroundExecutor::Claude,
+            crate::intent::BackgroundIntent::Work, Some(20),
+        )
+        .unwrap();
+        crate::db::runs::finish(
+            &conn,
+            &run.id,
+            &crate::db::runs::RunOutcome { status: "ready_for_review".into(), ..Default::default() },
+        )
+        .unwrap();
+        conn.execute("UPDATE task_runs SET started_at = '2026-12-01 19:20:14' WHERE id = ?1", [&run.id]).unwrap();
+        let note = check(&conn);
+        assert!(note.contains("since=[2026-12-01T19:20:14Z]"), "{note}");
+        // A plain gate never gets it, whatever its runs did.
+        let gate = armed(&conn, "script:acme-replies", None, None);
+        assert!(!env_for(&conn, &gate).iter().any(|(k, _)| *k == "CXTASKS_SINCE"));
         let _ = std::fs::remove_dir_all(&r);
     }
 

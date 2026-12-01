@@ -35,6 +35,17 @@ struct Report {
     #[serde(default)]
     #[allow(dead_code)]
     question: Option<serde_json::Value>,
+    /// A run watch's say on its own tripwire (`OnTrip::Run`): keep watching,
+    /// or nothing is left to watch. Absent means continue.
+    #[serde(default)]
+    watch: Option<Watch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Watch {
+    Continue,
+    Finished,
 }
 
 pub struct Assessment {
@@ -126,6 +137,31 @@ pub fn commit_message(text: &str) -> Option<String> {
         .filter(|m| !m.is_empty() && !m.contains(MARKER) && m.chars().count() <= 2000)
 }
 
+/// What a run watch's report says about its tripwire. Fails toward
+/// `Continue`: an unreadable report must never retire a watch, because the
+/// cost of a check that keeps running is a cheap script, and the cost of one
+/// retired by mistake is an event nobody sees.
+pub fn watch(text: &str) -> Watch {
+    let Some(line) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return Watch::Continue;
+    };
+    line.trim()
+        .strip_prefix(MARKER)
+        .and_then(|json| serde_json::from_str::<Report>(json.trim()).ok())
+        .and_then(|r| r.watch)
+        .unwrap_or(Watch::Continue)
+}
+
+/// Appended to a run watch's prompt (`dispatch`), after the contract above.
+pub const WATCH_CONTRACT: &str = "\nWATCH:\n\
+This task is a standing watch, and this run was started by its tripwire. The evidence is the \
+newest tripwire comment on this task (get_task). Handle only the events in it that are not \
+already handled; earlier runs' results are in the task's history. Never change this task's \
+tripwire yourself: the runner re-arms or retires it from your report.\n\
+Add \"watch\" to the CXTASKS_RESULT JSON: \"continue\" to keep watching for the next event, \
+or \"finished\" when nothing is left to watch (the task's notes say when that is). \
+Example: CXTASKS_RESULT: {\"status\":\"ready_for_review\",\"verified\":[\"...\"],\"remaining\":[],\"watch\":\"continue\"}\n";
+
 pub fn label(status: &str) -> &str {
     match status {
         READY => "Ready for review",
@@ -176,6 +212,20 @@ ready_for_review, so do not run git commit or git push unless the task asks for 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_report_says_continue_or_finished_and_fails_toward_continue() {
+        let line = |w: &str| format!(
+            "done\nCXTASKS_RESULT: {{\"status\":\"ready_for_review\",\"verified\":[\"x\"],\"remaining\":[]{w}}}"
+        );
+        assert_eq!(watch(&line(",\"watch\":\"finished\"")), Watch::Finished);
+        assert_eq!(watch(&line(",\"watch\":\"continue\"")), Watch::Continue);
+        assert_eq!(watch(&line("")), Watch::Continue);
+        assert_eq!(watch(&line(",\"watch\":\"stop\"")), Watch::Continue, "unreadable never retires");
+        assert_eq!(watch("no report at all"), Watch::Continue);
+        // A watch field is a legal part of the report, not an unknown one.
+        assert_eq!(assess(&line(",\"watch\":\"finished\"")).status, READY);
+    }
 
     #[test]
     fn a_question_rides_on_the_report_and_never_costs_it() {

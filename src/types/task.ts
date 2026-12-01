@@ -111,7 +111,8 @@ export interface Task {
 /** Mirrors `tripwire::TripwireState`. */
 export type TripwireState = "armed" | "tripped" | "error";
 /** Mirrors `tripwire::OnTrip`. `"surface"` is stored as `null`. */
-export type TripwireOnTrip = "surface" | "complete" | "monitor";
+/** `"run"` = a standing check whose trip queues the task for a background run. */
+export type TripwireOnTrip = "surface" | "complete" | "monitor" | "run";
 
 /**
  * The volatile half of a tripwire — mirrors `db::tripwires::Runtime`. A
