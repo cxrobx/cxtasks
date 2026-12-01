@@ -3256,12 +3256,12 @@ mod executor_tests {
             &t.id,
             &TaskPatch {
                 bg_executor: Some(BackgroundExecutor::Codex),
-                model: Some(Some("gpt-5.2-codex".into())),
+                model: Some(Some("gpt-6.2-sol".into())),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(t.model.as_deref(), Some("gpt-5.2-codex"));
+        assert_eq!(t.model.as_deref(), Some("gpt-6.2-sol"));
     }
 
     /// Re-affirming the SAME executor is not a switch, so it must not wipe a

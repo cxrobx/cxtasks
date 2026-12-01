@@ -119,7 +119,7 @@ pub fn command(cli: &Path, req: &RunRequest) -> Command {
     // See `ToolTier`.
     cmd.arg("--disallowedTools").arg(denied);
 
-    // Explicit model: unattended runs default to Sonnet 5 rather than
+    // Explicit model: unattended runs default to Sonnet 5.5 rather than
     // inheriting the session default (often Opus), which drains the
     // subscription limit far faster for the same mechanical work. Always
     // populated on this path — unlike Codex, where a missing model means "let

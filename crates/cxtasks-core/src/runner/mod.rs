@@ -1261,7 +1261,11 @@ fn from_summary(executor: BackgroundExecutor, s: RunSummary) -> RunOutcome {
 /// own default" — because hard-coding an OpenAI model name in this repo means
 /// shipping a value that goes stale on someone else's release schedule.
 pub fn model_for(task: &Task, settings: &BudgetSettings) -> Option<String> {
-    let explicit = task.model.clone().filter(|m| !m.trim().is_empty());
+    let explicit = task
+        .model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .map(crate::db::meta::current_model_id);
     match task.bg_executor {
         BackgroundExecutor::Claude => explicit.or_else(|| Some(settings.model.clone())),
         BackgroundExecutor::Codex => explicit,

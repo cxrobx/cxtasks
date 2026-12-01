@@ -40,7 +40,7 @@ pub const KEY_BUDGET_RESET_AT: &str = "bg_budget_reset_at";
 /// The T-number counter. Monotonic and **never** rewound — see [`claim_short_id`].
 pub const KEY_NEXT_SHORT_ID: &str = "next_short_id";
 
-/// Background runs default to **Sonnet 5**, not the session default.
+/// Background runs default to **Sonnet 5.5**, not the session default.
 ///
 /// The token floor per run is model-independent (~40-55k, dominated by the
 /// reloaded `CLAUDE.md`), but subscription rate limits are weighted by model —
@@ -48,7 +48,36 @@ pub const KEY_NEXT_SHORT_ID: &str = "next_short_id";
 /// exactly the case where you want the cheaper model: nobody is watching, the
 /// task is usually mechanical, and the result gets human review anyway.
 /// Override per task, or globally here.
-pub const DEFAULT_MODEL: &str = "claude-sonnet-5";
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+
+/// Maps a stored model id from an earlier generation to the current model for
+/// its tier, so a default or per-task override saved before the models moved
+/// keeps running instead of dying at spawn. Claude ids move to the 5.5 family
+/// (the picker's only entries); OpenAI `gpt-5*` ids move to the gpt-6 tier.
+/// Anything else (aliases, Fable, custom ids) is returned as written.
+pub fn current_model_id(model: &str) -> String {
+    let m = model.trim();
+    if m.starts_with("gpt-5") {
+        return if m.contains("mini") || m.contains("nano") || m.contains("luna") {
+            "gpt-6-luna"
+        } else if m.contains("terra") {
+            "gpt-6.1-terra"
+        } else {
+            "gpt-6.2-sol"
+        }
+        .into();
+    }
+    for (family, current) in [
+        ("claude-haiku-", "claude-haiku-5-5"),
+        ("claude-sonnet-", "claude-sonnet-5-5"),
+        ("claude-opus-", "claude-opus-5-5"),
+    ] {
+        if m.starts_with(family) && !m.starts_with(current) {
+            return current.into();
+        }
+    }
+    m.to_string()
+}
 
 pub const DEFAULT_MAX_CONCURRENT: i64 = 2;
 pub const DEFAULT_TIMEOUT_MINUTES: i64 = 20;
@@ -513,6 +542,7 @@ pub fn budget_settings(conn: &Connection) -> BudgetSettings {
             .ok()
             .flatten()
             .filter(|m| !m.trim().is_empty())
+            .map(|m| current_model_id(&m))
             .unwrap_or_else(default_model),
         tripwire_daily_token_cap: get_i64(
             conn,
@@ -654,6 +684,22 @@ mod tests {
     }
 
     #[test]
+    fn stored_retired_models_move_to_their_current_tier() {
+        assert_eq!(current_model_id("claude-haiku-4-5-20251001"), "claude-haiku-5-5"); // model-pin-ok: migration input
+        assert_eq!(current_model_id("claude-sonnet-5"), "claude-sonnet-5-5");
+        assert_eq!(current_model_id("claude-opus-5"), "claude-opus-5-5");
+        assert_eq!(current_model_id("claude-opus-5-5"), "claude-opus-5-5");
+        assert_eq!(current_model_id("claude-fable-5-2"), "claude-fable-5-2");
+        assert_eq!(current_model_id("gpt-5.2-codex"), "gpt-6.2-sol"); // model-pin-ok: migration input
+        assert_eq!(current_model_id("gpt-5.4-mini"), "gpt-6-luna"); // model-pin-ok: migration input
+        assert_eq!(current_model_id("gpt-6.1-sol"), "gpt-6.1-sol");
+        assert_eq!(current_model_id("sonnet"), "sonnet");
+        let conn = test_conn();
+        set(&conn, KEY_MODEL, "claude-sonnet-4-6").unwrap(); // model-pin-ok: migration input
+        assert_eq!(budget_settings(&conn).model, "claude-sonnet-5-5");
+    }
+
+    #[test]
     fn round_trip_settings() {
         let conn = test_conn();
         save_budget_settings(
@@ -665,14 +711,14 @@ mod tests {
                 daily_token_cap: 500_000,
                 run_token_cap: 250_000,
                 max_turns: 12,
-                model: "claude-haiku-4-5-20251001".into(),
+                model: "claude-haiku-5-5".into(),
                 tripwire_daily_token_cap: 1_000_000,
             },
         )
         .unwrap();
         let s = budget_settings(&conn);
         assert_eq!((s.max_concurrent, s.timeout_minutes, s.daily_run_cap), (3, 45, 5));
-        assert_eq!(s.model, "claude-haiku-4-5-20251001");
+        assert_eq!(s.model, "claude-haiku-5-5");
         assert_eq!(s.daily_token_cap, 500_000);
         assert_eq!(s.run_token_cap, 250_000);
         assert_eq!(s.max_turns, 12);

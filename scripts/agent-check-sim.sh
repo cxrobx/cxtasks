@@ -69,7 +69,7 @@ cat > "$FAKE" <<'EOF'
 printf '%s\036' "$@" > "$(dirname "$0")/argv.txt"
 msg=$(cat "$(dirname "$0")/verdict.txt")
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"sim-check"}'
-printf '%s\n' '{"type":"assistant","message":{"model":"claude-haiku-4-5-20251001","content":[{"type":"text","text":"reading CHANGELOG.md"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":40000,"output_tokens":20}}}'
+printf '%s\n' '{"type":"assistant","message":{"model":"claude-haiku-5-5","content":[{"type":"text","text":"reading CHANGELOG.md"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":40000,"output_tokens":20}}}'
 printf '%s\n' "{\"type\":\"result\",\"result\":$msg,\"usage\":{\"output_tokens\":30}}"
 exit 0
 EOF
@@ -89,7 +89,7 @@ say "an armed agent tripwire, hourly, on a task with a repo"
 q "INSERT INTO tasks (id, title, body, status, repo_path, bg_executor, model, short_id,
                       tripwire, tripwire_every_minutes, tripwire_state, bg_run_token_cap)
    VALUES ('sim-agent', 'SIM: the changelog mentions 2.0', 'A dress rehearsal for an agent tripwire.',
-           'todo', '$REPO', 'claude', 'claude-haiku-4-5-20251001', 900,
+           'todo', '$REPO', 'claude', 'claude-haiku-5-5', 900,
            'agent:CHANGELOG.md in this repo mentions a 2.0 release', 60, 'armed', 0);"
 OUT=$(runner --status 2>&1)
 expect "the runner sees it as due" "1 armed · 1 due now"
@@ -120,7 +120,7 @@ expect "and the whole dangerous list denied" "Bash"
 OUT=$(argv_after --max-turns)
 expect "12 turns, not the global 150" "12"
 OUT=$(argv_after --model)
-expect "the task's model, because the check runs on Claude" "claude-haiku-4-5-20251001"
+expect "the task's model, because the check runs on Claude" "claude-haiku-5-5"
 OUT=$(argv_after -p)
 expect "the prompt is the CONDITION" "CONDITION: CHANGELOG.md in this repo mentions a 2.0 release"
 expect "with the notes" "A dress rehearsal for an agent tripwire."

@@ -1264,7 +1264,7 @@ fn fake_claude_check(name: &str, final_message: &str) -> PathBuf {
         r#"#!/bin/sh
 printf '%s\036' "$@" > "$(dirname "$0")/argv.txt"
 printf '%s\n' '{{"type":"system","subtype":"init","session_id":"chk-1"}}'
-printf '%s\n' '{{"type":"assistant","message":{{"model":"claude-haiku-4-5-20251001","content":[{{"type":"text","text":"looking"}}],"usage":{{"input_tokens":100,"cache_read_input_tokens":900,"output_tokens":10}}}}}}'
+printf '%s\n' '{{"type":"assistant","message":{{"model":"claude-haiku-5-5","content":[{{"type":"text","text":"looking"}}],"usage":{{"input_tokens":100,"cache_read_input_tokens":900,"output_tokens":10}}}}}}'
 printf '%s\n' '{{"type":"result","result":{encoded},"usage":{{"output_tokens":5}}}}'
 exit 0
 "#

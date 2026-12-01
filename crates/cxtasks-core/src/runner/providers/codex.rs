@@ -781,10 +781,10 @@ mod tests {
         );
         let with = argv(&command(
             Path::new("/bin/codex"),
-            &req(ToolTier::ReadOnly, Some("gpt-5.2-codex")),
+            &req(ToolTier::ReadOnly, Some("gpt-6.2-sol")),
         ));
         let at = with.iter().position(|a| a == "--model").expect("--model missing");
-        assert_eq!(with[at + 1], "gpt-5.2-codex");
+        assert_eq!(with[at + 1], "gpt-6.2-sol");
         // Still after `exec`, where the flag is documented.
         assert!(at > with.iter().position(|a| a == "exec").unwrap());
     }

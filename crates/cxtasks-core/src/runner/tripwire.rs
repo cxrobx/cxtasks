@@ -1965,11 +1965,11 @@ mod tests {
         assert_eq!(l.timeout, Duration::from_secs(180));
         // A Codex task's check still runs on Claude, with Claude's default model.
         t.bg_executor = BackgroundExecutor::Codex;
-        t.model = Some("gpt-5-codex".into());
+        t.model = Some("gpt-6.2-sol".into());
         assert_eq!(check_model_for(&t, &settings).as_deref(), Some(settings.model.as_str()));
         t.bg_executor = BackgroundExecutor::Claude;
-        t.model = Some("claude-haiku-4-5-20251001".into());
-        assert_eq!(check_model_for(&t, &settings).as_deref(), Some("claude-haiku-4-5-20251001"));
+        t.model = Some("claude-haiku-5-5".into());
+        assert_eq!(check_model_for(&t, &settings).as_deref(), Some("claude-haiku-5-5"));
     }
 
     /// The verdict mapping, including the two cases that must be ERRORS.

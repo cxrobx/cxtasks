@@ -394,7 +394,7 @@ export function BudgetPanel() {
             onSaved={setStatus}
           />
 
-          {/* The picker IS the model readout — showing a `Model: Sonnet 5` row
+          {/* The picker IS the model readout — showing a `Model: Sonnet 5.5` row
               above it stated the same fact twice. Borderless so it reads as a
               value in the list rather than a form field bolted to the sidebar;
               the trigger's own hover border supplies the affordance.
