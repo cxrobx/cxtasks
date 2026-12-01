@@ -1449,6 +1449,95 @@ mod tests {
         );
     }
 
+    /// **A row deletion outside the verb table never reaches the peer.**
+    ///
+    /// The discovery test above proves every deleting VERB is recorded; it
+    /// cannot see code that deletes without going through a verb at all. The
+    /// MCP did exactly that — `block_task(remove)`, `relate_task(remove)` and
+    /// `tag_task(remove)` called `db::deps::remove`, `db::relations::remove`
+    /// and `db::tags::detach` directly, queued no intent, and the next pull
+    /// from the hub restored what they removed (a dependency came back twice
+    /// on a live task, 2026-12-01). So: outside `db/` (which implements the
+    /// verbs) and this file (which dispatches them), no production code may
+    /// call a row-deleting `db::` function. Route it through
+    /// `api::dispatch_synced` with the verb, or add the site below with the
+    /// reason it cannot sync.
+    #[test]
+    fn no_row_deletion_bypasses_the_verb_table() {
+        // Each entry: (file suffix, call text, why it is allowed).
+        const ALLOWED: &[(&str, &str, &str)] = &[
+            // The implementation behind the `delete_task_attachment` verb.
+            ("cxtasks-core/src/attachments.rs", "db::attachments::delete(", "the verb's own body"),
+            // Canonical-node-only by `purge_expired`'s own guard; the hub has
+            // no outbox and replicas learn of the purge by its absence.
+            ("src-tauri/src/lib.rs", "db::tasks::purge_expired(", "canonical-only purge"),
+        ];
+        // `db::<module>::<fn>(` where `<fn>` starts with a deleting word.
+        const DELETING: &[&str] =
+            &["remove", "delete", "destroy", "detach", "set_for_task", "rename", "empty_trash", "purge"];
+        fn deleting_calls(code: &str) -> Vec<String> {
+            let ident = |s: &str| s.chars().take_while(|c| c.is_ascii_lowercase() || *c == '_').count();
+            let mut found = Vec::new();
+            for (at, _) in code.match_indices("db::") {
+                let rest = &code[at + 4..];
+                let m = ident(rest);
+                if m == 0 || !rest[m..].starts_with("::") {
+                    continue;
+                }
+                let after = &rest[m + 2..];
+                let f = ident(after);
+                let name = &after[..f];
+                if f > 0 && after[f..].starts_with('(') && DELETING.iter().any(|d| name.starts_with(d)) {
+                    found.push(format!("db::{}::{}(", &rest[..m], name));
+                }
+            }
+            found
+        }
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let roots = [core.join("src"), core.join("../../src-tauri/src")];
+        let mut offenders = Vec::new();
+        let mut stack: Vec<std::path::PathBuf> = roots.iter().filter(|p| p.exists()).cloned().collect();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n == "db") {
+                        continue;
+                    }
+                    stack.push(path);
+                    continue;
+                }
+                let shown = path.to_string_lossy().replace('\\', "/");
+                if path.extension().is_none_or(|e| e != "rs")
+                    || shown.ends_with("/api.rs")
+                    || shown.ends_with("tests.rs")
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                // Production code only: everything before the test module.
+                let prod = text.split("#[cfg(test)]").next().unwrap_or("");
+                for (n, line) in prod.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    for call in deleting_calls(code) {
+                        let allowed = ALLOWED
+                            .iter()
+                            .any(|(file, c, _)| shown.ends_with(file) && call == *c);
+                        if !allowed {
+                            offenders.push(format!("{shown}:{}: {call}", n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "row deletions outside the verb table queue no sync intent, so the next pull \
+             restores them — call api::dispatch_synced with the verb instead:\n{}",
+            offenders.join("\n")
+        );
+    }
+
     /// **The guard that lets `READ_ONLY` exist at all.**
     ///
     /// Every verb the wrapper skips the transaction for is run against a seeded

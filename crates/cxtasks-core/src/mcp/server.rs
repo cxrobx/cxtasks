@@ -3288,10 +3288,17 @@ impl CxTasksMcp {
         // exactly the inconsistency that makes the feature untrustworthy.
         let task_id = self.resolve_task_id(&params.task_id)?;
         let blocked_by_id = self.resolve_task_id(&params.blocked_by_id)?;
-        let conn = self.open_db()?;
+        let mut conn = self.open_db()?;
         if params.remove.unwrap_or(false) {
-            db::deps::remove(&conn, &task_id, &blocked_by_id)
-                .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
+            // Through the verb table, never `db::deps::remove`: a deletion
+            // reaches the peer only as a recorded verb, and a direct delete
+            // was restored by the next pull (2026-12-01).
+            crate::api::dispatch_synced(
+                &mut conn,
+                "remove_dependency",
+                &serde_json::json!({ "task_id": task_id, "blocked_by_id": blocked_by_id }),
+            )
+            .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
             notify(&Envelope::new("task-updated", &task_id).with_tool("block_task")).await;
             return Self::text("Dependency removed.".to_string());
         }
@@ -3324,10 +3331,20 @@ impl CxTasksMcp {
         let other_task_id = self.resolve_task_id(&params.other_task_id)?;
         let kind = db::relations::RelationKind::parse(&params.relation)
             .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
-        let conn = self.open_db()?;
+        let mut conn = self.open_db()?;
         if params.remove.unwrap_or(false) {
-            db::relations::remove(&conn, &task_id, &other_task_id, kind)
-                .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
+            // Through the verb table so the deletion is queued for the peer
+            // (see `block_task`).
+            crate::api::dispatch_synced(
+                &mut conn,
+                "remove_relation",
+                &serde_json::json!({
+                    "from_task_id": task_id,
+                    "to_task_id": other_task_id,
+                    "kind": kind.as_str(),
+                }),
+            )
+            .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
             notify(&Envelope::new("task-updated", &task_id).with_tool("relate_task")).await;
             notify(&Envelope::new("task-updated", &other_task_id).with_tool("relate_task")).await;
             return Self::text(format!("{} relation removed.", kind.as_str()));
@@ -3371,16 +3388,36 @@ impl CxTasksMcp {
         Parameters(params): Parameters<TagTaskParams>,
     ) -> Result<CallToolResult, McpError> {
         let task_id = self.resolve_task_id(&params.task_id)?;
-        let conn = self.open_db()?;
+        let mut conn = self.open_db()?;
         let removing = params.remove.unwrap_or(false);
-        if !removing {
+        if removing {
+            // A removal is `set_task_tags` with what remains — the verb the
+            // peer already replays — never `db::tags::detach`, whose delete
+            // was never queued and came back on the next pull (2026-12-01).
+            // An existing verb rather than a new one, so a hub on an older
+            // build can still apply it.
+            let drop: Vec<String> = params.tags.iter().map(|t| db::tags::normalize(t)).collect();
+            let current: Vec<String> = db::tags::for_task(&conn, &task_id)
+                .map_err(|e| McpError::internal_error(format!("{e}"), None))?
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            let keep: Vec<String> = current
+                .iter()
+                .filter(|name| !drop.contains(&db::tags::normalize(name)))
+                .cloned()
+                .collect();
+            if keep.len() != current.len() {
+                crate::api::dispatch_synced(
+                    &mut conn,
+                    "set_task_tags",
+                    &serde_json::json!({ "task_id": task_id, "tags": keep }),
+                )
+                .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
+            }
+        } else {
             vet_tags(&conn, &params.tags, params.new_tags.unwrap_or(false))?;
-        }
-        for name in &params.tags {
-            if removing {
-                db::tags::detach(&conn, &task_id, name)
-                    .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
-            } else {
+            for name in &params.tags {
                 db::tags::attach(&conn, &task_id, name)
                     .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
             }
@@ -4083,6 +4120,99 @@ mod tests {
     /// have it" are different guarantees and only the second one holds when the
     /// caller is a model.
     ///
+    /// **A removal made through the MCP reaches the peer** — the 2026-12-01
+    /// bug: `block_task(remove)`, `relate_task(remove)` and `tag_task(remove)`
+    /// deleted their rows straight through `db::*`, so no intent was queued,
+    /// and the next pull from the hub put the dependency back (twice, on a
+    /// live task). A deletion only travels as a recorded verb, so each of
+    /// these must go through `api::dispatch_synced` and land in the outbox.
+    #[tokio::test]
+    async fn an_mcp_removal_is_queued_for_the_peer() {
+        let dir = std::env::temp_dir().join(format!("cxtasks-mcp-rm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let (a, b) = {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            crate::db::schema::initialize(&conn).unwrap();
+            crate::sync::state::set_enabled(&conn, true).unwrap();
+            let a = create(&conn, &NewTask { title: "Acme rollout".into(), ..Default::default() }).unwrap();
+            let b = create(&conn, &NewTask { title: "Globex sign-off".into(), ..Default::default() }).unwrap();
+            db::deps::add(&conn, &a.id, &b.id).unwrap();
+            db::relations::add(&conn, &a.id, &b.id, db::relations::RelationKind::RelatesTo).unwrap();
+            db::tags::attach(&conn, &a.id, "billable").unwrap();
+            db::tags::attach(&conn, &a.id, "quick-win").unwrap();
+            (a, b)
+        };
+        let server = CxTasksMcp::with_mode(db.to_string_lossy().to_string(), McpMode::Interactive);
+
+        server
+            .block_task(Parameters(BlockTaskParams {
+                task_id: a.id.clone(),
+                blocked_by_id: b.id.clone(),
+                remove: Some(true),
+            }))
+            .await
+            .expect("block_task remove");
+        server
+            .relate_task(Parameters(RelateTaskParams {
+                task_id: a.id.clone(),
+                other_task_id: b.id.clone(),
+                relation: "relates_to".into(),
+                remove: Some(true),
+            }))
+            .await
+            .expect("relate_task remove");
+        server
+            .tag_task(Parameters(TagTaskParams {
+                task_id: a.id.clone(),
+                tags: vec!["#Billable".into()],
+                remove: Some(true),
+                new_tags: None,
+            }))
+            .await
+            .expect("tag_task remove");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert!(db::deps::blocked_by(&conn, &a.id).unwrap().is_empty(), "dependency removed locally");
+        assert!(db::relations::related(&conn, &a.id).unwrap().is_empty(), "relation removed locally");
+        let tags: Vec<String> =
+            db::tags::for_task(&conn, &a.id).unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(tags, vec!["quick-win".to_string()], "only the named tag came off");
+
+        let verbs: Vec<(String, serde_json::Value)> = crate::sync::outbox::pending(&conn, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.cmd != crate::sync::sweep::SYNC_UPSERT)
+            .map(|i| (i.cmd, i.args))
+            .collect();
+        let names: Vec<&str> = verbs.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["remove_dependency", "remove_relation", "set_task_tags"],
+            "each MCP removal must be queued as the verb the peer replays: {verbs:?}"
+        );
+        assert_eq!(verbs[0].1["blocked_by_id"], b.id.as_str());
+        assert_eq!(verbs[2].1["tags"], serde_json::json!(["quick-win"]));
+
+        // Removing what is not there queues nothing: no row moved.
+        server
+            .tag_task(Parameters(TagTaskParams {
+                task_id: a.id.clone(),
+                tags: vec!["billable".into()],
+                remove: Some(true),
+                new_tags: None,
+            }))
+            .await
+            .unwrap();
+        let after = crate::sync::outbox::pending(&conn, 50).unwrap();
+        assert_eq!(
+            after.iter().filter(|i| i.cmd == "set_task_tags").count(),
+            1,
+            "a no-op removal must not queue another intent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Uses a real file DB — `:memory:` gives each `open_db` its own empty
     /// database, so the tool would file into one and the assertions would read
     /// another.
