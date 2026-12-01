@@ -1535,10 +1535,13 @@ fn format_tripwire(
             "              monitor:    standing check — complete_task = handled (re-arms, re-checks \
              on the next tick); archive to retire it\n",
         );
-        s.push_str(
+        s.push_str(if t.is_run_watch() {
+            "              clears:     never by a re-check — its run re-arms it; a failed run \
+             leaves it tripped until complete_task\n"
+        } else {
             "              clears:     on its own when a re-check comes back false, unless tagged \
-             'sticky' (an event check, which stays tripped until completed)\n",
-        );
+             'sticky' (an event check, which stays tripped until completed)\n"
+        });
     }
     Some(s)
 }
