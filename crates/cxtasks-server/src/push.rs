@@ -449,6 +449,9 @@ pub fn evidence_line(comment: &str) -> Option<String> {
     Some(format!("{}…", cut.trim_end()))
 }
 
+/// Must match `NotificationRouter.taskCategory` in the iOS client.
+pub const TASK_CATEGORY: &str = "TASK";
+
 pub struct ApnsRequest {
     pub url: String,
     pub headers: Vec<(&'static str, String)>,
@@ -478,6 +481,9 @@ pub fn build_request(device: &Device, notice: &Notice, topic: &str, jwt: &str) -
                 "alert": { "title": notice.title, "body": notice.body },
                 "sound": "default",
                 "thread-id": notice.thread,
+                // The iOS app registers this category with an Open in T3
+                // Session action, so a long-press can start the task.
+                "category": TASK_CATEGORY,
             },
             // `NotificationRouter` resolves this the same way it resolves a
             // local reminder's `ref`, so a tap opens the task.
@@ -725,6 +731,7 @@ mod tests {
         assert_eq!(req.body["ref"], "T635");
         assert_eq!(req.body["aps"]["alert"]["title"], "T635");
         assert_eq!(req.body["aps"]["alert"]["body"], "Reminder test");
+        assert_eq!(req.body["aps"]["category"], "TASK");
 
         let prod = Device { environment: "production".into(), ..dev };
         assert!(build_request(&prod, &task.notice(), "app.cxtasks", "JWT").url.starts_with("https://api.push.apple.com/"));
