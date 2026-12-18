@@ -164,7 +164,7 @@ impl SessionTarget {
     pub fn label(self) -> &'static str {
         match self {
             Self::Herdr => "Herdr",
-            Self::T3 => "T3 Code",
+            Self::T3 => "CX Code",
         }
     }
 
@@ -311,37 +311,100 @@ pub fn open_here(task: &Task, label: &str) -> Result<PathBuf, String> {
     Ok(scratch)
 }
 
-/// The `t3` CLI. launchd's PATH has no Homebrew, so look where it installs.
+/// Where T3/CX Code keeps its runtime state and `userdata/environment-id`.
+pub fn t3_home() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("T3CODE_HOME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".t3"))
+}
+
+/// The `t3` CLI matching the running background service when present, before
+/// falling back to `~/.t3/bin/t3` and Homebrew. The boot service can run a
+/// newer version than Homebrew's launcher, and a mismatched CLI fails with
+/// `ServerOwnsDatabaseError`.
 pub fn t3_cli() -> Option<PathBuf> {
+    t3_cli_in(t3_home().as_deref())
+}
+
+fn t3_cli_in(home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(home) = home {
+        if let Some(version) = active_t3_version(home) {
+            let runtime_bin = home.join("runtime/versions").join(version).join("t3");
+            if runtime_bin.is_file() {
+                return Some(runtime_bin);
+            }
+        }
+        let user_bin = home.join("bin/t3");
+        if user_bin.is_file() {
+            return Some(user_bin);
+        }
+    }
     ["/opt/homebrew/bin/t3", "/usr/local/bin/t3"]
         .iter()
         .map(PathBuf::from)
         .find(|p| p.is_file())
 }
 
-/// The folder behind the single "CXTasks" T3 project that every repo-less
-/// session opens in, so T3's project list doesn't grow an entry per task.
+fn active_t3_version(home: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(home.join("runtime/service-state.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let version = json.get("activeVersion")?.as_str()?.trim();
+    let valid = !version.is_empty()
+        && !version.contains("..")
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'));
+    valid.then(|| version.to_string())
+}
+
+fn is_safe_t3_segment(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else { return false };
+    value.len() <= 200
+        && first.is_ascii_alphanumeric()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+}
+
+fn t3_environment_id_in(home: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(home.join("userdata/environment-id")).ok()?;
+    let env = raw.trim();
+    is_safe_t3_segment(env).then(|| env.to_string())
+}
+
+fn format_t3_session_ref(env: Option<&str>, thread: &str) -> String {
+    match env.filter(|e| is_safe_t3_segment(e)) {
+        Some(env) => format!("t3:{env}/{thread}"),
+        None => format!("t3:{thread}"),
+    }
+}
+
+/// The folder behind the single "CXTasks" project that every repo-less
+/// session opens in, so the project list doesn't grow an entry per task.
 pub fn t3_inbox_dir() -> PathBuf {
     crate::paths::app_data_dir().join("t3-sessions")
 }
 
 /// What a launch left behind: the scratch folder holding its prompt, and where
-/// the session lives when that isn't implied (`t3:<thread id>`).
+/// the session lives when that isn't implied (`t3:<env>/<thread>` or `t3:<thread>`).
 #[derive(Debug, Clone)]
 pub struct Launched {
     pub scratch: PathBuf,
     pub session_ref: Option<String>,
 }
 
-/// Open `task` as a new T3 Code thread on THIS machine, with the same prompt a
-/// Herdr session gets. Returns the thread, or the reason nothing opened.
+/// Open `task` as a new CX Code / T3 thread on THIS machine, with the same
+/// prompt a Herdr session gets. Returns the thread, or the reason nothing opened.
 ///
 /// The thread runs in the task's repo when it has one here; otherwise in the
-/// one CXTasks project. A folder T3 doesn't know yet is added as a project
-/// first, because `thread start` only takes a path inside an existing one.
+/// one CXTasks project. A folder the server doesn't know yet is added as a
+/// project first, because `thread start` only takes a path inside an existing one.
 pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     let t3 = t3_cli()
-        .ok_or_else(|| format!("T3 Code's `t3` CLI isn't installed on {label}, so nothing was opened."))?;
+        .ok_or_else(|| format!("CX Code's `t3` CLI isn't installed on {label}, so nothing was opened."))?;
     let has_repo = task.repo_path.as_deref().is_some_and(|p| !p.trim().is_empty());
     let project = if has_repo {
         resolve_repo_or_home(task).map_err(|e| e.to_string())?
@@ -391,16 +454,17 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
             }
             add.env("PATH", crate::runner::providers::agent_path());
             run_capture(add, None, T3_TIMEOUT)
-                .map_err(|e| format!("Could not add {} to T3 Code: {e}", project.display()))?;
-            start(false).map_err(|e| format!("Could not start a T3 Code thread: {e}"))?
+                .map_err(|e| format!("Could not add {} to CX Code: {e}", project.display()))?;
+            start(false).map_err(|e| format!("Could not start a CX Code session: {e}"))?
         }
-        Err(e) => return Err(format!("Could not start a T3 Code thread: {e}")),
+        Err(e) => return Err(format!("Could not start a CX Code session: {e}")),
     };
     let thread = id.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
     if thread.is_empty() {
-        return Err("T3 Code started no thread and said nothing about why.".into());
+        return Err("CX Code started no session and said nothing about why.".into());
     }
-    Ok(Launched { scratch, session_ref: Some(format!("t3:{thread}")) })
+    let env_id = t3_home().and_then(|h| t3_environment_id_in(&h));
+    Ok(Launched { scratch, session_ref: Some(format_t3_session_ref(env_id.as_deref(), &thread)) })
 }
 
 /// The provider and model a thread gets when its project has no default yet.
@@ -653,18 +717,62 @@ mod tests {
         assert_eq!(SessionTarget::of_run(None), SessionTarget::Herdr);
         assert_eq!(SessionTarget::of_run(Some("t3")), SessionTarget::T3);
         assert_eq!(SessionTarget::of_run(Some("t3:abc")), SessionTarget::T3);
+        assert_eq!(SessionTarget::of_run(Some("t3:env-1/abc")), SessionTarget::T3);
     }
 
     #[test]
-    fn a_t3_request_says_t3_and_a_double_tap_keeps_the_first_target() {
+    fn a_t3_request_says_cx_code_and_a_double_tap_keeps_the_first_target() {
         let c = conn();
         register(&c, "mini", "Mac mini", true, true);
         let t = task(&c, None);
         let a = request(&c, &t.id, SessionTarget::T3).unwrap();
-        assert!(a.message.contains("T3 Code"), "{}", a.message);
+        assert!(a.message.contains("CX Code"), "{}", a.message);
         assert_eq!(a.run.session_id.as_deref(), Some("t3"));
         let b = request(&c, &t.id, SessionTarget::Herdr).unwrap();
         assert_eq!(a.run.id, b.run.id);
-        assert!(b.message.contains("T3 Code"), "says what will actually open: {}", b.message);
+        assert!(b.message.contains("CX Code"), "says what will actually open: {}", b.message);
+    }
+
+    #[test]
+    fn t3_session_ref_carries_environment_id_for_cxcode_links() {
+        assert_eq!(
+            format_t3_session_ref(Some("118c3bea-db79-4448-ae44-6537e44ba770"), "mcp:t-1"),
+            "t3:118c3bea-db79-4448-ae44-6537e44ba770/mcp:t-1"
+        );
+        assert_eq!(format_t3_session_ref(None, "t-1"), "t3:t-1");
+        assert_eq!(format_t3_session_ref(Some("bad/env"), "t-1"), "t3:t-1");
+    }
+
+    #[test]
+    fn t3_cli_prefers_active_service_version_and_reads_environment_id() {
+        let root = std::env::temp_dir().join(format!("cxtasks-t3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("runtime/versions/0.1.16")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("userdata")).unwrap();
+        let active = root.join("runtime/versions/0.1.16/t3");
+        let user_bin = root.join("bin/t3");
+        std::fs::write(&active, "#!/bin/sh\n").unwrap();
+        std::fs::write(&user_bin, "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            root.join("runtime/service-state.json"),
+            r#"{"protocol":3,"activeVersion":"0.1.16"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("userdata/environment-id"), "env-123\n").unwrap();
+
+        assert_eq!(t3_cli_in(Some(&root)), Some(active));
+        assert_eq!(t3_environment_id_in(&root).as_deref(), Some("env-123"));
+
+        std::fs::write(
+            root.join("runtime/service-state.json"),
+            r#"{"protocol":3,"activeVersion":"9.9.9"}"#,
+        )
+        .unwrap();
+        assert_eq!(t3_cli_in(Some(&root)), Some(user_bin));
+
+        std::fs::write(root.join("userdata/environment-id"), "bad/id\n").unwrap();
+        assert_eq!(t3_environment_id_in(&root), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

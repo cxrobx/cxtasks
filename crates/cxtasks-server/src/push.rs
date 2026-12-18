@@ -481,8 +481,8 @@ pub fn build_request(device: &Device, notice: &Notice, topic: &str, jwt: &str) -
                 "alert": { "title": notice.title, "body": notice.body },
                 "sound": "default",
                 "thread-id": notice.thread,
-                // The iOS app registers this category with an Open in T3
-                // Session action, so a long-press can start the task.
+                // The iOS app registers this category with an Open in Session
+                // action, so a long-press can start the task.
                 "category": TASK_CATEGORY,
             },
             // `NotificationRouter` resolves this the same way it resolves a
