@@ -57,7 +57,7 @@ pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 /// Anything else (aliases, Fable, custom ids) is returned as written.
 pub fn current_model_id(model: &str) -> String {
     let m = model.trim();
-    if m.starts_with("gpt-5") {
+    if m.starts_with("gpt-5") { // model-pin-ok: migration map from the retired generation
         return if m.contains("mini") || m.contains("nano") || m.contains("luna") {
             "gpt-6-luna"
         } else if m.contains("terra") {
