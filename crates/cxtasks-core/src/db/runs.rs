@@ -1411,7 +1411,7 @@ pub fn sweep_abandoned(conn: &Connection) -> Result<usize, AppError> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "now".to_string())
     };
-    let n = conn.execute(
+    let mut statement = conn.prepare(
         "UPDATE task_runs
             SET status = ?1,
                 finished_at = datetime('now'),
@@ -1439,29 +1439,65 @@ pub fn sweep_abandoned(conn: &Connection) -> Result<usize, AppError> {
                    AND datetime(heartbeat_at) < datetime(
                            ?6, '-' || ?5 || ' minutes'
                        ))
-            )",
-        params![
-            STATUS_ABANDONED,
-            global,
-            ABANDON_GRACE_MINUTES,
-            me,
-            HEARTBEAT_STALE_MINUTES,
-            foreign_ref
-        ],
+            )
+          RETURNING id,
+              CASE WHEN (host IS NULL OR host = ?4) AND datetime(started_at) <
+                datetime('now', '-' || (COALESCE(timeout_minutes, ?2) + ?3) || ' minutes')
+                THEN 'timeout' ELSE 'heartbeat' END,
+              unixepoch('now') - unixepoch(started_at),
+              COALESCE(timeout_minutes, ?2) + ?3,
+              unixepoch(CASE WHEN host IS NULL OR host = ?4 THEN 'now' ELSE ?6 END)
+                - unixepoch(heartbeat_at)",
     )?;
-    if n > 0 {
-        // Says the DEFAULT cutoff, not the one that fired: with per-run clocks
-        // there may be several. Phrased so it can't be read as a single number
-        // every swept row shared.
+    let mut rows = statement.query(params![
+        STATUS_ABANDONED,
+        global,
+        ABANDON_GRACE_MINUTES,
+        me,
+        HEARTBEAT_STALE_MINUTES,
+        foreign_ref
+    ])?;
+    let mut n = 0;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let reason: String = row.get(1)?;
+        let age: Option<i64> = row.get(2)?;
+        let cutoff: i64 = row.get(3)?;
+        let silence: Option<i64> = row.get(4)?;
         log::warn!(
-            "reclaimed {n} abandoned background run(s), each past its own timeout \
-             + {ABANDON_GRACE_MINUTES}m grace (global timeout {global}m)"
+            "reclaimed background run {id}: {}",
+            sweep_reason(&reason, age, cutoff, silence)
         );
+        n += 1;
     }
+    drop(rows);
+    drop(statement);
     // Unconditional, not only when this sweep reclaimed something: a lease
     // stranded by an earlier sweep (or a binary without this step) clears too.
     crate::db::tripwires::settle_abandoned_check_leases(conn)?;
     Ok(n)
+}
+
+fn sweep_reason(rule: &str, age: Option<i64>, cutoff: i64, silence: Option<i64>) -> String {
+    if rule == "timeout" {
+        format!(
+            "timeout: age {}s exceeds {cutoff}m including {ABANDON_GRACE_MINUTES}m grace",
+            age.unwrap_or_default()
+        )
+    } else {
+        format!(
+            "heartbeat stale for {}s at reference clock (limit {HEARTBEAT_STALE_MINUTES}m)",
+            silence.unwrap_or_default()
+        )
+    }
+}
+
+#[test]
+fn abandonment_diagnostics_distinguish_wall_clock_and_heartbeat() {
+    let wall = sweep_reason("timeout", Some(2120), 35, None);
+    assert!(wall.contains("2120s") && wall.contains("35m"));
+    let beat = sweep_reason("heartbeat", Some(60), 35, Some(361));
+    assert!(beat.contains("heartbeat") && beat.contains("361s") && !beat.contains("timeout"));
 }
 
 /// Background runs started inside the current budget window — the daily cap's
