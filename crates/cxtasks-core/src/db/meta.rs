@@ -715,7 +715,7 @@ mod tests {
     /// old table didn't name was treated as an old one.
     #[test]
     fn a_newer_versioned_model_runs_as_written() {
-        for newer in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-10", "claude-haiku-6", "claude-opus-5-6[1m]"] {
+        for newer in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-10", "claude-haiku-6", "claude-opus-5-6[1m]"] { // model-pin-ok: test data
             assert_eq!(current_model_id(newer), newer);
         }
     }
