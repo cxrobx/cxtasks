@@ -34,7 +34,11 @@ cargo test --workspace -q >/dev/null
 echo "    workspace green, core still builds for Linux"
 
 say "building for linux/amd64 (on this Mac, never on the NAS)"
+# Asked for on every deploy, so the image never keeps a cached, older CLI.
+CLAUDE_CODE_VERSION="$(npm view @anthropic-ai/claude-code version)"
+echo "    Claude Code $CLAUDE_CODE_VERSION"
 docker buildx build --platform linux/amd64 \
+  --build-arg CLAUDE_CODE_VERSION="$CLAUDE_CODE_VERSION" \
   -f deploy/nas/runner/Dockerfile \
   -t "$IMAGE" --load .
 

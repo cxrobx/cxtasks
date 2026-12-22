@@ -51,7 +51,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends git openssh-client tini ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @anthropic-ai/claude-code && npm cache clean --force
+# deploy.sh passes the current version. Unpinned, Docker reuses this layer
+# forever and the CLI goes stale; the model names CXTasks passes (`opus`,
+# `sonnet`) mean the newest release THIS CLI knows, so a stale one runs old models.
+ARG CLAUDE_CODE_VERSION=latest
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
 
 COPY --from=build /src/target/release/cxtasks-runner /usr/local/bin/cxtasks-runner
 COPY --from=build /src/target/release/cxtasks-mcp    /usr/local/bin/cxtasks-mcp
