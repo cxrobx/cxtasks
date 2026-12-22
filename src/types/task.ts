@@ -216,8 +216,9 @@ export const BACKGROUND_INTENTS = [
 }[];
 
 /**
- * **Claude's** background model choices. Sonnet 5.5 is the default — see
- * BudgetSettings.
+ * **Claude's** background model choices. Sonnet is the default — see
+ * BudgetSettings. Family aliases, which the `claude` CLI resolves to the newest
+ * release, so this list never needs a version bump.
  *
  * There is deliberately no Codex equivalent: pinning an OpenAI model name here
  * ships a value that goes stale on someone else's release schedule, and a stale
@@ -225,9 +226,9 @@ export const BACKGROUND_INTENTS = [
  * task with no override uses the CLI's own default.
  */
 export const BG_MODELS = [
-  { value: "claude-sonnet-5-5", label: "Sonnet 5.5 (default)" },
-  { value: "claude-haiku-5-5", label: "Haiku 5.5 (cheapest)" },
-  { value: "claude-opus-5-5", label: "Opus 5.5 (most capable, burns fastest)" },
+  { value: "sonnet", label: "Sonnet (default)" },
+  { value: "haiku", label: "Haiku (cheapest)" },
+  { value: "opus", label: "Opus (most capable, burns fastest)" },
 ] as const;
 
 /**

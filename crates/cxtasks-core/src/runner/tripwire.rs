@@ -1968,8 +1968,8 @@ mod tests {
         t.model = Some("gpt-6.2-sol".into());
         assert_eq!(check_model_for(&t, &settings).as_deref(), Some(settings.model.as_str()));
         t.bg_executor = BackgroundExecutor::Claude;
-        t.model = Some("claude-haiku-5-5".into());
-        assert_eq!(check_model_for(&t, &settings).as_deref(), Some("claude-haiku-5-5"));
+        t.model = Some("haiku".into());
+        assert_eq!(check_model_for(&t, &settings).as_deref(), Some("haiku"));
     }
 
     /// The verdict mapping, including the two cases that must be ERRORS.

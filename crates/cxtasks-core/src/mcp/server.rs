@@ -187,7 +187,7 @@ pub struct FileTaskParams {
     )]
     pub status: Option<String>,
     #[schemars(
-        description = "Model for a background run of this task. For Claude: 'claude-sonnet-5', 'claude-opus-5', 'claude-haiku-5-5' — omit to use the app's background default (Sonnet 5). For Codex: omit to use the Codex CLI's own default, which is almost always right. Only set this if the user asked for a specific model, and make sure it belongs to the executor you chose."
+        description = "Model for a background run of this task. For Claude: 'sonnet', 'opus' or 'haiku' (each is the newest of its family) — omit to use the app's background default. For Codex: omit to use the Codex CLI's own default, which is almost always right. Only set this if the user asked for a specific model, and make sure it belongs to the executor you chose."
     )]
     pub model: Option<String>,
     #[schemars(
@@ -219,7 +219,7 @@ pub struct FileTaskParams {
     )]
     pub bg_run_token_cap: Option<i64>,
     #[schemars(
-        description = "TRIPWIRE — a CONDITION the task waits for, where defer_until is a date. Two kinds. 'script:<name> [arg]' names an executable already in the app's tripwires directory on this Mac (~/Library/Application Support/com.cxtasks.app/tripwires/<name>, must be executable — the call is refused, naming the path, if it isn't there). It is a NAME, never a shell command; the one optional argument is passed as $1 and the script must treat it as untrusted data. Contract: exit 0 = the condition holds and stdout is the evidence; exit 1 = not yet; anything else = error. 'agent:<condition>' is a question in prose ('the README documents the --sync-now flag') answered by a bounded, read-only Claude run in the task's repo (Read/Glob/Grep + get_task, ~100k tokens a check, 12 turns, 10 min, 3M tokens max, Claude only) that ends VERDICT: TRIPPED | NOT_YET | UNSURE — UNSURE counts as a failed check. PREFER script: whenever a command can answer; an agent check costs tokens every time it runs, so set model: claude-haiku-5-5 on the task and leave tripwire_on_trip at surface so a wrong verdict is read before it closes anything. An agent tripwire needs a repo_path (the check runs in it). Either kind: while armed the task is hidden exactly like a deferred one (Open, Inbox, Today, next_task, the background queue) and sits in Waiting; when it trips the task surfaces with the evidence in its comments and a banner is posted. With defer_until also set the check does not run until that date passes. Use this instead of a gate task somebody has to remember to close by hand. Omit for an ordinary task."
+        description = "TRIPWIRE — a CONDITION the task waits for, where defer_until is a date. Two kinds. 'script:<name> [arg]' names an executable already in the app's tripwires directory on this Mac (~/Library/Application Support/com.cxtasks.app/tripwires/<name>, must be executable — the call is refused, naming the path, if it isn't there). It is a NAME, never a shell command; the one optional argument is passed as $1 and the script must treat it as untrusted data. Contract: exit 0 = the condition holds and stdout is the evidence; exit 1 = not yet; anything else = error. 'agent:<condition>' is a question in prose ('the README documents the --sync-now flag') answered by a bounded, read-only Claude run in the task's repo (Read/Glob/Grep + get_task, ~100k tokens a check, 12 turns, 10 min, 3M tokens max, Claude only) that ends VERDICT: TRIPPED | NOT_YET | UNSURE — UNSURE counts as a failed check. PREFER script: whenever a command can answer; an agent check costs tokens every time it runs, so set model: haiku on the task and leave tripwire_on_trip at surface so a wrong verdict is read before it closes anything. An agent tripwire needs a repo_path (the check runs in it). Either kind: while armed the task is hidden exactly like a deferred one (Open, Inbox, Today, next_task, the background queue) and sits in Waiting; when it trips the task surfaces with the evidence in its comments and a banner is posted. With defer_until also set the check does not run until that date passes. Use this instead of a gate task somebody has to remember to close by hand. Omit for an ordinary task."
     )]
     pub tripwire: Option<String>,
     #[schemars(
@@ -454,7 +454,7 @@ pub struct UpdateTaskParams {
     )]
     pub bg_shell_allowed: Option<bool>,
     #[schemars(
-        description = "Model for background runs of this task. Must belong to the task's executor (e.g. claude-sonnet-5 for Claude); omit for the executor's default."
+        description = "Model for background runs of this task. Must belong to the task's executor (e.g. sonnet for Claude); omit for the executor's default."
     )]
     pub model: Option<String>,
     #[schemars(
@@ -466,7 +466,7 @@ pub struct UpdateTaskParams {
     )]
     pub bg_run_token_cap: Option<i64>,
     #[schemars(
-        description = "Set or replace the tripwire: 'script:<name> [arg]' or 'agent:<condition>' — see file_task for both contracts (a script is a name in the tripwires directory, never a command, and $1 is untrusted data to it; an agent check is a bounded read-only Claude run in the task's repo that answers VERDICT: TRIPPED | NOT_YET | UNSURE — prefer script: when a command can answer, set model: claude-haiku-5-5, keep tripwire_on_trip at surface). Pass an empty string to REMOVE it. A new or changed spec re-arms the task, hiding it again until the check trips."
+        description = "Set or replace the tripwire: 'script:<name> [arg]' or 'agent:<condition>' — see file_task for both contracts (a script is a name in the tripwires directory, never a command, and $1 is untrusted data to it; an agent check is a bounded read-only Claude run in the task's repo that answers VERDICT: TRIPPED | NOT_YET | UNSURE — prefer script: when a command can answer, set model: haiku, keep tripwire_on_trip at surface). Pass an empty string to REMOVE it. A new or changed spec re-arms the task, hiding it again until the check trips."
     )]
     pub tripwire: Option<String>,
     #[schemars(

@@ -40,7 +40,7 @@ pub const KEY_BUDGET_RESET_AT: &str = "bg_budget_reset_at";
 /// The T-number counter. Monotonic and **never** rewound — see [`claim_short_id`].
 pub const KEY_NEXT_SHORT_ID: &str = "next_short_id";
 
-/// Background runs default to **Sonnet 5.5**, not the session default.
+/// Background runs default to **Sonnet**, not the session default.
 ///
 /// The token floor per run is model-independent (~40-55k, dominated by the
 /// reloaded `CLAUDE.md`), but subscription rate limits are weighted by model —
@@ -48,13 +48,16 @@ pub const KEY_NEXT_SHORT_ID: &str = "next_short_id";
 /// exactly the case where you want the cheaper model: nobody is watching, the
 /// task is usually mechanical, and the result gets human review anyway.
 /// Override per task, or globally here.
-pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+///
+/// A family alias, never a versioned id: the `claude` CLI resolves it to the
+/// newest release, so a new model needs no change here.
+pub const DEFAULT_MODEL: &str = "sonnet";
 
-/// Maps a stored model id from an earlier generation to the current model for
-/// its tier, so a default or per-task override saved before the models moved
-/// keeps running instead of dying at spawn. Claude ids move to the 5.5 family
-/// (the picker's only entries); OpenAI `gpt-5*` ids move to the gpt-6 tier.
-/// Anything else (aliases, Fable, custom ids) is returned as written.
+/// Moves a model id this app once wrote itself onto its family alias, so a
+/// default or per-task override saved back when the picker held versioned ids
+/// follows new releases instead of staying behind. Those stop at 5.5; anything
+/// newer was typed on purpose and runs as written, as do aliases, Fable and
+/// custom ids. OpenAI `gpt-5*` ids move to the gpt-6 tier (Codex has no alias).
 pub fn current_model_id(model: &str) -> String {
     let m = model.trim();
     if m.starts_with("gpt-5") { // model-pin-ok: migration map from the retired generation
@@ -67,16 +70,24 @@ pub fn current_model_id(model: &str) -> String {
         }
         .into();
     }
-    for (family, current) in [
-        ("claude-haiku-", "claude-haiku-5-5"),
-        ("claude-sonnet-", "claude-sonnet-5-5"),
-        ("claude-opus-", "claude-opus-5-5"),
-    ] {
-        if m.starts_with(family) && !m.starts_with(current) {
-            return current.into();
+    for (family, alias) in
+        [("claude-haiku-", "haiku"), ("claude-sonnet-", "sonnet"), ("claude-opus-", "opus")]
+    {
+        if m.strip_prefix(family).is_some_and(|v| claude_version(v) <= (5, 5)) {
+            return alias.into();
         }
     }
     m.to_string()
+}
+
+/// `5-6` → `(5, 6)`, `5` → `(5, 0)`, `4-5-20251001` → `(4, 5)`. A date straight
+/// after the major (`4-20250514`) is a snapshot, not a minor version, so it
+/// reads as `(4, 0)`.
+fn claude_version(suffix: &str) -> (u32, u32) {
+    let mut parts = suffix.split(['-', '.', '[']).map(|p| p.parse::<u32>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().filter(|n| *n < 1000).unwrap_or(0);
+    (major, minor)
 }
 
 pub const DEFAULT_MAX_CONCURRENT: i64 = 2;
@@ -684,11 +695,12 @@ mod tests {
     }
 
     #[test]
-    fn stored_retired_models_move_to_their_current_tier() {
-        assert_eq!(current_model_id("claude-haiku-4-5-20251001"), "claude-haiku-5-5"); // model-pin-ok: migration input
-        assert_eq!(current_model_id("claude-sonnet-5"), "claude-sonnet-5-5");
-        assert_eq!(current_model_id("claude-opus-5"), "claude-opus-5-5");
-        assert_eq!(current_model_id("claude-opus-5-5"), "claude-opus-5-5");
+    fn stored_versioned_models_move_to_their_family_alias() {
+        assert_eq!(current_model_id("claude-haiku-4-5-20251001"), "haiku"); // model-pin-ok: migration input
+        assert_eq!(current_model_id("claude-opus-4-20250514"), "opus"); // model-pin-ok: migration input
+        assert_eq!(current_model_id("claude-sonnet-5"), "sonnet");
+        assert_eq!(current_model_id("claude-opus-5"), "opus");
+        assert_eq!(current_model_id("claude-opus-5-5"), "opus");
         assert_eq!(current_model_id("claude-fable-5-2"), "claude-fable-5-2");
         assert_eq!(current_model_id("gpt-5.2-codex"), "gpt-6.2-sol"); // model-pin-ok: migration input
         assert_eq!(current_model_id("gpt-5.4-mini"), "gpt-6-luna"); // model-pin-ok: migration input
@@ -696,7 +708,16 @@ mod tests {
         assert_eq!(current_model_id("sonnet"), "sonnet");
         let conn = test_conn();
         set(&conn, KEY_MODEL, "claude-sonnet-4-6").unwrap(); // model-pin-ok: migration input
-        assert_eq!(budget_settings(&conn).model, "claude-sonnet-5-5");
+        assert_eq!(budget_settings(&conn).model, "sonnet");
+    }
+
+    /// Picking Opus 5.6 the day it shipped ran on 5.5, because every id the
+    /// old table didn't name was treated as an old one.
+    #[test]
+    fn a_newer_versioned_model_runs_as_written() {
+        for newer in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-10", "claude-haiku-6", "claude-opus-5-6[1m]"] {
+            assert_eq!(current_model_id(newer), newer);
+        }
     }
 
     #[test]
@@ -711,14 +732,14 @@ mod tests {
                 daily_token_cap: 500_000,
                 run_token_cap: 250_000,
                 max_turns: 12,
-                model: "claude-haiku-5-5".into(),
+                model: "haiku".into(),
                 tripwire_daily_token_cap: 1_000_000,
             },
         )
         .unwrap();
         let s = budget_settings(&conn);
         assert_eq!((s.max_concurrent, s.timeout_minutes, s.daily_run_cap), (3, 45, 5));
-        assert_eq!(s.model, "claude-haiku-5-5");
+        assert_eq!(s.model, "haiku");
         assert_eq!(s.daily_token_cap, 500_000);
         assert_eq!(s.run_token_cap, 250_000);
         assert_eq!(s.max_turns, 12);

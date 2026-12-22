@@ -433,7 +433,7 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
         let mut c = Command::new(&t3);
         c.arg("thread").arg("start").arg("--title").arg(&title);
         if model {
-            c.arg("--provider").arg(T3_FALLBACK_PROVIDER).arg("--model").arg(T3_FALLBACK_MODEL);
+            c.arg("--provider").arg(T3_FALLBACK_PROVIDER).arg("--model").arg(t3_fallback_model());
         }
         c.arg(&project).arg("-");
         c.env("PATH", crate::runner::providers::agent_path());
@@ -468,11 +468,24 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
 }
 
 /// The provider and model a thread gets when its project has no default yet.
-/// T3's names, read off a working thread on the mini (`t3 thread show --json`:
-/// `providerInstanceId`, `model`). Once a project has had a thread, T3 keeps a
-/// default and these stop being used for it.
+/// T3's name for Claude, read off a working thread on the mini (`t3 thread show
+/// --json`: `providerInstanceId`). Once T3 or the project has a default model,
+/// neither this nor [`t3_fallback_model`] is used.
 const T3_FALLBACK_PROVIDER: &str = "claudeAgent";
-const T3_FALLBACK_MODEL: &str = "claude-opus-5-5";
+
+/// The model T3 itself recommends for Claude, from the manifest it keeps up to
+/// date, so no version is named here. `opus` is T3's and the CLI's alias for
+/// the newest Opus, for a T3 that has no manifest yet.
+fn t3_fallback_model() -> String {
+    t3_home().and_then(|h| t3_manifest_model_in(&h)).unwrap_or_else(|| "opus".into())
+}
+
+fn t3_manifest_model_in(home: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(home.join("userdata/model-manifest.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let model = json.pointer("/manifest/providers/claudeAgent/defaults/chat")?.as_str()?.trim();
+    (!model.is_empty() && !model.starts_with('-')).then(|| model.to_string())
+}
 
 /// The longest the runner waits on `t3`. Starting a thread is one local call.
 const T3_TIMEOUT: Duration = Duration::from_secs(60);
@@ -541,6 +554,21 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         db::schema::initialize(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn the_t3_fallback_model_comes_from_t3s_own_manifest() {
+        let home = std::env::temp_dir().join(format!("cxtasks-t3-manifest-{}", uuid::Uuid::new_v4()));
+        assert_eq!(t3_manifest_model_in(&home), None);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let write = |body: &str| std::fs::write(home.join("userdata/model-manifest.json"), body).unwrap();
+        write(r#"{"manifest":{"providers":{"claudeAgent":{"defaults":{"chat":"claude-next"}}}}}"#);
+        assert_eq!(t3_manifest_model_in(&home).as_deref(), Some("claude-next"));
+        write(r#"{"manifest":{"providers":{"claudeAgent":{"defaults":{"chat":"--json"}}}}}"#);
+        assert_eq!(t3_manifest_model_in(&home), None);
+        write("not json");
+        assert_eq!(t3_manifest_model_in(&home), None);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     fn register(conn: &rusqlite::Connection, id: &str, label: &str, live: bool, default: bool) {
