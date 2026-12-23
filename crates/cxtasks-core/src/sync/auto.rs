@@ -96,7 +96,9 @@ pub fn backstop_pass(conn: &mut Connection) -> Result<Option<ReconcileReport>, A
 // work was already going (T1120, 2026-11-04).
 //
 // So the runner's sync thread ticks every [`QUICK_TICK_SECONDS`] and
-// reconciles early for exactly three reasons, each cheap to detect:
+// reconciles early for exactly four reasons, each cheap to detect:
+// * a task was filed here since the last attempt — its T-number is a link the
+//   phone can open at once, and the hub has to hold the row by then,
 // * a run on THIS host started or finished since the last attempt,
 // * a run on this host is in flight and the last attempt is a minute old (the
 //   phone streams its trace from the hub),
@@ -114,6 +116,9 @@ pub const IN_FLIGHT_EVERY_SECONDS: i64 = 60;
 /// before the ordinary cadence: a disagreement that persists is a sync
 /// question, and a loop reconciling every 20 s would only hide it.
 const SAME_MISMATCH_SECONDS: u64 = INTERVAL_SECONDS;
+/// How soon to try again when a pass ran after a task was filed and still
+/// didn't land it: the hub is unreachable, or a push was held back.
+const UNSENT_TASK_RETRY_SECONDS: i64 = 60;
 
 /// Why a quick pass reconciled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +129,8 @@ pub enum QuickReason {
     RunChanged,
     /// A run here is in flight; its trace goes up once a minute.
     RunInFlight,
+    /// A task was filed here that the hub hasn't been given.
+    TaskFiled,
     /// The hub has queued work this replica hasn't pulled.
     NewWork,
 }
@@ -147,10 +154,33 @@ pub fn local_reason(
     if run_changed_since(conn, &host, last) {
         return Some(QuickReason::RunChanged);
     }
+    if task_filed_since(conn, last, now) {
+        return Some(QuickReason::TaskFiled);
+    }
+    if age >= UNSENT_TASK_RETRY_SECONDS {
+        let last_pull = meta::get(conn, state::KEY_LAST_PULL_AT).ok().flatten();
+        if last_pull.is_some_and(|at| task_filed_since(conn, &at, now)) {
+            return Some(QuickReason::TaskFiled);
+        }
+    }
     if age >= IN_FLIGHT_EVERY_SECONDS && running_here(conn, &host) {
         return Some(QuickReason::RunInFlight);
     }
     None
+}
+
+/// `>=`, because `created_at` has whole seconds: a task filed in the same
+/// second as the stamp may have missed that pass, and one spare pass is cheap.
+/// Rows dated after `now` came from a peer whose clock is ahead. Counting them
+/// would reconcile on every tick until this clock caught up.
+fn task_filed_since(conn: &Connection, since: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE datetime(created_at) >= datetime(?1) \
+           AND datetime(created_at) <= datetime(?2))",
+        rusqlite::params![since, crate::recurrence::to_iso(now)],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
 }
 
 fn seconds_since(stamp: &str, now: chrono::DateTime<chrono::Utc>) -> i64 {
@@ -349,6 +379,8 @@ mod tests {
         let task = tasks::create(&conn, &tasks::NewTask { title: "t".into(), ..Default::default() })
             .unwrap()
             .id;
+        // Filed long ago, so only the run below can be the reason.
+        conn.execute("UPDATE tasks SET created_at = datetime('now', '-1 day')", []).unwrap();
         let run = runs::start(&conn, &task, "background", None, BackgroundExecutor::Claude,
                               BackgroundIntent::Work, None).unwrap();
         // Started after an attempt 30 s ago: push it.
@@ -364,6 +396,41 @@ mod tests {
         let _ = run;
         // And the old backstop still wins when nothing has tried for a cadence.
         assert_eq!(local_reason(&conn, Some(&ago(BACKSTOP_AFTER_SECONDS)), now), Some(QuickReason::Backstop));
+    }
+
+    /// T735: filed at 12:40:52, opened on the phone at 12:41, and the hub would
+    /// not have had it until 12:43:52.
+    #[test]
+    fn a_task_filed_here_goes_up_at_once_and_backs_off_when_it_cannot() {
+        use crate::db::tasks;
+        let conn = test_conn();
+        let now = chrono::Utc::now();
+        let ago = |secs: i64| crate::recurrence::to_iso(now - chrono::Duration::seconds(secs));
+        let task = tasks::create(&conn, &tasks::NewTask { title: "t".into(), ..Default::default() })
+            .unwrap()
+            .id;
+        let filed = |at: String| {
+            conn.execute("UPDATE tasks SET created_at = datetime(?1) WHERE id = ?2", [&at, &task]).unwrap();
+        };
+        let pulled = |at: String| meta::set(&conn, state::KEY_LAST_PULL_AT, &at).unwrap();
+
+        filed(ago(5));
+        pulled(ago(120));
+        assert_eq!(local_reason(&conn, Some(&ago(120)), now), Some(QuickReason::TaskFiled));
+        assert_eq!(local_reason(&conn, Some(&ago(1)), now), None, "never inside the gap");
+
+        // Tried since, and it didn't land: once a minute, not every tick.
+        filed(ago(100));
+        assert_eq!(local_reason(&conn, Some(&ago(30)), now), None);
+        assert_eq!(local_reason(&conn, Some(&ago(70)), now), Some(QuickReason::TaskFiled));
+
+        // It landed: quiet again.
+        pulled(ago(70));
+        assert_eq!(local_reason(&conn, Some(&ago(70)), now), None);
+
+        // A peer's clock running ahead is not a reason to reconcile forever.
+        filed(ago(-600));
+        assert_eq!(local_reason(&conn, Some(&ago(30)), now), None);
     }
 
     #[test]

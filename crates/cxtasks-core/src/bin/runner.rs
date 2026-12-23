@@ -318,7 +318,7 @@ fn main() -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_secs(3));
         });
         // Every 3 s, but a full reconcile only for a reason
-        // (`auto::quick_pass`): the old backstop, run activity here, or work
+        // (`auto::quick_pass`): the old backstop, run activity or a task filed here, or work
         // queued on the hub that this replica hasn't pulled — which is what
         // makes a request from the phone start in seconds, not minutes.
         std::thread::spawn(|| loop {

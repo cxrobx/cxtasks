@@ -40,7 +40,9 @@ a task" would soon forget that completion creates the next recurrence instance, 
 - While the app is open it reconciles every five minutes, on its own thread in
   `src-tauri/src/lib.rs` (`cxtasks_core::sync::auto`).
 - The runner's sync thread runs `auto::quick_pass` every 3 seconds
-  (`QUICK_TICK_SECONDS`), and it covers two cases. With the app closed it steps in once the
+  (`QUICK_TICK_SECONDS`), and it covers three cases. A task filed here goes up on the next
+  tick, so its T-number opens on the phone straight away (once a minute while the hub can't
+  take it). With the app closed it steps in once the
   last attempt is over six minutes old, so a tripwire result reaches the hub either way. It
   also reconciles at once when a run here starts or finishes, each minute while one is in
   flight, and when the hub holds queued work or a session request this replica hasn't
