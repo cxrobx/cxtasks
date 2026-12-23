@@ -971,8 +971,8 @@ and after launch the runner rewrites it to `t3:<thread id>`
 syncs). `session::open_t3_here` sends the SAME foreground prompt a Herdr tab
 gets, via `t3 thread start --title "T<N>: …" <project> -` on stdin, with the
 login-shell PATH. The project is the task's repo; a task with no repo goes to
-the one "CXTasks" T3 project backed by `<data dir>/t3-sessions`, so T3's project
-list doesn't grow an entry per task. A folder T3 doesn't know is added with
+T3's own "No project" (`~/.t3/scratch`, or under `T3CODE_HOME`), which gives each
+thread its own folder. A folder T3 doesn't know is added with
 `t3 project add` and the start retried once (`t3` answers "No T3 Code project
 matches …" and exits 1). A runner that predates the target opens Herdr for any
 request, which is harmless. The phone picks the target in its Settings (T3 by

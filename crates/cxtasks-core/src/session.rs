@@ -382,10 +382,10 @@ fn format_t3_session_ref(env: Option<&str>, thread: &str) -> String {
     }
 }
 
-/// The folder behind the single "CXTasks" project that every repo-less
-/// session opens in, so the project list doesn't grow an entry per task.
-pub fn t3_inbox_dir() -> PathBuf {
-    crate::paths::app_data_dir().join("t3-sessions")
+/// The folder behind T3's own "No project", where every repo-less session
+/// opens. T3 gives each thread in it a folder of its own.
+fn t3_no_project_dir(home: &Path) -> PathBuf {
+    home.join("scratch")
 }
 
 /// What a launch left behind: the scratch folder holding its prompt, and where
@@ -399,8 +399,8 @@ pub struct Launched {
 /// Open `task` as a new CX Code / T3 thread on THIS machine, with the same
 /// prompt a Herdr session gets. Returns the thread, or the reason nothing opened.
 ///
-/// The thread runs in the task's repo when it has one here; otherwise in the
-/// one CXTasks project. A folder the server doesn't know yet is added as a
+/// The thread runs in the task's repo when it has one here; otherwise in
+/// T3's "No project". A folder the server doesn't know yet is added as a
 /// project first, because `thread start` only takes a path inside an existing one.
 pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     let t3 = t3_cli()
@@ -409,7 +409,8 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     let project = if has_repo {
         resolve_repo_or_home(task).map_err(|e| e.to_string())?
     } else {
-        let dir = t3_inbox_dir();
+        let home = t3_home().ok_or("Could not find CX Code's home folder, so nothing was opened.")?;
+        let dir = t3_no_project_dir(&home);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         dir
     };
@@ -426,7 +427,7 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     };
 
     // `model` is only passed when the project has no default of its own (a
-    // project T3 has never opened a thread in, like the CXTasks one): then
+    // project T3 has never opened a thread in): then
     // `t3` refuses with "Pass modelSelection: the project has no default
     // model", and the start is retried with T3_FALLBACK_*.
     let start = |model: bool| {
@@ -450,7 +451,8 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
             let mut add = Command::new(&t3);
             add.arg("project").arg("add").arg(&project);
             if !has_repo {
-                add.arg("--title").arg("CXTasks");
+                // The title T3 gives it when it makes this project itself.
+                add.arg("--title").arg("No project");
             }
             add.env("PATH", crate::runner::providers::agent_path());
             run_capture(add, None, T3_TIMEOUT)
@@ -790,6 +792,8 @@ mod tests {
 
         assert_eq!(t3_cli_in(Some(&root)), Some(active));
         assert_eq!(t3_environment_id_in(&root).as_deref(), Some("env-123"));
+        // T3 finds its "No project" by this exact path under its home.
+        assert_eq!(t3_no_project_dir(&root), root.join("scratch"));
 
         std::fs::write(
             root.join("runtime/service-state.json"),
