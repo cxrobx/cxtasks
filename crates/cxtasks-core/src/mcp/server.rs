@@ -29,7 +29,7 @@ use crate::mcp::bridge::{notify, Envelope};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, Content, InitializeRequestParams, InitializeResult, ServerCapabilities,
+    CallToolResult, ContentBlock, InitializeRequestParams, InitializeResult, ServerCapabilities,
     ServerInfo,
 };
 use rmcp::service::RequestContext;
@@ -1117,7 +1117,7 @@ impl CxTasksMcp {
     }
 
     fn text(body: String) -> Result<CallToolResult, McpError> {
-        Ok(CallToolResult::success(vec![Content::text(body)]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(body)]))
     }
 }
 
