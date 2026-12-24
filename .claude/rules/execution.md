@@ -970,11 +970,21 @@ and after launch the runner rewrites it to `t3:<thread id>`
 (`db::runs::record_session_ref`, which moves `finished_at` so the reference
 syncs). `session::open_t3_here` sends the SAME foreground prompt a Herdr tab
 gets, via `t3 thread start --title "T<N>: …" <project> -` on stdin, with the
-login-shell PATH. The project is the task's repo; a task with no repo goes to
-T3's own "No project" (`~/.t3/scratch`, or under `T3CODE_HOME`), which gives each
-thread its own folder. A folder T3 doesn't know is added with
-`t3 project add` and the start retried once (`t3` answers "No T3 Code project
-matches …" and exits 1). A runner that predates the target opens Herdr for any
+login-shell PATH. The project is the task's repo. The launch runs `t3 project add`
+on it first, every time: `thread start` picks the nearest project CONTAINING a
+path, so with a T3 project for `~/Projects` an unknown repo opened there, in the
+wrong folder and with no error. Adding also restores an archived project; "already
+exists" is the ordinary answer and is ignored. The path is resolved through
+symlinks first, because T3 compares it as text and would add one folder twice.
+
+A task with no repo is routed first (`session::route`, called by `session_pass`,
+both targets): its own project's repo, else the one project its TITLE names, else
+unrouted, which in T3 is its own "No project" (`~/.t3/scratch`, or under
+`T3CODE_HOME`), where each thread gets its own folder. Notes are not read: on 409
+labelled tasks (2026-12-23) title names were right 66 of 73 times and notes 61 of
+97. The guess applies to the launch only and is never saved to the task, whose
+blank is a choice (invariant 17). The Mac app's own dispatch does not route.
+A runner that predates the target opens Herdr for any
 request, which is harmless. The phone picks the target in its Settings (T3 by
 default); a double tap returns the waiting request and names ITS target.
 

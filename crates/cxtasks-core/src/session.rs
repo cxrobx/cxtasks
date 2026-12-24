@@ -135,8 +135,8 @@ pub struct SessionRequest {
 pub enum SessionTarget {
     /// A fresh Claude tab in the task's Herdr space (`cx-open-in-herdr`).
     Herdr,
-    /// A new T3 Code thread in the task's repo, or in the one "CXTasks"
-    /// project for a task with no repo (`t3 thread start`).
+    /// A new T3 Code thread in the project for the task's repo ([`route`]
+    /// finds one for a task without it), else in T3's "No project".
     T3,
 }
 
@@ -311,6 +311,91 @@ pub fn open_here(task: &Task, label: &str) -> Result<PathBuf, String> {
     Ok(scratch)
 }
 
+/// `task` as a requested session should open it: a task with no repo gets the
+/// one its content points at, on this copy only. The stored task keeps its
+/// blank, which is a choice (invariant 17), and a guess is not the user's edit.
+///
+/// Its own project decides when it has one. Otherwise the TITLE must name
+/// exactly one project that has a repo; none or several leaves it unrouted.
+/// The notes are not read: replayed on 409 tasks with a known repo
+/// (2026-12-23), names in the title were right 66 times of 73, names in the
+/// notes 61 of 97, because notes mention other projects in passing.
+pub fn route(conn: &rusqlite::Connection, task: &Task) -> Result<Task, AppError> {
+    let mut routed = task.clone();
+    if task.repo_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        return Ok(routed);
+    }
+    let project = match task.project.as_deref().filter(|p| !p.trim().is_empty()) {
+        Some(own) => own.to_string(),
+        None => {
+            let mut named: Vec<String> = Vec::new();
+            for project in db::projects::list(conn, false)? {
+                if names_project(&task.title, &project.name)
+                    && db::projects::primary_repo(conn, &project.name)?.is_some()
+                {
+                    named.push(project.name);
+                }
+            }
+            match <[String; 1]>::try_from(named) {
+                Ok([only]) => only,
+                Err(_) => return Ok(routed),
+            }
+        }
+    };
+    // A product's iOS repo only when the title says so; otherwise its primary.
+    let ios = words(&task.title)
+        .any(|w| matches!(w.to_lowercase().as_str(), "ios" | "iphone" | "ipad" | "testflight"));
+    let ios_repo = if ios {
+        db::projects::list_repos(conn, &project)?
+            .into_iter()
+            .map(|r| r.repo_path)
+            .find(|p| Path::new(p).components().any(|c| c.as_os_str() == "xcode" || c.as_os_str() == "ios"))
+    } else {
+        None
+    };
+    let repo = match ios_repo {
+        Some(repo) => Some(repo),
+        None => db::projects::primary_repo(conn, &project)?,
+    };
+    // A repo this machine doesn't have is no reason to refuse the session.
+    if let Some(repo) = repo.filter(|p| Path::new(p).is_dir()) {
+        log::info!("session: task {} has no repo; opening it in {repo} ({project})", task.id);
+        routed.repo_path = Some(repo);
+        routed.project = Some(project);
+    }
+    Ok(routed)
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+}
+
+/// Does `text` name `project`? Spacing and case don't matter ("Quick Ask",
+/// "quickask"), except for a project that is one ordinary-looking word
+/// ("Harness"): that needs its own capitals, so "a good harness" isn't one.
+/// Whole words only, so "Acme" is not in "Acmeville".
+fn names_project(text: &str, project: &str) -> bool {
+    let name: Vec<&str> = words(project).collect();
+    let squashed = name.concat().to_lowercase();
+    if squashed.is_empty() {
+        return false;
+    }
+    let text: Vec<&str> = words(text).collect();
+    if let [word] = name[..] {
+        let mut chars = word.chars();
+        if chars.next().is_some_and(char::is_uppercase) && chars.as_str().chars().all(char::is_lowercase) {
+            return text.contains(&word);
+        }
+    }
+    // Under five letters a name counts only as it is spelled, never glued
+    // together from its neighbours.
+    let longest = if squashed.chars().count() < 5 { name.len() } else { name.len().max(3) };
+    (0..text.len()).any(|start| {
+        (1..=longest.min(text.len() - start))
+            .any(|n| text[start..start + n].concat().to_lowercase() == squashed)
+    })
+}
+
 /// Where T3/CX Code keeps its runtime state and `userdata/environment-id`.
 pub fn t3_home() -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("T3CODE_HOME") {
@@ -400,20 +485,41 @@ pub struct Launched {
 /// prompt a Herdr session gets. Returns the thread, or the reason nothing opened.
 ///
 /// The thread runs in the task's repo when it has one here; otherwise in
-/// T3's "No project". A folder the server doesn't know yet is added as a
-/// project first, because `thread start` only takes a path inside an existing one.
+/// T3's "No project". The repo is added as a project first, every time:
+/// `thread start` takes the nearest project CONTAINING a path, so with one for
+/// `~` or `~/Projects` a repo T3 doesn't know opened there instead, in the
+/// wrong folder and with no error. Adding also restores an archived project,
+/// and T3 refuses a duplicate, which is the ordinary case.
 pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     let t3 = t3_cli()
         .ok_or_else(|| format!("CX Code's `t3` CLI isn't installed on {label}, so nothing was opened."))?;
     let has_repo = task.repo_path.as_deref().is_some_and(|p| !p.trim().is_empty());
     let project = if has_repo {
-        resolve_repo_or_home(task).map_err(|e| e.to_string())?
+        real_folder(resolve_repo_or_home(task).map_err(|e| e.to_string())?)
     } else {
         let home = t3_home().ok_or("Could not find CX Code's home folder, so nothing was opened.")?;
         let dir = t3_no_project_dir(&home);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         dir
     };
+    let add_project = || {
+        let mut add = Command::new(&t3);
+        add.arg("project").arg("add").arg(&project);
+        if !has_repo {
+            // The title T3 gives it when it makes this project itself.
+            add.arg("--title").arg("No project");
+        }
+        add.env("PATH", crate::runner::providers::agent_path());
+        run_capture(add, None, T3_TIMEOUT)
+    };
+    if has_repo {
+        match add_project() {
+            Err(e) if !already_a_project(&e) => {
+                return Err(format!("Could not add {} to CX Code: {e}", project.display()))
+            }
+            _ => {}
+        }
+    }
     // The prompt is built for the task's own folder (repo or scratch), exactly
     // as for Herdr, and kept in the scratch folder for the record.
     let prompt_cwd = foreground_repo(task, true, None).map_err(|e| e.to_string())?;
@@ -448,14 +554,7 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     let id = match start(false) {
         Ok(out) => out,
         Err(first) if first.to_lowercase().contains("no t3 code project") => {
-            let mut add = Command::new(&t3);
-            add.arg("project").arg("add").arg(&project);
-            if !has_repo {
-                // The title T3 gives it when it makes this project itself.
-                add.arg("--title").arg("No project");
-            }
-            add.env("PATH", crate::runner::providers::agent_path());
-            run_capture(add, None, T3_TIMEOUT)
+            add_project()
                 .map_err(|e| format!("Could not add {} to CX Code: {e}", project.display()))?;
             start(false).map_err(|e| format!("Could not start a CX Code session: {e}"))?
         }
@@ -467,6 +566,18 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     }
     let env_id = t3_home().and_then(|h| t3_environment_id_in(&h));
     Ok(Launched { scratch, session_ref: Some(format_t3_session_ref(env_id.as_deref(), &thread)) })
+}
+
+/// The folder itself, not a symlinked spelling of it. `t3 project add` compares
+/// paths as text, so a repo filed as `/Users/<old name>/…` on a Mac where that
+/// is a symlink would become a second project for one folder.
+fn real_folder(path: PathBuf) -> PathBuf {
+    path.canonicalize().unwrap_or(path)
+}
+
+/// `t3 project add`'s answer for a folder that already has an active project.
+fn already_a_project(error: &str) -> bool {
+    error.to_lowercase().contains("project already exists")
 }
 
 /// The provider and model a thread gets when its project has no default yet.
@@ -806,5 +917,83 @@ mod tests {
         assert_eq!(t3_environment_id_in(&root), None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_title_names_a_project_only_as_whole_words() {
+        for (title, project, hit) in [
+            ("Add user memory to Acme Portal", "Acme Portal", true),
+            ("fix the acmeportal login", "Acme Portal", true),
+            ("Check Globexbuddy SEO", "globexbuddy", true),
+            ("Rebuild the globex buddy app", "GlobexBuddy", true),
+            ("Move to Acmeville", "Acme", false),
+            ("Tune the Harness hooks", "Harness", true),
+            ("a good harness for the dog", "Harness", false),
+            ("Send the QRF invoice", "QRF", true),
+            ("q r f", "QRF", false),
+            ("Renew the credential", "Acme Portal", false),
+            ("anything", "&", false),
+        ] {
+            assert_eq!(names_project(title, project), hit, "{title:?} / {project:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_with_no_repo_is_routed_by_its_project_then_its_title() {
+        let c = conn();
+        let root = std::env::temp_dir().join(format!("cxtasks-route-{}", uuid::Uuid::new_v4()));
+        let dir = |name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_string_lossy().to_string()
+        };
+        let (web, ios, globex) = (dir("acme"), dir("xcode/acme"), dir("globex"));
+        db::projects::add_repo(&c, "Acme Portal", &web, true).unwrap();
+        db::projects::add_repo(&c, "Acme Portal", &ios, false).unwrap();
+        db::projects::add_repo(&c, "Globex", &globex, true).unwrap();
+        db::projects::add_repo(&c, "Initech", &root.join("gone").to_string_lossy(), true).unwrap();
+        db::projects::create(&c, "Errands", Default::default(), None).unwrap();
+        let at = |title: &str, project: Option<&str>, body: Option<&str>| {
+            let mut t = task(&c, None);
+            t.title = title.into();
+            t.project = project.map(str::to_string);
+            t.body = body.map(str::to_string);
+            t.repo_path = None;
+            route(&c, &t).unwrap().repo_path
+        };
+        assert_eq!(at("Add memory to Acme Portal", None, None), Some(web.clone()));
+        assert_eq!(at("Fix paste in the acme portal iOS app", None, None), Some(ios));
+        assert_eq!(at("Fix paste", Some("Globex"), None), Some(globex.clone()));
+        assert_eq!(at("Copy it from Acme Portal", Some("Globex"), None), Some(globex));
+        // Nothing to go on, or too much: it stays in No project.
+        assert_eq!(at("Renew the credential", None, Some("Acme Portal's key")), None);
+        assert_eq!(at("Move Acme Portal and Globex off paid mail", None, None), None);
+        assert_eq!(at("Errands: call Acme Portal", Some("Errands"), None), None);
+        assert_eq!(at("Fix Initech", None, None), None, "a repo this machine doesn't have");
+
+        let mut own = task(&c, None);
+        own.title = "Acme Portal".into();
+        own.repo_path = Some("/somewhere/else".into());
+        assert_eq!(route(&c, &own).unwrap().repo_path.as_deref(), Some("/somewhere/else"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_symlinked_repo_path_is_the_folder_t3_already_knows() {
+        let root = std::env::temp_dir().join(format!("cxtasks-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("home/acme")).unwrap();
+        std::os::unix::fs::symlink(root.join("home"), root.join("old-home")).unwrap();
+        assert_eq!(real_folder(root.join("old-home/acme")), real_folder(root.join("home/acme")));
+        assert!(real_folder(root.join("old-home/acme")).ends_with("home/acme"));
+        assert_eq!(real_folder(root.join("gone")), root.join("gone"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_existing_t3_project_is_not_a_failure_to_add_one() {
+        assert!(already_a_project(
+            "ERROR (#2): ProjectAlreadyExistsError: An active project already exists for '/r/acme'."
+        ));
+        assert!(!already_a_project("T3 Code isn't running."));
     }
 }

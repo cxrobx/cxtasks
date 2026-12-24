@@ -148,7 +148,13 @@ where
             log::warn!("session: could not note the claim of run {}: {e}", run.id);
         }
         let target = crate::session::SessionTarget::of_run(run.session_id.as_deref());
-        match open(&task, target) {
+        // For the launch only: everything below still writes to the stored task.
+        // The request is already claimed, so a routing error can't end the pass.
+        let routed = crate::session::route(conn, &task).unwrap_or_else(|e| {
+            log::warn!("session: could not route task {}: {e}", task.id);
+            task.clone()
+        });
+        match open(&routed, target) {
             Ok(launched) => {
                 db::runs::record_session_launch(
                     conn,
@@ -302,6 +308,28 @@ mod tests {
         assert_eq!(row.status, runs::FOREGROUND_STATUS);
         assert_eq!(row.session_id.as_deref(), Some("t3:thread-123"));
         assert_eq!(row.scratch_dir.as_deref(), Some("/scratch/t3"));
+    }
+
+    #[test]
+    fn a_task_with_no_repo_opens_in_the_one_its_title_names_and_keeps_its_blank() {
+        let f = fixture();
+        let repo = f.claims.join("acme");
+        std::fs::create_dir_all(&repo).unwrap();
+        let path = repo.to_string_lossy().to_string();
+        db::projects::add_repo(&f.conn, "Acme Portal", &path, true).unwrap();
+        let task = create(&f.conn, &NewTask {
+            title: "Add memory to acme portal".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        runs::request_session(&f.conn, &task.id, "mini", task.bg_intent, None).unwrap();
+        let open = herdr(|t| {
+            assert_eq!(t.repo_path.as_deref(), Some(path.as_str()));
+            Ok(PathBuf::from("/scratch/routed"))
+        });
+        assert_eq!(session_pass(&f.conn, &host(&f, "mini"), None, &f.claims, open).unwrap(), 1);
+        let stored = db::tasks::get(&f.conn, &task.id).unwrap().unwrap();
+        assert_eq!((stored.repo_path, stored.project), (None, None));
     }
 
     #[test]
