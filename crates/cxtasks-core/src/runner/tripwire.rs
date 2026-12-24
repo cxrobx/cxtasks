@@ -247,7 +247,16 @@ pub fn script_pass(
         // one of them miss its lease.
         let mut conn = conn;
         let settings = db::meta::budget_settings(&conn);
+        // Every brief before any interpretation: a phone is waiting for a brief,
+        // and nobody is waiting for a reading.
         for p in &pending {
+            if crate::paths::background_paused() {
+                log::info!("tripwire: kill switch tripped; not reading the rest");
+                return;
+            }
+            brief_one(&mut conn, p, &settings);
+        }
+        for p in pending.iter().filter(|p| p.wants_interpretation()) {
             if crate::paths::background_paused() {
                 log::info!("tripwire: kill switch tripped; not interpreting the rest");
                 break;
@@ -467,7 +476,13 @@ pub fn agent_pass(
             RunKind::Check,
         );
         match super::open_db() {
-            Ok(conn) => finish_check(&conn, &task, &run_id, &outcome),
+            Ok(mut conn) => {
+                if finish_check(&conn, &task, &run_id, &outcome) && !crate::paths::background_paused() {
+                    let settings = db::meta::budget_settings(&conn);
+                    let evidence = outcome.result_text.clone().unwrap_or_default();
+                    brief_one(&mut conn, &Pending { task: task.clone(), evidence }, &settings);
+                }
+            }
             // The lease and the run row both expire on their own clocks; the
             // next tick reclaims the tripwire and the sweep the row.
             Err(e) => log::error!("tripwire: could not open the database to record check {run_id}: {e}"),
@@ -485,7 +500,10 @@ pub fn agent_pass(
 /// comment on a TRANSITION, and a not-yet is deliberately silent (a check
 /// that commented "not yet" every hour would bury the log). The run row
 /// carries the full message for anyone who wants to read the reasoning.
-pub fn finish_check(conn: &Connection, task: &Task, run_id: &str, outcome: &RunOutcome) {
+///
+/// Returns whether this check TRIPPED the task, which is what earns a brief.
+pub fn finish_check(conn: &Connection, task: &Task, run_id: &str, outcome: &RunOutcome) -> bool {
+    let mut tripped = false;
     let tw = verdict_outcome(outcome);
     log::info!(
         "tripwire: {} agent check → {} ({} tokens)",
@@ -498,7 +516,10 @@ pub fn finish_check(conn: &Connection, task: &Task, run_id: &str, outcome: &RunO
     );
     let disposition = match db::tripwires::record_check(conn, &task.id, run_id, &tw, outcome) {
         Ok(recorded) => {
-            if let Some(t) = recorded.transition { announce(task, &t); }
+            if let Some(t) = recorded.transition {
+                tripped = matches!(t, Transition::Tripped { .. });
+                announce(task, &t);
+            }
             if recorded.discarded { "discarded" } else { "accepted" }
         }
         Err(e) => {
@@ -525,6 +546,7 @@ pub fn finish_check(conn: &Connection, task: &Task, run_id: &str, outcome: &RunO
         .enable_all()
         .build()
         .map(|rt| rt.block_on(crate::mcp::bridge::notify_delivered(&env)));
+    tripped
 }
 
 /// A run's outcome, read as a tripwire attempt.
@@ -580,7 +602,8 @@ fn record_and_announce(conn: &Connection, task: &Task, lease_id: &str, outcome: 
     }
 }
 
-/// A trip that asked to be INTERPRETED, with its evidence in full.
+/// A trip waiting to be read (briefed, and interpreted when its `on_trip` asks),
+/// with its evidence in full.
 ///
 /// The evidence here is what the script actually wrote (bounded by
 /// [`CAPTURE_BYTES`]), not the `last_note` the attempt stored — `bound_note`
@@ -594,11 +617,17 @@ pub struct Pending {
     pub evidence: String,
 }
 
+impl Pending {
+    pub fn wants_interpretation(&self) -> bool {
+        crate::tripwire::OnTrip::from_db(self.task.tripwire_on_trip.as_deref()).wants_interpretation()
+    }
+}
+
 /// Evaluate each claimed attempt in turn and record it. Announces every
 /// transition AFTER its transaction commits.
 ///
-/// Returns the transitions **and** the trips whose `on_trip` asked for an
-/// interpretation. It returns them rather than launching them so this function
+/// Returns the transitions **and** the trips with evidence to read: each gets a
+/// brief, and an interpretation too when its `on_trip` asked for one. It returns them rather than launching them so this function
 /// stays free of `claude -p`: it is the one the tests drive directly, and a
 /// spawn hidden in here would make every tripwire test either spend tokens or
 /// need a fake CLI.
@@ -644,19 +673,15 @@ pub fn run_claimed(
                     log::info!("tripwire: attempt on {} discarded (task changed or lease lost)", c.task.id);
                 }
                 if let Some(t) = recorded.transition {
-                    // Only a committed TRIP earns an interpretation, and only
+                    // Only a committed TRIP earns a reading, and only
                     // one that was not discarded — reading the output of a
                     // check nobody is waiting for any more would comment on a
                     // task whose spec has since changed.
-                    if matches!(t, Transition::Tripped { .. })
-                        && crate::tripwire::OnTrip::from_db(c.task.tripwire_on_trip.as_deref())
-                            .wants_interpretation()
-                    {
+                    if matches!(t, Transition::Tripped { .. }) {
                         let evidence = outcome.note().trim().to_string();
                         if evidence.is_empty() {
                             log::info!(
-                                "tripwire: {} asked for an interpretation and the check produced \
-                                 no output, so there is nothing to read",
+                                "tripwire: {} tripped with no output, so there is nothing to read",
                                 c.task.id
                             );
                         } else {
@@ -869,6 +894,140 @@ pub fn interpret_one(conn: &mut Connection, p: &Pending, settings: &BudgetSettin
     // the per-task scratch dir, which keeps the prompt and the evidence.
     let _ = std::fs::remove_dir_all(&repo);
     true
+}
+
+/// How long a brief waits for a free slot. A trip that starts its own agent run,
+/// or a check still finishing, holds one for a moment; the phone's push waits
+/// longer than this plus [`tripwire::BRIEF_TIMEOUT_MINUTES`].
+const BRIEF_SLOT_WAIT: Duration = Duration::from_secs(45);
+
+/// The bounds one brief runs under. The model is the brief's own, never the
+/// task's: see [`tripwire::BRIEF_MODEL`].
+pub fn brief_limits(task: &Task, settings: &BudgetSettings) -> RunLimits {
+    RunLimits {
+        timeout: Duration::from_secs(tripwire::BRIEF_TIMEOUT_MINUTES as u64 * 60),
+        model: Some(tripwire::BRIEF_MODEL.into()),
+        ..interpret_limits(task, settings)
+    }
+}
+
+/// Write the two lines a phone shows for this trip ([`tripwire::Brief`]).
+///
+/// The same admission, slot and zero-tool grant as [`interpret_one`], and the
+/// same rule for refusals: a log line only. Without a brief the push falls back
+/// to the evidence, which is what it always sent.
+pub fn brief_one(conn: &mut Connection, p: &Pending, settings: &BudgetSettings) -> bool {
+    let label = p.task.short_id.map(|n| format!("T{n}")).unwrap_or_else(|| p.task.id.clone());
+    if p.evidence.trim().is_empty() {
+        return false;
+    }
+    // Re-read: the trip changed the status, and the brief must say whether an
+    // agent already has it.
+    let task = match db::tasks::get(conn, &p.task.id) {
+        Ok(Some(t)) => t,
+        _ => return false,
+    };
+    let limits = brief_limits(&task, settings);
+    match admit_interpret(
+        db::runs::total_tokens_today(conn).unwrap_or(0),
+        settings.daily_token_cap,
+        db::runs::tripwire_tokens_today(conn).unwrap_or(0),
+        settings.tripwire_daily_token_cap,
+        limits.token_ceiling,
+    ) {
+        InterpretAdmission::Admitted => {}
+        other => {
+            log::info!("tripwire: {label} tripped but got no brief — {other:?}");
+            return false;
+        }
+    }
+    let Some(cli) = crate::runner::Provider::Claude.find_cli() else {
+        log::warn!("tripwire: {label} got no brief: the Claude CLI wasn't found on this host");
+        return false;
+    };
+    let deadline = Instant::now() + BRIEF_SLOT_WAIT;
+    let run = loop {
+        match db::runs::start_interpret(
+            conn,
+            &task.id,
+            settings.max_concurrent,
+            tripwire::BRIEF_TIMEOUT_MINUTES,
+        ) {
+            Ok(Some(r)) => break r,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_secs(3)),
+            Ok(None) => {
+                log::info!("tripwire: {label} got no brief: no free slot");
+                return false;
+            }
+            Err(e) => {
+                log::warn!("tripwire: could not start a brief for {label}: {e}");
+                return false;
+            }
+        }
+    };
+    let staged = crate::dispatch::write_interpret_evidence(&task, &p.evidence)
+        .map_err(|e| e.to_string())
+        .and_then(|_| interpret_cwd(&run.id));
+    let cwd = match staged {
+        Ok(c) => c,
+        Err(reason) => {
+            let outcome = crate::runner::RunOutcome::default_failed(
+                BackgroundExecutor::Claude,
+                format!("Brief refused: {reason}"),
+            );
+            let _ = db::runs::finish(conn, &run.id, &outcome);
+            return false;
+        }
+    };
+    let outcome = crate::runner::run_one_recorded(
+        &task,
+        &cwd,
+        crate::runner::Provider::Claude,
+        &cli,
+        &limits,
+        &run.id,
+        RunKind::Brief,
+    );
+    let _ = std::fs::remove_dir_all(&cwd);
+    finish_brief(conn, &task, &run.id, &outcome)
+}
+
+/// Close a brief: the comment FIRST, then the run row.
+///
+/// The order is what gets it to the phone. A run finishing is what makes the
+/// sync thread reconcile at once (`sync::auto::quick_pass`); a comment written
+/// after that could miss the pass and reach the server five minutes later, by
+/// when the push has gone out without it.
+pub fn finish_brief(conn: &Connection, task: &Task, run_id: &str, outcome: &RunOutcome) -> bool {
+    let label = task.short_id.map(|n| format!("T{n}")).unwrap_or_else(|| task.id.clone());
+    let brief = (outcome.status == "succeeded")
+        .then(|| tripwire::Brief::parse(outcome.result_text.as_deref().unwrap_or("")))
+        .flatten();
+    let written = match &brief {
+        Some(b) => {
+            let spec = task.tripwire.as_deref().unwrap_or("the tripwire");
+            match crate::db::comments::add(
+                conn,
+                &task.id,
+                crate::db::comments::AUTHOR_TRIPWIRE,
+                &b.comment(spec),
+            ) {
+                Ok(_) => true,
+                Err(e) => {
+                    log::error!("tripwire: could not write the brief onto {label}: {e}");
+                    false
+                }
+            }
+        }
+        None => {
+            log::warn!("tripwire: {label} brief ended {} with no usable lines", outcome.status);
+            false
+        }
+    };
+    if let Err(e) = db::runs::finish(conn, run_id, outcome) {
+        log::error!("tripwire: could not record brief run {run_id}: {e}");
+    }
+    written
 }
 
 /// Close an interpretation: finish the run row, write the reading onto the task.
@@ -1259,25 +1418,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r);
     }
 
-    /// Every other policy asks for nothing, and a not-yet never does — which is
-    /// what keeps a cadenced tripwire from paying for a reading every hour.
+    /// Every trip with evidence is handed on for its brief, whatever its policy,
+    /// and only `interpret` asks for the long reading as well. A not-yet asks for
+    /// neither, which is what keeps a cadenced tripwire from paying every hour.
     #[test]
-    fn no_other_policy_asks_for_an_interpretation() {
-        for (policy, body) in [
-            (None, "echo yes; exit 0"),
-            (Some("complete"), "echo yes; exit 0"),
-            (Some("monitor"), "echo yes; exit 0"),
-            (Some("interpret"), "echo no; exit 1"),
-            (Some("interpret"), "echo boom >&2; exit 7"),
+    fn every_trip_is_briefed_and_only_interpret_is_interpreted() {
+        for (policy, body, briefed, interpreted) in [
+            (None, "echo yes; exit 0", true, false),
+            (Some("complete"), "echo yes; exit 0", true, false),
+            (Some("monitor"), "echo yes; exit 0", true, false),
+            (Some("interpret"), "echo yes; exit 0", true, true),
+            (Some("interpret"), "echo no; exit 1", false, false),
+            (Some("interpret"), "echo boom >&2; exit 7", false, false),
             // Tripped with NO output: there is nothing to read.
-            (Some("interpret"), "exit 0"),
+            (Some("interpret"), "exit 0", false, false),
         ] {
             let conn = test_conn();
             let r = root("nointerp");
             script(&r, "s", body);
             armed(&conn, "script:s", Some(60), policy);
             let (_, pending) = pass_full(&conn, &r);
-            assert!(pending.is_empty(), "{policy:?} / {body} asked for an interpretation");
+            assert_eq!(!pending.is_empty(), briefed, "{policy:?} / {body}: brief");
+            assert_eq!(pending.iter().any(Pending::wants_interpretation), interpreted, "{policy:?} / {body}: reading");
             let _ = std::fs::remove_dir_all(&r);
         }
     }

@@ -1513,11 +1513,15 @@ fn abandonment_diagnostics_distinguish_wall_clock_and_heartbeat() {
 /// daily cap against two different days, silently. Resolving it once in Rust
 /// ([`crate::db::meta::window_start_utc`]) and binding the same string into all
 /// three counters is what makes them agree with each other AND across hosts.
+///
+/// Tool-less readings (`interpret`) are left out: every trip now gets a brief,
+/// and a day of ten trips must not use up half the runs meant for work. Their
+/// tokens still count in both token caps.
 pub fn count_background_runs_today(conn: &Connection) -> Result<i64, AppError> {
     let (window, _) = crate::db::meta::window_start_utc(conn)?;
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM task_runs
-          WHERE mode = 'background'
+          WHERE mode = 'background' AND intent <> 'interpret'
             AND datetime(started_at) >= datetime(?1)",
         params![window],
         |r| r.get(0),
@@ -1999,6 +2003,12 @@ mod tests {
 
         assert_eq!(count_background_runs_today(&conn).unwrap(), 1);
         assert_eq!(output_tokens_today(&conn).unwrap(), 500);
+
+        // A tripwire's reading spends tokens but not one of the day's runs.
+        let read = start(&conn, &t, "background", None, BackgroundExecutor::Claude, BackgroundIntent::Interpret, None).unwrap();
+        finish(&conn, &read.id, &RunOutcome { status: "succeeded".into(), output_tokens: Some(50), ..Default::default() }).unwrap();
+        assert_eq!(count_background_runs_today(&conn).unwrap(), 1);
+        assert_eq!(output_tokens_today(&conn).unwrap(), 550);
     }
 
     /// The manual reset zeroes what the caps read **without** rewriting what

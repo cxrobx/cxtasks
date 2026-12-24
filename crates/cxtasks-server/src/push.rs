@@ -51,6 +51,8 @@ use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde_json::{json, Value};
 
+use cxtasks_core::tripwire::{Brief, BRIEF_HEADER};
+
 use crate::ServerState;
 
 /// How often the loop looks for newly due tasks. The reminder lands at most
@@ -67,6 +69,12 @@ pub const WINDOW: chrono::Duration = chrono::Duration::minutes(15);
 /// sync, which can lag by hours while that Mac sleeps. A trip older than this
 /// is already on the board; a push for it would be news from yesterday.
 pub const TRIP_WINDOW: chrono::Duration = chrono::Duration::hours(6);
+
+/// How long a fresh trip waits for its brief before it is pushed without one.
+/// The runner that tripped it writes the brief right after (a few seconds of
+/// model time, at most `BRIEF_TIMEOUT_MINUTES` plus a wait for a slot). A trip
+/// that syncs in later than this goes out at once, with whatever it has.
+pub const BRIEF_WAIT: chrono::Duration = chrono::Duration::minutes(4);
 
 /// The longest evidence line a trip push carries. The full finding is in the
 /// task's comments, one tap away.
@@ -106,8 +114,10 @@ pub struct TrippedTask {
     pub reference: String,
     pub title: String,
     pub tripped_at: String,
-    /// The first line of the trip's evidence, when its comment has synced.
+    /// The first finding in the trip's evidence, when its comment has synced.
     pub evidence: Option<String>,
+    /// What it means and what to do, when the runner's brief has synced.
+    pub brief: Option<Brief>,
 }
 
 /// What one push says, whatever raised it.
@@ -138,15 +148,26 @@ impl DueTask {
 }
 
 impl TrippedTask {
+    /// Still inside [`BRIEF_WAIT`] with no brief yet: leave it for a later tick.
+    /// A stamp that can't be read never holds a push back.
+    pub fn awaiting_brief(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.brief.is_none()
+            && cxtasks_core::tripwire::parse_stamp(&self.tripped_at)
+                .is_some_and(|at| now - at < BRIEF_WAIT)
+    }
+
     pub fn notice(&self) -> Notice {
         let title = if self.reference.is_empty() {
-            "Tripwire tripped".to_string()
+            self.title.clone()
         } else {
-            format!("Tripped · {}", self.reference)
+            format!("{} · {}", self.reference, self.title)
         };
-        let body = match &self.evidence {
-            Some(e) => format!("{}\n{e}", self.title),
-            None => self.title.clone(),
+        // The brief says what was found and what to do. Without one, the raw
+        // finding, marked as a trip so it doesn't read as a reminder.
+        let body = match (&self.brief, &self.evidence) {
+            (Some(b), _) => format!("{}\nNext: {}", b.what, b.next),
+            (None, Some(e)) => format!("Tripwire: {e}"),
+            (None, None) => "Its tripwire tripped. Open the task for details.".to_string(),
         };
         Notice {
             reference: self.reference.clone(),
@@ -336,6 +357,10 @@ async fn tick(state: &ServerState, push: &Push) -> Result<()> {
         }
     }
     for task in tripped {
+        // Not claimed, so the next tick looks again.
+        if task.awaiting_brief(now) {
+            continue;
+        }
         let claimed = {
             let conn = lock(&push.store);
             claim_trip(&conn, &task, &now_db())?
@@ -395,8 +420,9 @@ pub fn due_tasks(conn: &rusqlite::Connection, now: chrono::DateTime<chrono::Utc>
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Tasks whose tripwire tripped within [`TRIP_WINDOW`] of `now`, with the
-/// first evidence line of the newest trip comment when it has synced.
+/// Tasks whose tripwire tripped within [`TRIP_WINDOW`] of `now`, with the first
+/// finding of the newest trip comment and THIS trip's brief, when they have
+/// synced. An earlier trip's brief is never used: it describes another problem.
 ///
 /// Closed tasks are included on purpose: `on_trip = complete` closes the task
 /// in the same transaction that trips it, and that trip is still news. Deleted
@@ -407,8 +433,12 @@ pub fn tripped_tasks(conn: &rusqlite::Connection, now: chrono::DateTime<chrono::
     let mut stmt = conn.prepare(
         "SELECT t.id, t.short_id, t.title, t.tripwire_tripped_at,
                 (SELECT c.body FROM task_comments c
-                  WHERE c.task_id = t.id AND c.author = ?3
-                  ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1)
+                  WHERE c.task_id = t.id AND c.author = ?3 AND c.body LIKE 'Tripwire tripped%'
+                  ORDER BY datetime(c.created_at) DESC, c.rowid DESC LIMIT 1),
+                (SELECT c.body FROM task_comments c
+                  WHERE c.task_id = t.id AND c.author = ?3 AND c.body LIKE ?4 || ' · %'
+                    AND datetime(c.created_at) >= datetime(t.tripwire_tripped_at)
+                  ORDER BY datetime(c.created_at) DESC, c.rowid DESC LIMIT 1)
            FROM tasks t
           WHERE t.tripwire_state = 'tripped' AND t.tripwire_tripped_at IS NOT NULL
             AND datetime(t.tripwire_tripped_at) <= datetime(?1)
@@ -417,36 +447,42 @@ pub fn tripped_tasks(conn: &rusqlite::Connection, now: chrono::DateTime<chrono::
           ORDER BY t.tripwire_tripped_at",
     )?;
     let rows = stmt.query_map(
-        rusqlite::params![&upper, &lower, cxtasks_core::db::comments::AUTHOR_TRIPWIRE],
+        rusqlite::params![&upper, &lower, cxtasks_core::db::comments::AUTHOR_TRIPWIRE, BRIEF_HEADER],
         |r| {
             let short: Option<i64> = r.get(1)?;
             let comment: Option<String> = r.get(4)?;
+            let brief: Option<String> = r.get(5)?;
             Ok(TrippedTask {
                 id: r.get(0)?,
                 reference: short.map(|n| format!("T{n}")).unwrap_or_default(),
                 title: r.get(2)?,
                 tripped_at: r.get(3)?,
                 evidence: comment.as_deref().and_then(evidence_line),
+                brief: brief.as_deref().and_then(Brief::from_comment),
             })
         },
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The first non-empty line after a trip comment's header ("Tripwire tripped ·
-/// <spec>"), cut to [`EVIDENCE_CHARS`] on a char boundary. `None` for a comment
-/// with no evidence, so the push falls back to the title alone.
+/// The first finding after a trip comment's header ("Tripwire tripped · <spec>"),
+/// cut to [`EVIDENCE_CHARS`]. Most checks open with a line that only introduces
+/// a list ("Findings on the Mac mini (see …):"), so a line ending in a colon and
+/// a Markdown heading are passed over unless there is nothing else. `None` for a
+/// comment with no evidence.
 pub fn evidence_line(comment: &str) -> Option<String> {
-    let line = comment
+    let lines: Vec<&str> = comment
         .lines()
         .skip(1)
         .map(str::trim)
-        .find(|l| !l.is_empty() && *l != "(no output)")?;
-    if line.chars().count() <= EVIDENCE_CHARS {
-        return Some(line.to_string());
-    }
-    let cut: String = line.chars().take(EVIDENCE_CHARS - 1).collect();
-    Some(format!("{}…", cut.trim_end()))
+        .filter(|l| !l.is_empty() && *l != "(no output)")
+        .collect();
+    let line = lines
+        .iter()
+        .find(|l| !l.ends_with(':') && !l.starts_with('#'))
+        .or(lines.first())?;
+    let line = line.strip_prefix("- ").unwrap_or(line).replace('`', "");
+    Some(cxtasks_core::tripwire::cut_at_word(&line, EVIDENCE_CHARS))
 }
 
 /// Must match `NotificationRouter.taskCategory` in the iOS client.
@@ -782,13 +818,46 @@ mod tests {
         assert_eq!(got[0].evidence.as_deref(), Some("The fix is published: build 11."));
 
         let n = got[0].notice();
-        assert_eq!(n.title, "Tripped · T1");
-        assert_eq!(n.body, "task 1\nThe fix is published: build 11.");
+        assert_eq!(n.title, "T1 · task 1");
+        assert_eq!(n.body, "Tripwire: The fix is published: build 11.");
         assert_eq!(n.collapse_id, "trip-id-1");
         let dev = Device { token: "ab".repeat(32), environment: "production".into() };
         let req = build_request(&dev, &n, "app.cxtasks", "JWT");
         assert_eq!(req.body["aps"]["thread-id"], "tripwire");
         assert_eq!(req.body["ref"], "T1");
+    }
+
+    /// The push waits for the brief, uses only THIS trip's, and stops waiting.
+    #[test]
+    fn a_trip_waits_for_its_own_brief_then_goes_out_without_one() {
+        let conn = tasks_db();
+        trip(&conn, 1, "todo", "tripped", Some("2026-11-20 02:00:00"), false);
+        let brief = |at: &str, what: &str| {
+            let b = Brief { what: what.into(), next: "Open in Session to fix it.".into() };
+            conn.execute(
+                "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?1, 'id-1', ?2, ?3, ?1)",
+                rusqlite::params![at, cxtasks_core::db::comments::AUTHOR_TRIPWIRE, b.comment("script:x")],
+            )
+            .unwrap();
+        };
+        brief("2026-11-19 02:00:09.000", "last week's problem");
+        let soon = at("2026-11-20T02:01:00.000Z");
+        let t = tripped_tasks(&conn, soon).unwrap().remove(0);
+        assert_eq!(t.brief, None, "an earlier trip's brief is about something else");
+        assert!(t.awaiting_brief(soon));
+        assert!(!t.awaiting_brief(at("2026-11-20T02:04:00.000Z")), "it must still go out");
+
+        brief("2026-11-20 02:00:20.123", "Two pages stopped.");
+        let t = tripped_tasks(&conn, soon).unwrap().remove(0);
+        assert!(!t.awaiting_brief(soon));
+        assert_eq!(t.notice().body, "Two pages stopped.\nNext: Open in Session to fix it.");
+    }
+
+    #[test]
+    fn evidence_skips_a_line_that_only_introduces_a_list() {
+        let c = "Tripwire tripped · s\n\nFindings on the mini (see `x.py`):\n- Tripwire on `T650` has errored.";
+        assert_eq!(evidence_line(c).as_deref(), Some("Tripwire on T650 has errored."));
+        assert_eq!(evidence_line("Tripwire tripped · s\n\nOnly this:").as_deref(), Some("Only this:"));
     }
 
     #[test]
@@ -811,6 +880,7 @@ mod tests {
             title: "x".into(),
             tripped_at: "2026-11-20 02:00:00".into(),
             evidence: None,
+            brief: None,
         };
         assert!(claim_trip(&store, &t, "now").unwrap());
         assert!(!claim_trip(&store, &t, "now").unwrap(), "a re-check that stays tripped must not re-send");

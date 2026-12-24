@@ -1094,6 +1094,19 @@ It is one of five `OnTrip` values, so it can't also be a monitor. Every
 refusal to interpret is a log line only, because the evidence is already on
 the task as a comment.
 
+**Every trip with evidence gets a brief: two lines for the phone.**
+`runner::tripwire::brief_one` runs on the machine that tripped the check, right
+after the trip is recorded, through the interpretation lane (intent `interpret`,
+zero tools, same admission). `RunKind::Brief` differs in its prompt
+(`dispatch::brief_prompt`), its 2-minute clock and its fixed model
+(`tripwire::BRIEF_MODEL`). The result is a tripwire comment, `In short · <spec>`,
+that `cxtasks-server`'s push reads back with `Brief::from_comment`. **Write the
+comment before finishing the run row**: a finished run is what makes the sync
+thread push at once, so the other order sends the trip without its brief. No
+usable `WHAT:` / `DO:` pair means no comment, and the push falls back to the raw
+finding. `interpret` rows are left out of the daily RUN count (not the token
+caps), so a day of trips can't use up the runs meant for work.
+
 **A run watch's trip starts its own work, and its run decides what happens
 to the check.** `tripwire_on_trip = 'run'` (no migration; an older build reads
 it as `surface`) is a standing check like a monitor (`OnTrip::is_standing`,

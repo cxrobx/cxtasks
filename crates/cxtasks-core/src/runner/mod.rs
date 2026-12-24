@@ -384,7 +384,7 @@ pub fn ready_for(
         // requirement, because a plausible one would route a repo-less
         // interpretation through the Mac's `Live`-only capability and report
         // "has no workspace kind that fits" for a run that needed no workspace.
-        RunKind::Interpret => {
+        RunKind::Interpret | RunKind::Brief => {
             return Err(
                 "an interpretation has no workspace to resolve — `ready_for` is not its path"
                     .into(),
@@ -500,7 +500,7 @@ pub fn ready_for(
 pub fn provider_for(task: &Task, kind: RunKind) -> Provider {
     match kind {
         RunKind::Work => Provider::for_task(task),
-        RunKind::Check | RunKind::Interpret => Provider::Claude,
+        RunKind::Check | RunKind::Interpret | RunKind::Brief => Provider::Claude,
     }
 }
 
@@ -928,7 +928,7 @@ fn run_one_inner(
         // tier is a level a task can be granted, and nothing may store "no
         // tools". The grant is pinned in `claude::command` off the KIND, and
         // this value only names the ceiling it is under.
-        RunKind::Check | RunKind::Interpret => ToolTier::ReadOnly,
+        RunKind::Check | RunKind::Interpret | RunKind::Brief => ToolTier::ReadOnly,
     };
     // Starts before scratch preparation so even a run that fails before spawn
     // produces its run-started hint. Drop closes and joins the writer on every
@@ -971,6 +971,10 @@ fn run_one_inner(
         RunKind::Interpret => (
             crate::dispatch::write_interpret_scratch(task, repo),
             crate::dispatch::INTERPRET_PROMPT_FILE,
+        ),
+        RunKind::Brief => (
+            crate::dispatch::write_brief_scratch(task),
+            crate::dispatch::BRIEF_PROMPT_FILE,
         ),
     };
     let scratch = match scratch {

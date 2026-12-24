@@ -1657,6 +1657,63 @@ fn an_interpretation_runs_with_no_repo_no_tools_and_reads_the_whole_evidence() {
     std::fs::remove_dir_all(&cwd).ok();
 }
 
+/// A brief: two lines for a phone, from the same zero-tool lane. Its grant is an
+/// interpretation's, its model is its own, and the comment it leaves reads back.
+#[test]
+fn a_brief_has_no_tools_its_own_model_and_leaves_a_comment_that_reads_back() {
+    let conn = crate::db::schema::test_conn();
+    let task = interpret_task(&conn, "brief");
+    let cli = fake_claude_check("brief", "WHAT: Daily health check: 2 pages stopped.\nDO: Open in Session to restart them.");
+    let settings = BudgetSettings::default();
+    let limits = tripwire::brief_limits(&task, &settings);
+    let cwd = crate::paths::run_workspace("brief-test-run");
+    std::fs::create_dir_all(&cwd).unwrap();
+    crate::dispatch::write_interpret_evidence(&task, "port 3896 is dead").unwrap();
+    let outcome = run_one_inner(&task, &cwd, Provider::Claude, &cli, &limits, None, RunKind::Brief);
+
+    let args = recorded_argv(&cli);
+    let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
+    assert!(!args.contains(&"--allowedTools".to_string()) && !args.contains(&"--mcp-config".to_string()), "{args:?}");
+    assert_eq!(after("--disallowedTools"), ToolTier::denied_for_interpret());
+    assert_eq!(after("--model"), crate::tripwire::BRIEF_MODEL);
+    let prompt = after("-p");
+    assert!(prompt.contains("port 3896 is dead") && prompt.contains("Under ~100 GB/day is fine"), "{prompt}");
+    assert!(!prompt.contains("DO THE WORK"), "the seed prompt must NOT travel: {prompt}");
+
+    std::fs::remove_dir_all(&cwd).ok();
+    assert_eq!(outcome.status, "succeeded");
+
+    // Closing it: one comment on a good reply, none on a bad one.
+    let conn = crate::db::schema::test_conn();
+    let task = interpret_task(&conn, "brief-close");
+    let start = || {
+        crate::db::runs::start(&conn, &task.id, "background", None, BackgroundExecutor::Claude,
+            crate::intent::BackgroundIntent::Interpret, None).unwrap().id
+    };
+    assert!(tripwire::finish_brief(&conn, &task, &start(), &outcome));
+    let prose = RunOutcome { status: "succeeded".into(), result_text: Some("I cannot tell.".into()), ..Default::default() };
+    assert!(!tripwire::finish_brief(&conn, &task, &start(), &prose));
+    let log = crate::db::comments::for_task(&conn, &task.id).unwrap();
+    assert_eq!(log.len(), 1, "{log:?}");
+    let brief = crate::tripwire::Brief::from_comment(&log[0].body).unwrap();
+    assert_eq!(brief.what, "Daily health check: 2 pages stopped.");
+    assert_eq!(brief.next, "Open in Session to restart them.");
+}
+
+/// The brief says whether anything already happens by itself, read off the
+/// status the trip left behind.
+#[test]
+fn a_brief_knows_whether_an_agent_already_has_the_task() {
+    let conn = crate::db::schema::test_conn();
+    let mut task = interpret_task(&conn, "brief-status");
+    crate::dispatch::write_interpret_evidence(&task, "x").unwrap();
+    for (status, says) in [("todo", "waits for its owner"), ("queued", "starts by itself"), ("done", "already completed")] {
+        task.status = status.into();
+        let p = crate::dispatch::brief_prompt(&task).unwrap();
+        assert!(p.contains(says), "{status}: {p}");
+    }
+}
+
 /// With nothing staged there is nothing to read, and that is an error rather
 /// than a prompt asking a model to interpret the empty string.
 #[test]

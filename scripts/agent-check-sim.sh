@@ -68,6 +68,8 @@ cat > "$FAKE" <<'EOF'
 #!/bin/sh
 printf '%s\036' "$@" > "$(dirname "$0")/argv.txt"
 msg=$(cat "$(dirname "$0")/verdict.txt")
+# A trip is followed by its brief: two lines for the phone.
+case "$*" in *"phone notification"*) msg='"WHAT: Version 2.0 shipped.\nDO: Open in Session to upgrade."' ;; esac
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"sim-check"}'
 printf '%s\n' '{"type":"assistant","message":{"model":"claude-haiku-5-5","content":[{"type":"text","text":"reading CHANGELOG.md"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":40000,"output_tokens":20}}}'
 printf '%s\n' "{\"type\":\"result\",\"result\":$msg,\"usage\":{\"output_tokens\":30}}"
@@ -120,7 +122,7 @@ expect "and the whole dangerous list denied" "Bash"
 OUT=$(argv_after --max-turns)
 expect "12 turns, not the global 150" "12"
 OUT=$(argv_after --model)
-expect "the task's model, because the check runs on Claude" "claude-haiku-5-5"
+expect "the task's model, because the check runs on Claude" "haiku"
 OUT=$(argv_after -p)
 expect "the prompt is the CONDITION" "CONDITION: CHANGELOG.md in this repo mentions a 2.0 release"
 expect "with the notes" "A dress rehearsal for an agent tripwire."
@@ -157,6 +159,10 @@ TRIP_RUN=$(q "SELECT id FROM task_runs WHERE intent='check' ORDER BY rowid DESC 
 expect "and the comment names the run that holds the full report" "run_id \"$TRIP_RUN\""
 OUT=$(q "SELECT COUNT(*) FROM task_runs WHERE intent='check' AND status='succeeded';")
 expect "two check runs on the task's history" "2"
+OUT=$(q "SELECT status || '|' || mode FROM task_runs WHERE intent='interpret';")
+expect "the trip was briefed, once" "succeeded|background"
+OUT=$(q "SELECT body FROM task_comments WHERE body LIKE 'In short%';")
+expect "and the brief is on the task" "Next: Open in Session to upgrade."
 OUT=$(q "SELECT COUNT(*) FROM tripwire_runtime WHERE lease_id IS NOT NULL;")
 expect "no lease left behind" "0"
 
@@ -168,7 +174,7 @@ q "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('bg_tripwire_daily_token
 OUT=$(runner --once 2>&1)
 expect "refused with the arithmetic" "daily sub-cap and this one reserves"
 OUT=$(q "SELECT COUNT(*) FROM task_runs;")
-expect "no run row was written for a refused check" "2"
+expect "no run row was written for a refused check" "3"
 OUT=$(q "SELECT COALESCE(requested_at,'none') FROM tripwire_runtime WHERE task_id='sim-agent';")
 refute "and the request is still pending for a later tick" "none"
 

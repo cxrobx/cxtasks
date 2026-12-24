@@ -79,6 +79,10 @@ Its rules are in `.claude/rules/execution.md`.
 - A 20-second loop covers open tasks due within the last 15 minutes and tasks tripped within
   the last 6 hours. The trip window is wider because a trip syncs in from the Mac that ran
   the check.
+- A trip push reads `T655 · <title>`, then what the check found and `Next: <action>`, from
+  the trip's `In short` comment (`tripwire::Brief`, written by the runner that tripped it).
+  A trip with no brief yet is held up to `BRIEF_WAIT` (4 minutes) from when it tripped, then
+  goes out with the first finding instead. Only a brief written after this trip counts.
 - `register_push_device` is intercepted in `rpc.rs`. It isn't a verb.
 - While `/health` says `push:true`, the phone drops its local due reminders.
 - To check the key: `docker exec cxtasks-server cxtasks-server --push-check development`.

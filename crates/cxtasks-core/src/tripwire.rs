@@ -118,6 +118,73 @@ pub const INTERPRET_TOKEN_CEILING: i64 = 1_000_000;
 /// nothing to wait for: no tool call can be in flight.
 pub const INTERPRET_TIMEOUT_MINUTES: i64 = 5;
 
+// ── the brief: a trip in two lines, for a phone ───────────────────────────
+
+/// Wall clock for one brief, in minutes. The phone's push waits for it
+/// (`push::BRIEF_WAIT` in the server), so it must stay well under that.
+pub const BRIEF_TIMEOUT_MINUTES: i64 = 2;
+/// The model that writes briefs, by family. Fixed rather than the task's or the
+/// global one: this is two short lines, and the fast model is enough. The
+/// smallest family was tried and misread evidence (2026-12-24).
+pub const BRIEF_MODEL: &str = "sonnet";
+/// How a brief's comment opens. The server finds it by this.
+pub const BRIEF_HEADER: &str = "In short";
+const BRIEF_NEXT: &str = "Next: ";
+/// Hard bounds. The prompt asks for less; these only stop a runaway line.
+const BRIEF_WHAT_CHARS: usize = 170;
+const BRIEF_NEXT_CHARS: usize = 130;
+
+/// What a trip means, written for somebody who has forgotten the task: what the
+/// check watches and found, and the one thing to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Brief {
+    pub what: String,
+    pub next: String,
+}
+
+impl Brief {
+    /// Read the model's `WHAT:` / `DO:` reply. `None` unless both are there: half
+    /// a brief would be pushed as if it were the whole story.
+    pub fn parse(reply: &str) -> Option<Self> {
+        let field = |key: &str, max: usize| {
+            reply
+                .lines()
+                .map(|l| l.trim().trim_start_matches('*'))
+                .find_map(|l| l.strip_prefix(key))
+                .map(|v| cut_at_word(v.trim_start_matches('*').trim(), max))
+                .filter(|v| !v.is_empty())
+        };
+        Some(Self { what: field("WHAT:", BRIEF_WHAT_CHARS)?, next: field("DO:", BRIEF_NEXT_CHARS)? })
+    }
+
+    /// The comment that carries it. A comment and not a column, because comments
+    /// already sync and an older build simply shows it.
+    pub fn comment(&self, spec: &str) -> String {
+        format!("{BRIEF_HEADER} · {spec}\n\n{}\n\n{BRIEF_NEXT}{}", self.what, self.next)
+    }
+
+    /// [`Self::comment`], read back.
+    pub fn from_comment(body: &str) -> Option<Self> {
+        if !body.starts_with(BRIEF_HEADER) {
+            return None;
+        }
+        let mut lines = body.lines().skip(1).map(str::trim).filter(|l| !l.is_empty());
+        let what = lines.next()?.to_string();
+        let next = lines.next()?.strip_prefix(BRIEF_NEXT)?.to_string();
+        Some(Self { what, next })
+    }
+}
+
+/// Cut to `max` characters at a word, with an ellipsis when anything went.
+pub fn cut_at_word(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    let end = cut.rfind(' ').filter(|i| *i > cut.len() / 2).unwrap_or(cut.len());
+    format!("{}…", cut[..end].trim_end())
+}
+
 /// The lease a check attempt holds: its wall clock plus the same grace the
 /// abandoned-run sweep allows, so a healthy check always records before its
 /// lease can be reclaimed — and a crashed one is reclaimed soon after the
@@ -928,6 +995,19 @@ mod tests {
     }
 
     // ── the spec ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_brief_needs_both_lines_and_round_trips() {
+        let b = Brief::parse("WHAT: Two pages stopped.\nDO: Open in Session to restart them.").unwrap();
+        assert_eq!(Brief::from_comment(&b.comment("script:x")).unwrap(), b);
+        // Bold keys and a preamble are the usual drift.
+        assert_eq!(Brief::parse("Sure:\n**WHAT:** Two pages stopped.\n**DO:** Open in Session to restart them.").unwrap(), b);
+        assert_eq!(Brief::parse("WHAT: only half"), None);
+        assert_eq!(Brief::parse("WHAT:\nDO: x"), None);
+        assert_eq!(Brief::from_comment("Tripwire tripped · script:x\n\nraw"), None);
+        let long = Brief::parse(&format!("WHAT: {}\nDO: y", "word ".repeat(100))).unwrap();
+        assert!(long.what.chars().count() <= BRIEF_WHAT_CHARS && long.what.ends_with("word…"), "{}", long.what);
+    }
 
     #[test]
     fn a_script_spec_round_trips_with_and_without_its_argument() {

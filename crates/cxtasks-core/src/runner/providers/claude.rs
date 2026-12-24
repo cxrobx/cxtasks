@@ -31,7 +31,7 @@ fn mcp_config_path(req: &RunRequest) -> Option<std::path::PathBuf> {
     // to say anything new. Returning `None` here is also what makes
     // `denied_for_interpret`'s claim complete — otherwise "zero tools" would
     // mean "zero tools plus whatever the router serves".
-    if req.kind == super::RunKind::Interpret {
+    if matches!(req.kind, super::RunKind::Interpret | super::RunKind::Brief) {
         return None;
     }
     let bin = super::writeback_binary()?;
@@ -47,7 +47,7 @@ fn mcp_config_path(req: &RunRequest) -> Option<std::path::PathBuf> {
         // Unreachable — the early return above. Spelled out rather than
         // `_ =>` so adding a fourth kind is a compile error here, where
         // choosing a router is a safety decision.
-        super::RunKind::Interpret => return None,
+        super::RunKind::Interpret | super::RunKind::Brief => return None,
     };
     servers.insert(
         "cxtasks".into(),
@@ -90,7 +90,7 @@ pub fn command(cli: &Path, req: &RunRequest) -> Command {
             crate::runner::ToolTier::allowed_for_check(),
             crate::runner::ToolTier::denied_for_check(),
         ),
-        super::RunKind::Interpret => (
+        super::RunKind::Interpret | super::RunKind::Brief => (
             crate::runner::ToolTier::allowed_for_interpret().to_string(),
             crate::runner::ToolTier::denied_for_interpret(),
         ),

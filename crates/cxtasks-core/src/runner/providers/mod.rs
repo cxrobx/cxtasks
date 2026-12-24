@@ -105,6 +105,9 @@ pub enum RunKind {
     /// is bounded by having nothing to reach with: its whole input is the
     /// evidence in its prompt and its whole output is its final message.
     Interpret,
+    /// A trip in two lines for the phone: `brief-prompt.txt`. The same zero-tool
+    /// grant as `Interpret` and the same intent on its run row.
+    Brief,
 }
 
 /// Everything a provider needs to build one invocation.
