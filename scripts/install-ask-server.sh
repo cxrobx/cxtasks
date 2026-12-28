@@ -40,6 +40,12 @@ with open(path, 'wb') as f:
 PY
 plutil -lint "$PLIST" >/dev/null
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+# bootout returns before the old server has gone, and a bootstrap in that gap
+# fails ("5: Input/output error"), leaving Ask down (2026-12-28).
+for attempt in {1..40}; do
+  launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break
+  sleep 0.25
+done
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 for attempt in {1..10}; do
   if curl -fsS --max-time 2 http://127.0.0.1:8788/health >/dev/null 2>&1; then break; fi
