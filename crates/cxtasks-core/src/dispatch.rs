@@ -252,7 +252,11 @@ pub fn repo_on_host(task: &Task) -> Option<PathBuf> {
 
 /// Per-task scratch directory holding `task.json` + `prompt.txt`.
 pub fn scratch_dir_for(task: &Task) -> PathBuf {
-    crate::paths::sessions_dir().join(sanitize_id(&task.id))
+    scratch_dir_for_id(&task.id)
+}
+
+pub fn scratch_dir_for_id(task_id: &str) -> PathBuf {
+    crate::paths::sessions_dir().join(sanitize_id(task_id))
 }
 
 /// Write the scratch dir. Returns its path.

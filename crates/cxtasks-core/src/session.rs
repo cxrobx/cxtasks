@@ -181,8 +181,12 @@ impl SessionTarget {
 /// machine its background runs would use, so the session opens on the
 /// checkout that work happens in.
 pub fn target_host(conn: &rusqlite::Connection, task: &Task) -> Result<HostCapability, AppError> {
+    can_open(host_for(conn, task)?)
+}
+
+fn host_for(conn: &rusqlite::Connection, task: &Task) -> Result<HostCapability, AppError> {
     let hosts = db::hosts::list(conn)?;
-    let host = hosts
+    hosts
         .into_iter()
         .find(|h| h.is_mine(task.run_on.as_deref()))
         .ok_or_else(|| {
@@ -194,7 +198,11 @@ pub fn target_host(conn: &rusqlite::Connection, task: &Task) -> Result<HostCapab
                          session. Choose one in Settings, or pick one in this task's Run on."
                     .into(),
             })
-        })?;
+        })
+}
+
+/// `host`, or why it can't open a session right now.
+fn can_open(host: HostCapability) -> Result<HostCapability, AppError> {
     if !host.is_local() {
         return Err(AppError::Dispatch(format!(
             "{} has no checkouts of its own, so it can't open an interactive session. \
@@ -250,8 +258,54 @@ pub fn request(
         )));
     }
     let host = target_host(conn, &task)?;
-    let run =
-        db::runs::request_session(conn, &task.id, &host.id, task.bg_intent, target.column())?;
+    record_request(conn, &task, host, target.column())
+}
+
+/// Ask's version of [`request`], for a task already checked and open: a new
+/// thread, or a message into the thread `continues` opened.
+///
+/// A reply goes to the machine that HAS the thread, whatever the task's Run on
+/// says now: a thread can't move, and opening a second one elsewhere would
+/// answer without the conversation.
+pub fn request_ask(
+    conn: &rusqlite::Connection,
+    task: &Task,
+    continues: Option<&db::runs::TaskRun>,
+) -> Result<SessionRequest, AppError> {
+    let (host, target) = match continues {
+        None => (target_host(conn, task)?, db::runs::SESSION_TARGET_T3_ASK),
+        Some(run) => {
+            let host = db::hosts::get(conn, run.host.as_deref().unwrap_or_default())?.ok_or_else(|| {
+                AppError::Dispatch("The machine that has this thread is no longer registered.".into())
+            })?;
+            (can_open(host)?, run.session_id.as_deref().unwrap_or_default())
+        }
+    };
+    record_request(conn, task, host, Some(target))
+}
+
+fn record_request(
+    conn: &rusqlite::Connection,
+    task: &Task,
+    host: HostCapability,
+    target: Option<&str>,
+) -> Result<SessionRequest, AppError> {
+    let run = db::runs::request_session(conn, &task.id, &host.id, task.bg_intent, target)?;
+    Ok(describe(host, run))
+}
+
+/// The answer for a request that was made before, whatever became of it.
+pub fn already_requested(
+    conn: &rusqlite::Connection,
+    run: db::runs::TaskRun,
+) -> Result<SessionRequest, AppError> {
+    let id = run.host.clone().unwrap_or_default();
+    let host = db::hosts::get(conn, &id)?
+        .unwrap_or_else(|| HostCapability::local_default(id.clone(), id));
+    Ok(describe(host, run))
+}
+
+fn describe(host: HostCapability, run: db::runs::TaskRun) -> SessionRequest {
     // A double tap returns the waiting request, which may have asked for the
     // other target; say what will actually open.
     let target = SessionTarget::of_run(run.session_id.as_deref());
@@ -263,7 +317,7 @@ pub fn request(
             db::runs::SESSION_REQUEST_MINUTES
         )
     });
-    Ok(SessionRequest {
+    SessionRequest {
         message: format!(
             "Requested on {}. It normally opens in {} there within a few seconds.",
             host.label,
@@ -273,7 +327,7 @@ pub fn request(
         host_id: host.id,
         host_label: host.label,
         run,
-    })
+    }
 }
 
 /// The longest the runner waits on the helper. A headless open is a few local
@@ -446,7 +500,7 @@ fn active_t3_version(home: &Path) -> Option<String> {
     valid.then(|| version.to_string())
 }
 
-fn is_safe_t3_segment(value: &str) -> bool {
+pub(crate) fn is_safe_t3_segment(value: &str) -> bool {
     let mut bytes = value.bytes();
     let Some(first) = bytes.next() else { return false };
     value.len() <= 200
@@ -491,6 +545,17 @@ pub struct Launched {
 /// wrong folder and with no error. Adding also restores an archived project,
 /// and T3 refuses a duplicate, which is the ordinary case.
 pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
+    start_t3(task, label, "").map(|started| started.launched)
+}
+
+/// A thread that has just been started, and the run its first message began.
+struct Started {
+    launched: Launched,
+    t3_run: Option<String>,
+}
+
+/// [`open_t3_here`]'s work. `note` is added to the end of the prompt.
+fn start_t3(task: &Task, label: &str, note: &str) -> Result<Started, String> {
     let t3 = t3_cli()
         .ok_or_else(|| format!("CX Code's `t3` CLI isn't installed on {label}, so nothing was opened."))?;
     let has_repo = task.repo_path.as_deref().is_some_and(|p| !p.trim().is_empty());
@@ -526,7 +591,8 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     let scratch = write_scratch(task, &prompt_cwd, PromptTarget::Foreground, None)
         .map_err(|e| e.to_string())?;
     let prompt = std::fs::read_to_string(scratch.join("prompt.txt"))
-        .map_err(|e| format!("Could not read the session prompt: {e}"))?;
+        .map_err(|e| format!("Could not read the session prompt: {e}"))?
+        + note;
     let title = match task.short_id {
         Some(n) => format!("T{n}: {}", task.title),
         None => task.title.clone(),
@@ -538,7 +604,7 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     // model", and the start is retried with T3_FALLBACK_*.
     let start = |model: bool| {
         let mut c = Command::new(&t3);
-        c.arg("thread").arg("start").arg("--title").arg(&title);
+        c.arg("thread").arg("start").arg("--json").arg("--title").arg(&title);
         if model {
             c.arg("--provider").arg(T3_FALLBACK_PROVIDER).arg("--model").arg(t3_fallback_model());
         }
@@ -560,12 +626,219 @@ pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
         }
         Err(e) => return Err(format!("Could not start a CX Code session: {e}")),
     };
-    let thread = id.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-    if thread.is_empty() {
-        return Err("CX Code started no session and said nothing about why.".into());
-    }
+    let (thread, t3_run) = parse_started(&id)
+        .ok_or("CX Code started no session and said nothing about why.")?;
     let env_id = t3_home().and_then(|h| t3_environment_id_in(&h));
-    Ok(Launched { scratch, session_ref: Some(format_t3_session_ref(env_id.as_deref(), &thread)) })
+    let session_ref = Some(format_t3_session_ref(env_id.as_deref(), &thread));
+    Ok(Started { launched: Launched { scratch, session_ref }, t3_run })
+}
+
+/// The thread, and its first run when T3 says, out of `t3 thread start`:
+/// `{threadId, runId}` with `--json`, or a bare id on the last line.
+fn parse_started(out: &str) -> Option<(String, Option<String>)> {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(out.trim()) {
+        let thread = json.get("threadId")?.as_str()?.to_string();
+        return Some((thread, json.get("runId").and_then(|r| r.as_str()).map(str::to_string)));
+    }
+    let thread = out.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    Some((thread.to_string(), None))
+}
+
+/// Added to the prompt of a thread started from Ask.
+const ASK_NOTE: &str = "\nThis was sent from the Ask tab in the CXTasks phone app. Your last \
+     message is shown there as the reply, on a phone: put the answer first, in plain words, and \
+     keep it short. Replies from Ask arrive in this same thread.\n";
+
+/// Open whatever `run` asked for on THIS machine: a Herdr tab, a T3 thread, or
+/// from Ask a followed thread or a message into one. The session lane's one
+/// production launcher; the claim is already made.
+pub fn launch_here(
+    conn: &rusqlite::Connection,
+    task: &Task,
+    run: &db::runs::TaskRun,
+    label: &str,
+) -> Result<Launched, String> {
+    let wanted = run.session_id.as_deref().unwrap_or_default();
+    match SessionTarget::of_run(run.session_id.as_deref()) {
+        SessionTarget::Herdr => {
+            open_here(task, label).map(|scratch| Launched { scratch, session_ref: None })
+        }
+        SessionTarget::T3 if wanted == db::runs::SESSION_TARGET_T3_ASK => {
+            start_ask(conn, task, run, label)
+        }
+        SessionTarget::T3 => match crate::ask_thread::thread_of(wanted) {
+            Some(thread) => send_ask(conn, run, wanted, thread, label),
+            None => open_t3_here(task, label),
+        },
+    }
+}
+
+fn start_ask(
+    conn: &rusqlite::Connection,
+    task: &Task,
+    run: &db::runs::TaskRun,
+    label: &str,
+) -> Result<Launched, String> {
+    // Read before the launch: the prompt replays the comments there are now,
+    // and one written while T3 starts must still be sent with the next reply.
+    let given = db::comments::for_task(conn, &task.id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    let started = start_t3(task, label, ASK_NOTE)?;
+    let session_ref = started.launched.session_ref.as_deref().unwrap_or_default();
+    let record =
+        crate::ask_thread::opened(&run.id, &task.id, session_ref, started.t3_run, given);
+    // The thread is open whether or not it can be followed; the phone still
+    // has the link.
+    if let Err(e) = crate::ask_thread::save(&crate::ask_thread::records_dir(), &record) {
+        log::warn!("ask: could not record the thread for run {}: {e}", run.id);
+    }
+    Ok(started.launched)
+}
+
+fn send_ask(
+    conn: &rusqlite::Connection,
+    run: &db::runs::TaskRun,
+    session_ref: &str,
+    thread: &str,
+    label: &str,
+) -> Result<Launched, String> {
+    use crate::ask_thread::{opened, records_dir, remove, save, unsent_messages};
+    let t3 = t3_cli()
+        .ok_or_else(|| format!("CX Code's `t3` CLI isn't installed on {label}, so nothing was sent."))?;
+    let dir = records_dir();
+    let messages = unsent_messages(conn, &dir, run).map_err(|e| e.to_string())?;
+    if messages.is_empty() {
+        return Err("There was no new message to send.".into());
+    }
+    let text = messages.iter().map(|c| c.body.as_str()).collect::<Vec<_>>().join("\n\n");
+    let given = messages.into_iter().map(|c| c.id).collect();
+    // Before the send: if this process dies or T3 goes quiet halfway, the
+    // message may have arrived, and the next reply must not send it again.
+    let mut record = opened(&run.id, &run.task_id, session_ref, None, given);
+    save(&dir, &record).map_err(|e| format!("Could not record the message, so it wasn't sent: {e}"))?;
+    let mut c = Command::new(&t3);
+    c.arg("thread").arg("send").arg("--json").arg(thread).arg("-");
+    c.env("PATH", crate::runner::providers::agent_path());
+    match run_capture(c, Some(&text), T3_TIMEOUT) {
+        Ok(out) => {
+            record.t3_run = serde_json::from_str::<serde_json::Value>(out.trim())
+                .ok()
+                .and_then(|j| j.get("runId")?.as_str().map(str::to_string));
+            if let Err(e) = save(&dir, &record) {
+                log::warn!("ask: could not record the turn for run {}: {e}", run.id);
+            }
+            Ok(Launched {
+                scratch: crate::dispatch::scratch_dir_for_id(&run.task_id),
+                session_ref: Some(session_ref.to_string()),
+            })
+        }
+        Err(e) if went_quiet(&e) => {
+            record.follow = false;
+            let _ = save(&dir, &record);
+            Err("CX Code didn't confirm the message. Check the thread before sending it again.".into())
+        }
+        Err(e) => {
+            remove(&dir, &run.id);
+            Err(format!("Could not send to the CX Code thread: {e}"))
+        }
+    }
+}
+
+/// `t3`, for following threads (`crate::ask_thread::follow`).
+pub struct T3Threads(PathBuf);
+
+impl T3Threads {
+    pub fn here() -> Option<Self> {
+        t3_cli().map(Self)
+    }
+
+    fn call(&self, args: &[&str]) -> Result<String, String> {
+        let mut c = Command::new(&self.0);
+        c.arg("thread").args(args).env("PATH", crate::runner::providers::agent_path());
+        run_capture(c, None, T3_LOOK_TIMEOUT)
+    }
+}
+
+impl crate::ask_thread::Threads for T3Threads {
+    fn show(&self, thread: &str) -> Result<serde_json::Value, String> {
+        let out = self.call(&["show", "--json", "--messages", "20", thread])?;
+        serde_json::from_str(&out).map_err(|e| format!("unreadable reply from t3: {e}"))
+    }
+
+    fn settle(&self, thread: &str) -> Result<(), String> {
+        self.call(&["settle", thread]).map(|_| ())
+    }
+}
+
+/// Record that a T3 thread somebody opened themselves is working on `task_ref`
+/// (`cxtasks-runner --attach-thread`, called by the prompt hook when a thread
+/// is told to work on a task). The task then links to the thread, and the
+/// handoff the thread writes lands on this row.
+///
+/// Returns whether a row was added: once per thread and task, and never for a
+/// thread CXTasks is opening itself, whose own row may not name it yet.
+pub fn attach_here(
+    conn: &rusqlite::Connection,
+    task_ref: &str,
+    thread: &str,
+) -> Result<bool, AppError> {
+    let env = t3_home().and_then(|h| t3_environment_id_in(&h));
+    attach(conn, task_ref, thread, env.as_deref())
+}
+
+fn attach(
+    conn: &rusqlite::Connection,
+    task_ref: &str,
+    thread: &str,
+    env: Option<&str>,
+) -> Result<bool, AppError> {
+    if !is_safe_t3_segment(thread) {
+        return Err(AppError::Validation("that isn't a T3 thread id".into()));
+    }
+    // A thread an agent delegated to: the one that delegated is the session.
+    if thread.contains("delegated-task") {
+        return Ok(false);
+    }
+    let task = db::tasks::resolve_ref(conn, task_ref)?
+        .ok_or_else(|| AppError::NotFound(format!("task {task_ref} not found")))?;
+    if task.deleted_at.is_some() {
+        return Ok(false);
+    }
+    let session_ref = format_t3_session_ref(env, thread);
+    let me = crate::host::host_id();
+    let known = db::runs::list_for_task(conn, &task.id)?.into_iter().any(|r| {
+        let its = r.session_id.as_deref().unwrap_or_default();
+        its == session_ref
+            || (r.mode == "foreground"
+                && r.host.as_deref() == Some(me.as_str())
+                && matches!(its, db::runs::SESSION_TARGET_T3 | db::runs::SESSION_TARGET_T3_ASK)
+                && matches!(
+                    r.status.as_str(),
+                    db::runs::STATUS_REQUESTED | db::runs::FOREGROUND_STATUS
+                ))
+    });
+    if known {
+        return Ok(false);
+    }
+    let run = db::runs::start(
+        conn,
+        &task.id,
+        "foreground",
+        None,
+        crate::executor::BackgroundExecutor::Claude,
+        crate::intent::BackgroundIntent::Work,
+        None,
+    )?;
+    db::runs::finish(
+        conn,
+        &run.id,
+        &db::runs::RunOutcome { status: db::runs::FOREGROUND_STATUS.into(), ..Default::default() },
+    )?;
+    db::runs::record_session_ref(conn, &run.id, &session_ref)?;
+    Ok(true)
 }
 
 /// The folder itself, not a symlinked spelling of it. `t3 project add` compares
@@ -603,6 +876,16 @@ fn t3_manifest_model_in(home: &Path) -> Option<String> {
 /// The longest the runner waits on `t3`. Starting a thread is one local call.
 const T3_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// A look at a thread is made every few seconds, on the thread that also opens
+/// sessions, so a T3 that hangs must not hold up a tap for long.
+const T3_LOOK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Did [`run_capture`] give up waiting, so what the command did is unknown?
+fn went_quiet(error: &str) -> bool {
+    error.starts_with(WENT_QUIET)
+}
+const WENT_QUIET: &str = "it didn't answer within";
+
 /// Run a command, feeding `stdin`, and return its stdout, or its stderr as
 /// the reason when it fails.
 fn run_capture(mut command: Command, stdin: Option<&str>, limit: Duration) -> Result<String, String> {
@@ -630,7 +913,7 @@ fn run_capture(mut command: Command, stdin: Option<&str>, limit: Duration) -> Re
         }
         Ok(Err(e)) => Err(e.to_string()),
         // Not retried: a command that went quiet may still have started it.
-        Err(_) => Err(format!("it didn't answer within {}s", limit.as_secs())),
+        Err(_) => Err(format!("{WENT_QUIET} {}s", limit.as_secs())),
     }
 }
 
@@ -995,5 +1278,55 @@ mod tests {
             "ERROR (#2): ProjectAlreadyExistsError: An active project already exists for '/r/acme'."
         ));
         assert!(!already_a_project("T3 Code isn't running."));
+    }
+    #[test]
+    fn a_started_thread_is_read_from_json_or_a_bare_id() {
+        assert_eq!(parse_started("{\"threadId\":\"th-1\",\"runId\":\"run-1\"}\n"),
+                   Some(("th-1".into(), Some("run-1".into()))));
+        assert_eq!(parse_started("Started.\nth-1\n\n"), Some(("th-1".into(), None)));
+        assert_eq!(parse_started("{\"threadId\":\"th-1\"}"), Some(("th-1".into(), None)));
+        assert_eq!(parse_started(" \n"), None);
+    }
+
+    #[test]
+    fn a_send_that_timed_out_is_told_apart_from_one_that_failed() {
+        let slow = {
+            let mut c = Command::new("/bin/sleep");
+            c.arg("5");
+            run_capture(c, None, Duration::from_millis(50)).unwrap_err()
+        };
+        assert!(went_quiet(&slow), "{slow}");
+        assert!(!went_quiet(&run_capture(Command::new("/usr/bin/false"), None, T3_TIMEOUT).unwrap_err()));
+    }
+
+    #[test]
+    fn an_outside_thread_is_linked_to_its_task_once() {
+        let c = conn();
+        let t = task(&c, None);
+        assert!(attach(&c, &t.id, "thread-1", Some("env")).unwrap());
+        assert!(!attach(&c, &t.id, "thread-1", Some("env")).unwrap(), "every later prompt too");
+        assert!(attach(&c, &t.id, "thread-2", Some("env")).unwrap());
+        let runs = db::runs::list_for_task(&c, &t.id).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|r| r.mode == "foreground"
+            && r.status == db::runs::FOREGROUND_STATUS
+            && r.finished_at.is_some()));
+        assert_eq!(runs[0].session_id.as_deref(), Some("t3:env/thread-2"));
+        assert!(attach(&c, &t.id, "--json", Some("env")).is_err());
+        assert!(!attach(&c, &t.id, "thread:delegated-task:1", Some("env")).unwrap());
+        assert!(attach(&c, "T9999", "thread-1", Some("env")).is_err());
+    }
+
+    /// CXTasks' own launch puts the task in its prompt, and its row names the
+    /// thread only after T3 answers. The hook can get there first.
+    #[test]
+    fn a_thread_cxtasks_is_still_opening_is_not_linked_twice() {
+        let c = conn();
+        register(&c, &crate::host::host_id(), "This Mac", true, true);
+        let t = task(&c, None);
+        let run = request(&c, &t.id, SessionTarget::T3).unwrap().run;
+        assert!(!attach(&c, &t.id, "thread-1", Some("env")).unwrap());
+        assert!(db::runs::claim_session(&c, &run.id, &crate::host::host_id()).unwrap());
+        assert!(!attach(&c, &t.id, "thread-1", Some("env")).unwrap());
     }
 }

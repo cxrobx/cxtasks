@@ -111,6 +111,17 @@ fn main() -> anyhow::Result<()> {
         "--prose-audit",
         "--tag-audit",
     ];
+    // `--attach-thread T42 <thread id>`: the only mode with arguments, so it is
+    // recognised by its shape before the flag check. Called by a prompt hook,
+    // which ignores the exit code.
+    if let [flag, task, thread] = args.as_slice() {
+        if flag == "--attach-thread" {
+            let conn = runner::open_db()?;
+            let added = cxtasks_core::session::attach_here(&conn, task, thread)?;
+            println!("{}", if added { "attached" } else { "already linked" });
+            return Ok(());
+        }
+    }
     if let Some(unknown) = args.iter().find(|a| !FLAGS.contains(&a.as_str())) {
         eprintln!("cxtasks-runner: unknown argument {unknown}");
         eprintln!("  known flags: {}", FLAGS.join(" "));

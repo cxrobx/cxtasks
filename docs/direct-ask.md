@@ -13,6 +13,21 @@ CLI session or token-by-token answer stream. A runner may take up to its normal
 20-second drain interval to pick up the work. The existing runner remains the
 only executor and enforces host pins, tool tiers, cancellation and budgets.
 
+## CX Code threads
+
+Choosing **CX Code** in Ask opens a T3 thread for the request instead of a
+background run. The runner opens it within about 3 seconds, and the phone reads its
+state, latest message and link through the `ask_thread` verb, which this server
+answers from a file the runner keeps on the mini. Replies go into the same thread.
+A question is answered in CX Code. CX Code sends the notifications for these, so
+CXTasks doesn't. The thread leaves the active list 10 minutes after it finishes,
+unless somebody carried on with it.
+
+These threads have full access and no token or time limit. See
+`.claude/rules/execution.md` for the rules behind them.
+
+## Sync
+
 The mini's normal sync sends tasks and results to the NAS. With the NAS offline,
 chat connectivity and local execution can continue as long as the mini has its
 existing replica, available task-number lease and budget. Board changes and

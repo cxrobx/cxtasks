@@ -478,6 +478,12 @@ pub fn record_session_launch(
 /// The `session_id` of a request for a T3 Code thread, before the thread exists.
 pub const SESSION_TARGET_T3: &str = "t3";
 
+/// The same request, made from the phone's Ask tab: the thread is followed for
+/// the phone (`crate::ask_thread`). A runner that predates it reads the `t3:`
+/// prefix and opens an ordinary thread. A reply goes to a thread that exists,
+/// so its request carries that thread's own reference instead.
+pub const SESSION_TARGET_T3_ASK: &str = "t3:ask";
+
 /// Where a launched session lives, e.g. `t3:<thread id>`, so the run says which
 /// thread to open. Moves `finished_at` like every other transition, or the
 /// reference would never leave this machine (invariant 32).
@@ -486,6 +492,26 @@ pub fn record_session_ref(conn: &Connection, run_id: &str, session_ref: &str) ->
         "UPDATE task_runs SET session_id = ?2, finished_at = datetime('now')
           WHERE id = ?1 AND mode = 'foreground' AND status = ?3",
         params![run_id, session_ref, FOREGROUND_STATUS],
+    )?;
+    Ok(())
+}
+
+/// Put a T3 thread's answer on the run that asked for it.
+///
+/// Only over nothing, or over the answer this wrote before (`previous`): the
+/// agent's own handoff, written through `complete_task`, is the better record
+/// and always stands. Moves `finished_at` so the answer syncs (invariant 32).
+pub fn record_session_reply(
+    conn: &Connection,
+    run_id: &str,
+    text: &str,
+    previous: Option<&str>,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE task_runs SET result_text = ?2, finished_at = datetime('now')
+          WHERE id = ?1 AND mode = 'foreground' AND status = ?3
+            AND COALESCE(result_text, '') IN ('', ?4) AND COALESCE(result_text, '') <> ?2",
+        params![run_id, text, FOREGROUND_STATUS, previous.unwrap_or_default()],
     )?;
     Ok(())
 }

@@ -58,11 +58,25 @@ pub fn pass_here(conn: &rusqlite::Connection) -> Result<usize, AppError> {
     let settings = db::meta::budget_settings(conn);
     let gate = crate::runner::gate(crate::paths::background_paused(), &settings, &cap, 0, 0, 0);
     let refusal = refusal_for(&gate, &cap.label);
-    session_pass(conn, &cap, refusal.as_deref(), &claims_dir(), |task, target| match target {
-        crate::session::SessionTarget::Herdr => crate::session::open_here(task, &cap.label)
-            .map(|scratch| crate::session::Launched { scratch, session_ref: None }),
-        crate::session::SessionTarget::T3 => crate::session::open_t3_here(task, &cap.label),
-    })
+    let opened = session_pass(conn, &cap, refusal.as_deref(), &claims_dir(), |task, run| {
+        crate::session::launch_here(conn, task, run, &cap.label)
+    });
+    // After the opens, so a slow look never delays a tap, and whatever the
+    // switches say: it starts nothing, and a paused machine's open threads
+    // still finish.
+    follow_ask_threads(conn);
+    opened
+}
+
+fn follow_ask_threads(conn: &rusqlite::Connection) {
+    let dir = crate::ask_thread::records_dir();
+    if !crate::ask_thread::all(&dir).iter().any(|r| r.follow) {
+        return;
+    }
+    let Some(t3) = crate::session::T3Threads::here() else { return };
+    if let Err(e) = crate::ask_thread::follow(conn, &dir, &t3, chrono::Utc::now()) {
+        log::warn!("ask: could not follow the open threads: {e}");
+    }
 }
 
 /// One pass: expire, then open (or refuse) every fresh request for `cap`.
@@ -86,7 +100,7 @@ pub fn session_pass<F>(
     mut open: F,
 ) -> Result<usize, AppError>
 where
-    F: FnMut(&Task, crate::session::SessionTarget) -> Result<crate::session::Launched, String>,
+    F: FnMut(&Task, &db::runs::TaskRun) -> Result<crate::session::Launched, String>,
 {
     db::runs::expire_session_requests(conn, &cap.id)?;
     let pending = db::runs::pending_session_requests(conn, &cap.id)?;
@@ -154,7 +168,7 @@ where
             log::warn!("session: could not route task {}: {e}", task.id);
             task.clone()
         });
-        match open(&routed, target) {
+        match open(&routed, &run) {
             Ok(launched) => {
                 db::runs::record_session_launch(
                     conn,
@@ -277,9 +291,9 @@ mod tests {
     /// folder; this adapts them to the lane's target-aware signature.
     fn herdr<F: Fn(&Task) -> Result<PathBuf, String>>(
         open: F,
-    ) -> impl FnMut(&Task, crate::session::SessionTarget) -> Result<crate::session::Launched, String> {
-        move |t, target| {
-            assert_eq!(target, crate::session::SessionTarget::Herdr, "these requests asked for Herdr");
+    ) -> impl FnMut(&Task, &runs::TaskRun) -> Result<crate::session::Launched, String> {
+        move |t, run| {
+            assert_eq!(crate::session::SessionTarget::of_run(run.session_id.as_deref()), crate::session::SessionTarget::Herdr, "these requests asked for Herdr");
             open(t).map(|scratch| crate::session::Launched { scratch, session_ref: None })
         }
     }
@@ -296,8 +310,8 @@ mod tests {
             &f.conn, &task.id, "mini", task.bg_intent, Some(runs::SESSION_TARGET_T3),
         )
         .unwrap();
-        let open = |_: &Task, target: crate::session::SessionTarget| {
-            assert_eq!(target, crate::session::SessionTarget::T3);
+        let open = |_: &Task, run: &runs::TaskRun| {
+            assert_eq!(run.session_id.as_deref(), Some(runs::SESSION_TARGET_T3));
             Ok(crate::session::Launched {
                 scratch: PathBuf::from("/scratch/t3"),
                 session_ref: Some("t3:thread-123".into()),
@@ -345,7 +359,7 @@ mod tests {
         )
         .unwrap();
         let calls = RefCell::new(0);
-        let open = |_: &Task, _: crate::session::SessionTarget| {
+        let open = |_: &Task, _: &runs::TaskRun| {
             *calls.borrow_mut() += 1;
             Ok(crate::session::Launched {
                 scratch: PathBuf::from("/scratch/t3"),

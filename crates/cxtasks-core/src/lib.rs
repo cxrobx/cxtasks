@@ -13,6 +13,7 @@
 //! asks through a hook — [`notify`] for banners, [`platform`] for host facts.
 
 pub mod api;
+pub mod ask_thread;
 pub mod attachments;
 pub mod checkpoint;
 pub mod db;

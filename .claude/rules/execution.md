@@ -988,6 +988,37 @@ A runner that predates the target opens Herdr for any
 request, which is harmless. The phone picks the target in its Settings (T3 by
 default); a double tap returns the waiting request and names ITS target.
 
+**Ask in a T3 thread (2026-12-28).** `intake` takes `run_in: "t3"`: instead of
+queueing the runner it records the same `requested` row with `session_id =
+"t3:ask"` (`session::request_ask`; an older runner reads the `t3:` prefix and opens
+a plain thread). A reply adds `continue_run`, the run whose thread it goes to, and
+its request row carries that thread's `t3:<env>/<thread>`; the runner sends every
+comment Chris wrote since that thread's last message, each once. The thread is
+never guessed from the task. The result's `session.run.id` is what the phone follows.
+
+Rules that hold it together:
+
+* **These threads have no tier, token ceiling, clock, checkpoint or auto-commit.**
+  T3 runs them with full access. Read only / Shell / Write stay on the runner, which
+  enforces them. Never label a T3 thread with a tier.
+* **Progress is a host-local file, never a row** (`ask_thread.rs`, `ask-threads/<run
+  id>.json`). The runner's 3-second session thread refreshes it with `t3 thread show`;
+  the `ask_thread` verb only reads it, so no CLI call runs under the server's lock.
+* **A reply is this turn's or nothing**: text from the turn's own run on, up to the
+  next message a person sent. Never an earlier answer.
+* **The answer goes on `result_text` only when the agent left no handoff**
+  (`db::runs::record_session_reply`).
+* **Settling**: 10 minutes after it finishes, once, and only if nobody has sent it
+  anything since. Never one waiting on a question, never a failed one.
+* **A message is noted before it is sent.** A send that times out may have arrived,
+  so it is not sent again; a launch that fails is never retried.
+* T3's Workflows are deliberately not used: `agent.try` repeats a turn that died.
+
+**Threads opened elsewhere** link themselves: `cxtasks-runner --attach-thread T42
+<thread id>` (`session::attach_here`), called by Chris's prompt hook when a T3 thread
+is told to work on one task. It adds one `dispatched` row per thread and task, which
+the thread's own handoff then lands on.
+
 ## Invariant 24 — a host row means "a machine that runs tasks"
 
 `hosts` is a registry of machines that execute, and **only the runner writes a

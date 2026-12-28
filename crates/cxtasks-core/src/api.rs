@@ -454,6 +454,13 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             &arg::<String>(args, "task_id")?,
             crate::session::SessionTarget::parse(opt::<String>(args, "target")?.as_deref())?,
         )?),
+        // What a T3 thread sent from Ask is doing. Answered from one file the
+        // runner keeps, so nothing slow runs under the caller's database lock;
+        // `null` on every machine but the one that opened the thread.
+        "ask_thread" => ok(crate::ask_thread::snapshot(
+            &crate::ask_thread::records_dir(),
+            &arg::<String>(args, "run_id")?,
+        )),
         // Canonical, unlike its foreground sibling: queueing is a database
         // write plus a set of guards, none of which need a human at the
         // machine. `queue_for_background` takes a connection-lending closure
@@ -740,7 +747,7 @@ pub const ALL_VERBS: &[&str] = &[
     "filter_tasks", "count_filtered", "retrospective", "jev_status", "save_jev_settings", "jev_assess_capture",
     "jev_assess_readiness", "list_runs", "list_run_events", "recent_runs", "get_run", "budget_status",
     "save_budget_settings", "reset_budget_window", "set_background_paused", "cancel_run",
-    "request_session", "pending_session_request_ids", "queue_background", "list_tags", "task_tags", "set_task_tags", "rename_tag", "task_tag_map",
+    "request_session", "pending_session_request_ids", "ask_thread", "queue_background", "list_tags", "task_tags", "set_task_tags", "rename_tag", "task_tag_map",
     "tag_usage_count", "delete_tag", "task_relations", "add_dependency", "remove_dependency",
     "blocked_task_ids", "add_relation", "remove_relation", "list_tripwire_runtime",
     "list_comments", "add_comment", "edit_comment", "delete_comment",
@@ -761,7 +768,7 @@ const READ_ONLY: &[&str] = &[
     "intake_route", "intake_resolve", "intake_places",
     "view_counts", "search_tasks", "filter_tasks", "count_filtered", "retrospective", "jev_status",
     "jev_assess_capture", "jev_assess_readiness",
-    "pending_session_request_ids", "list_runs", "list_run_events", "recent_runs", "get_run", "budget_status",
+    "pending_session_request_ids", "ask_thread", "list_runs", "list_run_events", "recent_runs", "get_run", "budget_status",
     "list_tags", "task_tags", "task_tag_map", "tag_usage_count",
     "task_relations", "blocked_task_ids", "list_tripwire_runtime",
     "list_comments",

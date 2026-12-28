@@ -650,12 +650,29 @@ pub struct IntakeRequest {
     pub tier: Option<ToolTier>,
     #[serde(default)]
     pub executor: Option<BackgroundExecutor>,
+    /// Where an armed request runs. Absent is the background runner, under
+    /// `tier`. `"t3"` opens a T3 thread the phone follows
+    /// (`crate::ask_thread`): T3's own permissions, so `tier` has no say.
+    #[serde(default)]
+    pub run_in: Option<RunIn>,
+    /// With `follow_up_of` and `run_in: "t3"`: the run whose thread this reply
+    /// goes into. The caller names it; a thread is never guessed from the
+    /// task, which may have several and not all of them Ask's.
+    #[serde(default)]
+    pub continue_run: Option<String>,
     /// Carried over from a prior [`assess`], which is where Jev's opinion is
     /// formed. Absent is normal — a one-shot capture never asks.
     #[serde(default)]
     pub priority: Option<i64>,
     #[serde(default)]
     pub status: Option<String>,
+}
+
+/// See [`IntakeRequest::run_in`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunIn {
+    T3,
 }
 
 /// What [`assess`] learned, before anything is written.
@@ -768,6 +785,9 @@ pub struct IntakeResult {
     pub routing: Routing,
     /// Present when a run was actually queued.
     pub queued: Option<crate::api::QueueResult>,
+    /// Present when a T3 thread was asked for instead: the run to follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<crate::session::SessionRequest>,
     /// Why an armed request was filed without being queued. `None` means it
     /// either ran or was never armed.
     pub held: Option<String>,
@@ -803,7 +823,7 @@ fn arm(
     // An armed request with nowhere to run is filed and SAID SO, rather than
     // left at `queued` with no explanation — gotcha #18's failure one layer up.
     if armed && !routing.placed() && task.repo_path.is_none() {
-        return Ok((task, None, Some("no project — pick one and it will run".to_string())));
+        return Ok((task, None, Some(NO_PLACE.to_string())));
     }
     if !armed {
         return Ok((task, None, None));
@@ -822,6 +842,29 @@ fn arm(
         Err(other) => Err(other),
     }
 }
+
+/// [`arm`] for a T3 thread: `continues` is the run whose thread gets the
+/// message, or `None` for a new thread. A refusal is data here too.
+fn arm_t3(
+    conn: &Connection,
+    task: Task,
+    routing: Routing,
+    continues: Option<&db::runs::TaskRun>,
+) -> Result<IntakeResult, AppError> {
+    let mut out = IntakeResult { task, routing, queued: None, session: None, held: None };
+    if !out.routing.placed() && out.task.repo_path.is_none() {
+        out.held = Some(NO_PLACE.to_string());
+        return Ok(out);
+    }
+    match crate::session::request_ask(conn, &out.task, continues) {
+        Ok(session) => out.session = Some(session),
+        Err(AppError::Dispatch(why)) => out.held = Some(why),
+        Err(other) => return Err(other),
+    }
+    Ok(out)
+}
+
+const NO_PLACE: &str = "no project — pick one and it will run";
 
 fn blank(v: &Option<String>) -> bool {
     v.as_deref().is_none_or(|s| s.trim().is_empty())
@@ -861,8 +904,32 @@ fn underway(task: &Task) -> bool {
 /// back at `queued`, where a second claim wins against the run already going.
 /// It reports what is true of the row, so the screen never shows a project the
 /// task is not in.
-fn replay(conn: &mut Connection, task: Task, armed: bool) -> Result<IntakeResult, AppError> {
+fn replay(
+    conn: &mut Connection,
+    task: Task,
+    armed: bool,
+    run_in: Option<RunIn>,
+) -> Result<IntakeResult, AppError> {
     let routing = routing_of(&task, None);
+    if armed && run_in == Some(RunIn::T3) {
+        // The first send asked already: hand back that run, or a retry after a
+        // lost reply would open a second thread for one request.
+        let asked = db::runs::list_for_task(conn, &task.id)?.into_iter().rev().find(|r| {
+            r.mode == "foreground"
+                && r.session_id.as_deref().is_some_and(|s| s.starts_with("t3:"))
+        });
+        if let Some(run) = asked {
+            let session = crate::session::already_requested(conn, run)?;
+            return Ok(IntakeResult {
+                task,
+                routing,
+                queued: None,
+                session: Some(session),
+                held: None,
+            });
+        }
+        return arm_t3(conn, task, routing, None);
+    }
     if armed && underway(&task) {
         let queued = crate::api::QueueResult {
             executor: task.bg_executor,
@@ -870,10 +937,10 @@ fn replay(conn: &mut Connection, task: Task, armed: bool) -> Result<IntakeResult
             runner_installed: crate::platform::drain_is_installed(),
             paused: crate::paths::background_paused(),
         };
-        return Ok(IntakeResult { task, routing, queued: Some(queued), held: None });
+        return Ok(IntakeResult { task, routing, queued: Some(queued), session: None, held: None });
     }
     let (task, queued, held) = arm(conn, task, armed, &routing)?;
-    Ok(IntakeResult { task, routing, queued, held })
+    Ok(IntakeResult { task, routing, queued, session: None, held })
 }
 
 /// A held request answered late: give an unplaced task its place.
@@ -938,7 +1005,7 @@ pub fn intake(conn: &mut Connection, req: &IntakeRequest) -> Result<IntakeResult
     // Before anything is written: a replay of a placed task must not create the
     // project or claim the repo a tap named for a task it then declines to move.
     if let Some(task) = existing.as_ref().filter(|t| !is_unplaced(t)) {
-        return replay(conn, task.clone(), req.arm);
+        return replay(conn, task.clone(), req.arm, req.run_in);
     }
 
     let project = req.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
@@ -992,7 +1059,9 @@ pub fn intake(conn: &mut Connection, req: &IntakeRequest) -> Result<IntakeResult
                     repo_path: workspace,
                     status: req.status.clone(),
                     priority: req.priority,
-                    bg_allowed: Some(req.arm),
+                    // A T3 thread is a session, not a background run, so it
+                    // doesn't switch those on for the task.
+                    bg_allowed: Some(req.arm && req.run_in.is_none()),
                     bg_executor: req.executor,
                     bg_writes_allowed: Some(matches!(tier, ToolTier::Write)),
                     bg_shell_allowed: Some(matches!(tier, ToolTier::Shell | ToolTier::Write)),
@@ -1002,8 +1071,11 @@ pub fn intake(conn: &mut Connection, req: &IntakeRequest) -> Result<IntakeResult
         }
     };
 
+    if req.arm && req.run_in == Some(RunIn::T3) {
+        return arm_t3(conn, task, routing, None);
+    }
     let (task, queued, held) = arm(conn, task, req.arm, &routing)?;
-    Ok(IntakeResult { task, routing, queued, held })
+    Ok(IntakeResult { task, routing, queued, session: None, held })
 }
 
 /// The next thing said in a thread: comment on the task, then work it again.
@@ -1026,6 +1098,9 @@ fn follow_up(
         .ok_or_else(|| AppError::NotFound(format!("task {of} not found")))?;
     let routing = routing_of(&task, Some(Basis::Thread));
 
+    if req.arm && req.run_in == Some(RunIn::T3) {
+        return reply_in_t3(conn, req, text, task, routing);
+    }
     db::comments::add(conn, &task.id, db::comments::AUTHOR_ME, text)?;
 
     // The visible tier speaks for THIS send. Left alone, a reply would run
@@ -1049,6 +1124,7 @@ fn follow_up(
             task,
             routing,
             queued: None,
+            session: None,
             held: Some(
                 "it is still working — your message is on the task and the next run will read it"
                     .into(),
@@ -1056,7 +1132,49 @@ fn follow_up(
         });
     }
     let (task, queued, held) = arm(conn, task, req.arm, &routing)?;
-    Ok(IntakeResult { task, routing, queued, held })
+    Ok(IntakeResult { task, routing, queued, session: None, held })
+}
+
+/// A reply that runs in T3: into the thread of `continue_run`, or a new thread
+/// on the same task when that run never got one.
+///
+/// A busy thread is not a reason to hold it, unlike the runner's: T3 queues the
+/// message as the thread's next turn. A done task is reopened, because the
+/// session lane won't open closed work and a reply says there is more to do.
+fn reply_in_t3(
+    conn: &Connection,
+    req: &IntakeRequest,
+    text: &str,
+    task: Task,
+    routing: Routing,
+) -> Result<IntakeResult, AppError> {
+    let continues = match req.continue_run.as_deref() {
+        None => None,
+        Some(id) => {
+            let run = db::runs::get(conn, id)?
+                .filter(|r| r.task_id == task.id && r.mode == "foreground")
+                .ok_or_else(|| {
+                    AppError::Validation("that reply names a run this task doesn't have".into())
+                })?;
+            run.session_id
+                .as_deref()
+                .is_some_and(|s| crate::ask_thread::thread_of(s).is_some())
+                .then_some(run)
+        }
+    };
+    // Every check above comes before the comment, so a refused reply leaves
+    // nothing behind to be sent with the next one.
+    db::comments::add(conn, &task.id, db::comments::AUTHOR_ME, text)?;
+    let task = if db::tasks::CLOSED_STATUSES.contains(&task.status.as_str()) {
+        db::tasks::update(
+            conn,
+            &task.id,
+            &db::tasks::TaskPatch { status: Some("todo".into()), ..Default::default() },
+        )?
+    } else {
+        task
+    };
+    arm_t3(conn, task, routing, continues.as_ref())
 }
 
 /// Read a typed ANSWER to "which project?": names only, writing nothing.
@@ -1780,5 +1898,134 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, AppError::NotFound(_)), "{err}");
+    }
+    /// A conn with a machine that takes unassigned work, so a T3 thread has
+    /// somewhere to open.
+    fn with_mini() -> Connection {
+        let conn = seeded_with_repos();
+        for id in ["mini", "laptop"] {
+            let mut cap = crate::routing::HostCapability::local_default(id.into(), id.into());
+            cap.takes_unassigned = id == "mini";
+            db::hosts::register_self(&conn, &cap).unwrap();
+        }
+        db::hosts::set_default(&conn, "mini").unwrap();
+        conn
+    }
+
+    fn in_t3(id: &str, text: &str) -> IntakeRequest {
+        IntakeRequest {
+            id: Some(id.into()),
+            repo_path: Some(TELLY.into()),
+            arm: true,
+            run_in: Some(RunIn::T3),
+            ..req(text)
+        }
+    }
+
+    fn opened_as(conn: &Connection, run: &str, host: &str, session_ref: &str) {
+        assert!(db::runs::claim_session(conn, run, host).unwrap());
+        db::runs::record_session_ref(conn, run, session_ref).unwrap();
+    }
+
+    fn runs_of(conn: &Connection, task: &str) -> Vec<db::runs::TaskRun> {
+        db::runs::list_for_task(conn, task).unwrap()
+    }
+
+    #[test]
+    fn a_t3_request_asks_for_a_thread_and_never_queues_the_runner() {
+        let mut conn = with_mini();
+        let out = intake(&mut conn, &in_t3("a1", "look at the telly timeline")).unwrap();
+        assert!(out.queued.is_none() && out.held.is_none());
+        let run = out.session.unwrap().run;
+        assert_eq!(run.status, db::runs::STATUS_REQUESTED);
+        assert_eq!(run.session_id.as_deref(), Some(db::runs::SESSION_TARGET_T3_ASK));
+        assert_eq!(crate::session::SessionTarget::of_run(run.session_id.as_deref()),
+                   crate::session::SessionTarget::T3, "a runner that predates Ask still opens T3");
+        assert_eq!(out.task.status, "todo", "nothing for the background drain to claim");
+        assert!(!out.task.bg_allowed);
+    }
+
+    /// The phone re-sends the same id when it never heard back.
+    #[test]
+    fn a_retried_t3_request_is_the_same_run_even_after_it_opened() {
+        let mut conn = with_mini();
+        let first = intake(&mut conn, &in_t3("a1", "look at telly")).unwrap().session.unwrap().run;
+        opened_as(&conn, &first.id, "mini", "t3:env/thread-1");
+        let again = intake(&mut conn, &in_t3("a1", "look at telly")).unwrap();
+        assert_eq!(again.session.unwrap().run.id, first.id);
+        assert_eq!(runs_of(&conn, &again.task.id).len(), 1);
+    }
+
+    #[test]
+    fn a_t3_request_with_no_place_asks_which_project_then_opens_once_told() {
+        let mut conn = with_mini();
+        let ask = IntakeRequest { repo_path: None, ..in_t3("a1", "buy milk") };
+        let out = intake(&mut conn, &ask).unwrap();
+        assert!(out.session.is_none() && out.held.is_some());
+        let out = intake(&mut conn, &in_t3("a1", "buy milk")).unwrap();
+        assert!(out.session.is_some());
+    }
+
+    #[test]
+    fn a_t3_reply_goes_into_the_named_thread_on_its_machine_and_reopens_the_task() {
+        let mut conn = with_mini();
+        let out = intake(&mut conn, &in_t3("a1", "look at telly")).unwrap();
+        let first = out.session.unwrap().run;
+        opened_as(&conn, &first.id, "mini", "t3:env/thread-1");
+        crate::recurrence::complete_with_recurrence(&conn, &out.task.id, None).unwrap();
+        // The task has since been moved: the thread hasn't.
+        conn.execute("UPDATE tasks SET run_on = 'laptop' WHERE id = ?1", [&out.task.id]).unwrap();
+        let reply = IntakeRequest {
+            follow_up_of: Some(out.task.id.clone()),
+            continue_run: Some(first.id.clone()),
+            ..in_t3("a2", "and the dark theme?")
+        };
+        let out = intake(&mut conn, &reply).unwrap();
+        let run = out.session.unwrap().run;
+        assert_ne!(run.id, first.id);
+        assert_eq!(run.session_id.as_deref(), Some("t3:env/thread-1"));
+        assert_eq!(run.host.as_deref(), Some("mini"));
+        assert_eq!(out.task.status, "todo");
+        assert!(out.task.completed_at.is_none());
+        assert_eq!(db::comments::for_task(&conn, &out.task.id).unwrap().last().unwrap().body,
+                   "and the dark theme?");
+    }
+
+    /// The runner holds a reply to work in progress; T3 queues it itself.
+    #[test]
+    fn a_t3_reply_to_a_busy_task_is_sent_not_held() {
+        let mut conn = with_mini();
+        let out = intake(&mut conn, &in_t3("a1", "look at telly")).unwrap();
+        let first = out.session.unwrap().run;
+        opened_as(&conn, &first.id, "mini", "t3:env/thread-1");
+        conn.execute("UPDATE tasks SET status = 'in_progress' WHERE id = ?1", [&out.task.id]).unwrap();
+        let out = intake(&mut conn, &IntakeRequest {
+            follow_up_of: Some(out.task.id.clone()),
+            continue_run: Some(first.id),
+            ..in_t3("a2", "faster please")
+        })
+        .unwrap();
+        assert!(out.session.is_some() && out.held.is_none());
+        assert_eq!(out.task.status, "in_progress");
+    }
+
+    #[test]
+    fn a_t3_reply_with_no_thread_to_go_to_opens_one_and_a_strangers_run_is_refused() {
+        let mut conn = with_mini();
+        let t = task_with_status(&conn, "in_review");
+        let reply = |run: Option<String>| IntakeRequest {
+            follow_up_of: Some(t.id.clone()),
+            continue_run: run,
+            ..in_t3("a2", "go on")
+        };
+        let out = intake(&mut conn, &reply(None)).unwrap();
+        assert_eq!(out.session.unwrap().run.session_id.as_deref(),
+                   Some(db::runs::SESSION_TARGET_T3_ASK));
+
+        let other = intake(&mut conn, &in_t3("b1", "something else on telly")).unwrap();
+        let before = db::comments::for_task(&conn, &t.id).unwrap().len();
+        let err = intake(&mut conn, &reply(Some(other.session.unwrap().run.id))).unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err}");
+        assert_eq!(db::comments::for_task(&conn, &t.id).unwrap().len(), before, "nothing half-sent");
     }
 }
