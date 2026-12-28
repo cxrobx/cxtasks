@@ -411,6 +411,29 @@ pub fn request_session(
     get(conn, &id)?.ok_or_else(|| AppError::NotFound("run vanished after insert".into()))
 }
 
+/// Record a request made from Ask, under an id the caller derived from the
+/// phone's own ([`crate::ask_thread::run_id_for`]).
+///
+/// Never merged with another waiting request, unlike [`request_session`]: two
+/// replies are two messages, possibly for two threads. Asking again with the
+/// same id returns the run already there, whatever became of it, so a phone that
+/// never heard back can't send a message twice.
+pub fn request_ask_session(
+    conn: &Connection,
+    id: &str,
+    task_id: &str,
+    host: &str,
+    intent: BackgroundIntent,
+    target: &str,
+) -> Result<TaskRun, AppError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO task_runs (id, task_id, mode, status, executor, intent, host, session_id)
+         VALUES (?1, ?2, 'foreground', ?3, ?4, ?5, ?6, ?7)",
+        params![id, task_id, STATUS_REQUESTED, BackgroundExecutor::Claude, intent, host, target],
+    )?;
+    get(conn, id)?.ok_or_else(|| AppError::NotFound("run vanished after insert".into()))
+}
+
 /// Fresh requests addressed to `me`, oldest first.
 pub fn pending_session_requests(conn: &Connection, me: &str) -> Result<Vec<TaskRun>, AppError> {
     let mut stmt = conn.prepare(&format!(

@@ -57,6 +57,22 @@ pub fn add(
     insert(conn, task_id, author, body, false)
 }
 
+/// [`add`] under an id the caller chose, once: asking again with the same id
+/// returns the comment already there. For a phone that re-sends a reply it never
+/// heard back about.
+pub fn add_once(
+    conn: &Connection,
+    id: &str,
+    task_id: &str,
+    author: &str,
+    body: &str,
+) -> Result<Comment, AppError> {
+    if let Some(there) = get(conn, id)? {
+        return Ok(there);
+    }
+    insert_as(conn, id, task_id, author, body, false)
+}
+
 /// Create a comment whose image is the content. The ordinary `add` path keeps
 /// rejecting blanks (including MCP callers); only the attachment command may
 /// opt into an empty caption, and it does so only after validating at least one
@@ -77,6 +93,17 @@ fn insert(
     body: &str,
     allow_empty: bool,
 ) -> Result<Comment, AppError> {
+    insert_as(conn, &uuid::Uuid::new_v4().to_string(), task_id, author, body, allow_empty)
+}
+
+fn insert_as(
+    conn: &Connection,
+    id: &str,
+    task_id: &str,
+    author: &str,
+    body: &str,
+    allow_empty: bool,
+) -> Result<Comment, AppError> {
     let body = body.trim();
     if body.is_empty() && !allow_empty {
         return Err(AppError::Validation("comment body must not be empty".into()));
@@ -89,12 +116,11 @@ fn insert(
         a => a,
     };
 
-    let id = uuid::Uuid::new_v4().to_string();
     conn.execute(
         "INSERT INTO task_comments (id, task_id, author, body) VALUES (?1, ?2, ?3, ?4)",
         params![id, task_id, author, body],
     )?;
-    get(conn, &id)?.ok_or_else(|| AppError::NotFound("comment vanished after insert".into()))
+    get(conn, id)?.ok_or_else(|| AppError::NotFound("comment vanished after insert".into()))
 }
 
 pub fn get(conn: &Connection, id: &str) -> Result<Option<Comment>, AppError> {

@@ -59,9 +59,6 @@ pub struct Record {
     /// The T3 run this message started. Absent when the message answered a
     /// waiting question; the first look adopts the run that was waiting.
     pub t3_run: Option<String>,
-    /// The task comments this thread has been given, so a reply sends each once.
-    #[serde(default)]
-    pub sent_comments: Vec<String>,
     pub state: TurnState,
     #[serde(default)]
     pub reply: Option<String>,
@@ -73,7 +70,18 @@ pub struct Record {
     pub ended_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub next_look: Option<DateTime<Utc>>,
-    /// Still being watched. False once it is settled, broken or taken over.
+    /// The last look found the turn waiting on its own background work.
+    #[serde(default)]
+    pub waiting: bool,
+    /// Since when a turn that was `waiting` has looked finished.
+    #[serde(default)]
+    pub idle_since: Option<DateTime<Utc>>,
+    /// The turn ended with its task on hold: it asked for something, usually an
+    /// answer, and is not finished with.
+    #[serde(default)]
+    pub on_hold: bool,
+    /// Being watched. False before a reply is confirmed sent, and again once the
+    /// turn is settled, broken or taken over.
     pub follow: bool,
 }
 
@@ -85,6 +93,9 @@ pub struct Snapshot {
     pub state: TurnState,
     pub reply: Option<String>,
     pub error: Option<String>,
+    /// Ended, with the task on hold: the reply is a question, not a result.
+    #[serde(default)]
+    pub on_hold: bool,
     /// Still going, but this machine hasn't managed to look for a while (T3 or
     /// the runner is down), so `state` may be out of date.
     pub stale: bool,
@@ -99,6 +110,9 @@ const IDLE_LOOK_SECONDS: i64 = 60;
 const RETRY_SECONDS: i64 = 15;
 /// A live turn is looked at every few seconds, so this long means nobody is.
 const STALE_SECONDS: i64 = 60;
+/// T3 records the turn that finished background work wakes a moment after that
+/// work ends, and looks finished in between. Its own CLI waits this long.
+const WAKE_GRACE_SECONDS: i64 = 10;
 /// Past any thread's useful life. Its answer is on the run by then.
 const KEEP_DAYS: u64 = 14;
 
@@ -139,38 +153,65 @@ pub fn all(dir: &Path) -> Vec<Record> {
 
 /// The `ask_thread` verb. `None` when this machine didn't open the thread.
 pub fn snapshot(dir: &Path, run_id: &str) -> Option<Snapshot> {
-    let r = load(dir, run_id)?;
-    let old = r.checked_at.is_some_and(|at| Utc::now() - at > Duration::seconds(STALE_SECONDS));
+    let mut r = load(dir, run_id)?;
+    let old = r.checked_at.is_none_or(|at| Utc::now() - at > Duration::seconds(STALE_SECONDS));
+    if old && !r.follow && !r.state.is_over() {
+        // Written before the send and never confirmed: the runner died between.
+        r.state = TurnState::Failed;
+        r.error = Some(
+            "The Mac stopped while sending this. Check the thread before sending it again.".into(),
+        );
+    }
     Some(Snapshot {
         run_id: r.run_id,
         session_ref: r.session_ref,
         state: r.state,
         reply: r.reply,
         error: r.error,
+        on_hold: r.on_hold,
         stale: old && !r.state.is_over(),
     })
 }
 
-/// A new record for a message that has just been handed to T3.
+/// The run a message from Ask gets, from the phone's own id for the message. One
+/// message, one run: sending it again finds this one.
+pub fn run_id_for(message_id: &str) -> String {
+    format!("{RUN_PREFIX}{message_id}")
+}
+const RUN_PREFIX: &str = "ask-";
+
+/// What Chris said in the reply `run` was made for: the comment saved under the
+/// same id. `None` for a first request, whose text is the task.
+pub fn message_of(
+    conn: &rusqlite::Connection,
+    run: &db::runs::TaskRun,
+) -> Result<Option<String>, AppError> {
+    let Some(id) = run.id.strip_prefix(RUN_PREFIX) else { return Ok(None) };
+    Ok(db::comments::get(conn, id)?.filter(|c| c.task_id == run.task_id).map(|c| c.body))
+}
+
+/// A new record for a message being handed to T3.
 pub fn opened(
     run_id: &str,
     task_id: &str,
     session_ref: &str,
     t3_run: Option<String>,
-    sent_comments: Vec<String>,
 ) -> Record {
     Record {
         run_id: run_id.into(),
         task_id: task_id.into(),
         session_ref: session_ref.into(),
         t3_run,
-        sent_comments,
         state: TurnState::Working,
         reply: None,
         error: None,
-        checked_at: None,
+        // So a runner that dies before its first look still goes stale.
+        checked_at: Some(Utc::now()),
         ended_at: None,
         next_look: None,
+        waiting: false,
+        idle_since: None,
+        on_hold: false,
         follow: true,
     }
 }
@@ -186,42 +227,6 @@ pub fn thread_of(session_ref: &str) -> Option<&str> {
     crate::session::is_safe_t3_segment(thread).then_some(thread)
 }
 
-/// What to send into `session_ref`'s thread: everything Chris said on the task
-/// since that thread was last given something, oldest first.
-///
-/// Usually one message. Two quick replies share one waiting request
-/// (`db::runs::request_session` is idempotent per task), so both must go.
-/// `sent` is by id because `created_at` and `started_at` are only comparable
-/// to the second, and the time bound covers records already pruned.
-pub fn unsent_messages(
-    conn: &rusqlite::Connection,
-    dir: &Path,
-    run: &db::runs::TaskRun,
-) -> Result<Vec<db::comments::Comment>, AppError> {
-    let session_ref = run.session_id.as_deref().unwrap_or_default();
-    let sent: Vec<String> = all(dir)
-        .into_iter()
-        .filter(|r| r.session_ref == session_ref && r.run_id != run.id)
-        .flat_map(|r| r.sent_comments)
-        .collect();
-    let since = db::runs::list_for_task(conn, &run.task_id)?
-        .into_iter()
-        .find(|r| {
-            r.id != run.id
-                && r.session_id.as_deref() == Some(session_ref)
-                && r.status == db::runs::FOREGROUND_STATUS
-        })
-        .and_then(|r| crate::routing::parse_stamp(&r.started_at));
-    Ok(db::comments::for_task(conn, &run.task_id)?
-        .into_iter()
-        .filter(|c| c.author == db::comments::AUTHOR_ME && !sent.contains(&c.id))
-        .filter(|c| match (since, crate::routing::parse_stamp(&c.created_at)) {
-            (Some(since), Some(at)) => at.timestamp() >= since.timestamp(),
-            _ => true,
-        })
-        .collect())
-}
-
 /// One look at a thread, read for one of its runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Look {
@@ -232,6 +237,12 @@ pub struct Look {
     /// Somebody sent the thread something after this turn (in CX Code, or a
     /// later reply from Ask), so it isn't this turn's to settle.
     pub moved_on: bool,
+    /// So much was said since that this turn's own messages are out of sight, so
+    /// whose the latest ones are is unknown: no reply is read from them, and the
+    /// thread isn't put away.
+    pub out_of_sight: bool,
+    /// Live only because of background work the turn started.
+    pub waiting: bool,
     pub settled: bool,
 }
 
@@ -256,9 +267,13 @@ pub fn read(show: &Value, t3_run: Option<&str>) -> Option<Look> {
     let mine = ordinal(&run);
     let is_mine_or_later = |r: &str| r == run || matches!((ordinal(r), mine), (Some(a), Some(b)) if a >= b);
 
+    let messages = show.get("messages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let first = messages.iter().find_map(|m| ordinal(m.get("runId")?.as_str()?));
+    let out_of_sight = matches!((first, mine), (Some(first), Some(mine)) if first > mine);
+
     let mut reply = None;
     let mut moved_on = false;
-    for m in show.get("messages").and_then(Value::as_array).into_iter().flatten() {
+    for m in if out_of_sight { &[] } else { messages } {
         let Some(id) = m.get("runId").and_then(Value::as_str) else { continue };
         if !is_mine_or_later(id) {
             continue;
@@ -300,6 +315,8 @@ pub fn read(show: &Value, t3_run: Option<&str>) -> Option<Look> {
         reply,
         error,
         moved_on,
+        out_of_sight,
+        waiting: status == "waiting" && !pending,
         settled: thread.get("settled").and_then(Value::as_bool).unwrap_or(false),
     })
 }
@@ -353,6 +370,19 @@ pub fn follow(
             continue;
         };
 
+        // Background work just ended: the turn it wakes may be about to appear.
+        if look.state != TurnState::Done || look.moved_on {
+            r.idle_since = None;
+        } else if r.waiting {
+            let since = *r.idle_since.get_or_insert(now);
+            if now - since < Duration::seconds(WAKE_GRACE_SECONDS) {
+                r.checked_at = Some(now);
+                save(dir, &r)?;
+                continue;
+            }
+        }
+        r.waiting = look.waiting;
+
         let was_over = r.state.is_over();
         let previous = r.reply.take();
         r.state = look.state;
@@ -361,6 +391,8 @@ pub fn follow(
         r.error = look.error;
         r.checked_at = Some(now);
         r.next_look = None;
+        r.on_hold = r.state == TurnState::Done
+            && db::tasks::get(conn, &r.task_id)?.is_some_and(|t| t.blocked_reason.is_some());
         if r.state.is_over() {
             if !was_over {
                 r.ended_at = Some(now);
@@ -370,17 +402,20 @@ pub fn follow(
                 db::runs::record_session_reply(conn, &r.run_id, text, previous.as_deref())?;
             }
             let idle_since = r.ended_at.unwrap_or(now);
-            if look.moved_on || look.settled || r.state != TurnState::Done {
+            if look.moved_on || look.out_of_sight || look.settled || r.state != TurnState::Done {
                 // Someone else's now, already put away, or broken: a failed
                 // thread stays in the list, where it will be seen.
                 r.follow = false;
-            } else if now - idle_since >= Duration::minutes(SETTLE_AFTER_MINUTES) {
+            } else if now - idle_since < Duration::minutes(SETTLE_AFTER_MINUTES) {
+                r.next_look = Some(now + Duration::seconds(IDLE_LOOK_SECONDS));
+            } else if r.on_hold {
+                // Still owed an answer, so it stays where it will be seen.
+                r.next_look = Some(now + Duration::minutes(SETTLE_AFTER_MINUTES));
+            } else {
                 if let Err(e) = t3.settle(&thread) {
                     log::warn!("ask: could not settle the thread for run {}: {e}", r.run_id);
                 }
                 r.follow = false;
-            } else {
-                r.next_look = Some(now + Duration::seconds(IDLE_LOOK_SECONDS));
             }
         } else {
             r.ended_at = None;
@@ -555,7 +590,7 @@ mod tests {
         let task = create(&conn, &NewTask { title: "Ask one".into(), ..Default::default() }).unwrap().id;
         let run = dispatched(&conn, &task, REF);
         let dir = std::env::temp_dir().join(format!("cxtasks-ask-{}", uuid::Uuid::new_v4()));
-        save(&dir, &opened(&run, &task, REF, Some(run_id(1)), vec![])).unwrap();
+        save(&dir, &opened(&run, &task, REF, Some(run_id(1)))).unwrap();
         let t3 = Fake {
             show: RefCell::new(Ok(show("running", Some(1), 1, vec![msg("user", 1, "a")]))),
             shows: RefCell::new(0),
@@ -622,6 +657,30 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_ends_on_hold_says_so_and_stays_until_the_hold_is_lifted() {
+        let f = fixture();
+        let hold = |reason: Option<&str>| {
+            let patch = db::tasks::TaskPatch {
+                blocked_reason: Some(reason.map(Into::into)), ..Default::default()
+            };
+            db::tasks::update(&f.conn, &f.task, &patch).unwrap();
+        };
+        hold(Some("Waiting for an answer: as typed or digits only?"));
+        let t0 = Utc::now();
+        assert!(!f.look(t0).on_hold, "still working, so nothing is being asked yet");
+        f.now_shows(Ok(show("completed", None, 1, vec![msg("user", 1, "a"), msg("assistant", 1, "Which?")])));
+        assert!(f.look(t0 + Duration::seconds(3)).on_hold);
+        assert!(snapshot(&f.dir, &f.run).unwrap().on_hold);
+        assert!(f.look(t0 + Duration::hours(3)).follow);
+        assert!(f.t3.settled.borrow().is_empty());
+
+        hold(None);
+        let r = f.look(t0 + Duration::hours(4));
+        assert_eq!((r.on_hold, r.follow), (false, false));
+        assert_eq!(*f.t3.settled.borrow(), ["thread-1"]);
+    }
+
+    #[test]
     fn the_agents_own_handoff_is_kept_over_its_last_message() {
         let f = fixture();
         f.conn.execute("UPDATE task_runs SET result_text = 'Full handoff' WHERE id = ?1", [&f.run]).unwrap();
@@ -636,7 +695,7 @@ mod tests {
         let t0 = Utc::now();
         f.now_shows(Err("connection refused".into()));
         let r = f.look(t0);
-        assert_eq!((r.state, r.follow, r.checked_at), (TurnState::Working, true, None));
+        assert_eq!((r.state, r.follow), (TurnState::Working, true));
         f.look(t0 + Duration::seconds(3));
         assert_eq!(*f.t3.shows.borrow(), 1);
         f.look(t0 + Duration::seconds(16));
@@ -651,20 +710,93 @@ mod tests {
         assert_eq!((r.state, r.follow), (TurnState::Stopped, false));
     }
 
+    /// The runner can die, or never look, between opening and the first look.
     #[test]
-    fn a_reply_sends_each_comment_once_and_never_an_agents() {
+    fn a_turn_nobody_ever_looked_at_goes_stale_instead_of_working_forever() {
         let f = fixture();
-        let old = db::comments::add(&f.conn, &f.task, db::comments::AUTHOR_ME, "already sent").unwrap();
-        db::comments::add(&f.conn, &f.task, db::comments::AUTHOR_CLAUDE, "agent note").unwrap();
-        let mut first = load(&f.dir, &f.run).unwrap();
-        first.sent_comments = vec![old.id];
-        save(&f.dir, &first).unwrap();
-        db::comments::add(&f.conn, &f.task, db::comments::AUTHOR_ME, "one").unwrap();
-        db::comments::add(&f.conn, &f.task, db::comments::AUTHOR_ME, "two").unwrap();
-        let next = dispatched(&f.conn, &f.task, REF);
-        let next = runs::get(&f.conn, &next).unwrap().unwrap();
-        let bodies: Vec<String> =
-            unsent_messages(&f.conn, &f.dir, &next).unwrap().into_iter().map(|c| c.body).collect();
-        assert_eq!(bodies, ["one", "two"]);
+        assert!(!snapshot(&f.dir, &f.run).unwrap().stale);
+        let mut r = load(&f.dir, &f.run).unwrap();
+        r.checked_at = Some(Utc::now() - Duration::seconds(STALE_SECONDS + 5));
+        save(&f.dir, &r).unwrap();
+        let s = snapshot(&f.dir, &f.run).unwrap();
+        assert_eq!((s.state, s.stale), (TurnState::Working, true));
+    }
+
+    /// Found in review 2026-12-28: the other lane's follower could look between
+    /// the record and the send, and show the previous answer as this one's.
+    #[test]
+    fn a_reply_not_yet_confirmed_is_never_given_the_previous_answer() {
+        let f = fixture();
+        let mut r = opened(&f.run, &f.task, REF, None);
+        r.follow = false;
+        save(&f.dir, &r).unwrap();
+        f.now_shows(Ok(show("completed", None, 1, vec![msg("user", 1, "a"), msg("assistant", 1, "Old.")])));
+        let r = f.look(Utc::now());
+        assert_eq!((r.state, r.reply, f.result()), (TurnState::Working, None, None));
+        assert_eq!(*f.t3.shows.borrow(), 0);
+
+        // And if the runner died there, it says so rather than working forever.
+        let mut r = load(&f.dir, &f.run).unwrap();
+        r.checked_at = Some(Utc::now() - Duration::seconds(STALE_SECONDS + 5));
+        save(&f.dir, &r).unwrap();
+        let s = snapshot(&f.dir, &f.run).unwrap();
+        assert_eq!((s.state, s.stale), (TurnState::Failed, false));
+        assert!(s.error.unwrap().contains("Check the thread"));
+    }
+
+    #[test]
+    fn a_turn_out_of_sight_keeps_its_answer_and_leaves_the_thread_alone() {
+        let f = fixture();
+        let t0 = Utc::now();
+        f.now_shows(Ok(show("running", Some(1), 1, vec![msg("user", 1, "a"), msg("assistant", 1, "Mine.")])));
+        f.look(t0);
+        // Everything in the window is from a later turn, so whose it is can't be told.
+        f.now_shows(Ok(show("completed", None, 2, vec![msg("assistant", 2, "Theirs."), msg("assistant", 2, "Also theirs.")])));
+        let r = f.look(t0 + Duration::seconds(3));
+        assert_eq!((r.state, r.reply.as_deref(), r.follow), (TurnState::Done, Some("Mine."), false));
+        f.look(t0 + Duration::minutes(30));
+        assert!(f.t3.settled.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_turn_whose_background_work_just_ended_waits_for_the_turn_it_wakes() {
+        let f = fixture();
+        let t0 = Utc::now();
+        let said = || vec![msg("user", 1, "a"), msg("assistant", 1, "Started.")];
+        f.now_shows(Ok(show("waiting", None, 1, said())));
+        assert_eq!(f.look(t0).state, TurnState::Working);
+        f.now_shows(Ok(show("completed", None, 1, said())));
+        assert_eq!(f.look(t0 + Duration::seconds(3)).state, TurnState::Working, "too soon to call");
+        let mut woken = said();
+        woken.push(msg("assistant", 2, "Built."));
+        f.now_shows(Ok(show("running", Some(2), 2, woken.clone())));
+        assert_eq!(f.look(t0 + Duration::seconds(6)).state, TurnState::Working);
+        f.now_shows(Ok(show("completed", None, 2, woken)));
+        let r = f.look(t0 + Duration::seconds(9));
+        assert_eq!((r.state, r.reply.as_deref()), (TurnState::Done, Some("Built.")));
+
+        // Nothing woke: it is finished once the grace has passed.
+        let g = fixture();
+        g.now_shows(Ok(show("waiting", None, 1, said())));
+        g.look(t0);
+        g.now_shows(Ok(show("completed", None, 1, said())));
+        g.look(t0 + Duration::seconds(3));
+        assert_eq!(g.look(t0 + Duration::seconds(14)).state, TurnState::Done);
+    }
+
+    #[test]
+    fn a_run_from_ask_carries_exactly_its_own_message() {
+        let f = fixture();
+        let c = db::comments::add_once(&f.conn, "m-1", &f.task, db::comments::AUTHOR_ME, "one").unwrap();
+        db::comments::add_once(&f.conn, "m-1", &f.task, db::comments::AUTHOR_ME, "one").unwrap();
+        db::comments::add(&f.conn, &f.task, db::comments::AUTHOR_ME, "a note, not a reply").unwrap();
+        assert_eq!(c.id, "m-1");
+        assert_eq!(db::comments::for_task(&f.conn, &f.task).unwrap().len(), 2);
+        let ask = |id: &str| runs::request_ask_session(
+            &f.conn, &run_id_for(id), &f.task, "mini", crate::intent::BackgroundIntent::Work, REF,
+        ).unwrap();
+        assert_eq!(message_of(&f.conn, &ask("m-1")).unwrap().as_deref(), Some("one"));
+        assert_eq!(ask("m-1").id, ask("m-1").id);
+        assert_eq!(message_of(&f.conn, &ask("first-request")).unwrap(), None);
     }
 }

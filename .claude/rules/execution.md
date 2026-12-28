@@ -992,8 +992,7 @@ default); a double tap returns the waiting request and names ITS target.
 queueing the runner it records the same `requested` row with `session_id =
 "t3:ask"` (`session::request_ask`; an older runner reads the `t3:` prefix and opens
 a plain thread). A reply adds `continue_run`, the run whose thread it goes to, and
-its request row carries that thread's `t3:<env>/<thread>`; the runner sends every
-comment Chris wrote since that thread's last message, each once. The thread is
+its request row carries that thread's `t3:<env>/<thread>`. The thread is
 never guessed from the task. The result's `session.run.id` is what the phone follows.
 
 Rules that hold it together:
@@ -1005,13 +1004,28 @@ Rules that hold it together:
   id>.json`). The runner's 3-second session thread refreshes it with `t3 thread show`;
   the `ask_thread` verb only reads it, so no CLI call runs under the server's lock.
 * **A reply is this turn's or nothing**: text from the turn's own run on, up to the
-  next message a person sent. Never an earlier answer.
+  next message a person sent. Never an earlier answer. If the turn's own messages are
+  out of the window T3 returns, nothing is read and the thread is left alone.
 * **The answer goes on `result_text` only when the agent left no handoff**
   (`db::runs::record_session_reply`).
 * **Settling**: 10 minutes after it finishes, once, and only if nobody has sent it
-  anything since. Never one waiting on a question, never a failed one.
-* **A message is noted before it is sent.** A send that times out may have arrived,
-  so it is not sent again; a launch that fails is never retried.
+  anything since. Never one waiting on a question or on hold, never a failed one.
+* **A question is a message, not a question tool** (`session::ASK_NOTE`): T3's picker
+  can't be answered from Ask. The agent asks in its last message and sets
+  `blocked_reason`, so the turn reads `on_hold` and the phone says that, not
+  "answered". The picker still works, as `needs_you`, with a button into CX Code.
+* **One message is one comment and one run, both named after the phone's id for it**
+  (`ask_thread::run_id_for`). Sending it again finds them, two replies are never
+  merged (`db::runs::request_ask_session`), and each goes to its own thread.
+* **A reply is noted before it is sent and not followed until T3 confirms it.** Two
+  lanes launch and one follows; a look in between would read the PREVIOUS turn's
+  answer as this one's. Never confirmed within a minute reads as failed. A send that
+  times out may have arrived, so nothing sends it again by itself.
+* **Every wait has an end**: a turn not looked at for a minute is `stale`, and the
+  phone stops saying "Opening" after about two minutes.
+* **Not a new permission, but the widest one**: anything holding the phone's board token
+  can open one of these, as it already could with "Open in CX Code"
+  (`request_session`). The tiers and budgets don't bound it.
 * T3's Workflows are deliberately not used: `agent.try` repeats a turn that died.
 
 **Threads opened elsewhere** link themselves: `cxtasks-runner --attach-thread T42

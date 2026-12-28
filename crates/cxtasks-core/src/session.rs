@@ -258,11 +258,14 @@ pub fn request(
         )));
     }
     let host = target_host(conn, &task)?;
-    record_request(conn, &task, host, target.column())
+    let run =
+        db::runs::request_session(conn, &task.id, &host.id, task.bg_intent, target.column())?;
+    Ok(describe(host, run))
 }
 
 /// Ask's version of [`request`], for a task already checked and open: a new
-/// thread, or a message into the thread `continues` opened.
+/// thread, or a message into the thread `continues` opened. `id` is the phone's
+/// id for the message.
 ///
 /// A reply goes to the machine that HAS the thread, whatever the task's Run on
 /// says now: a thread can't move, and opening a second one elsewhere would
@@ -270,6 +273,7 @@ pub fn request(
 pub fn request_ask(
     conn: &rusqlite::Connection,
     task: &Task,
+    id: &str,
     continues: Option<&db::runs::TaskRun>,
 ) -> Result<SessionRequest, AppError> {
     let (host, target) = match continues {
@@ -281,16 +285,14 @@ pub fn request_ask(
             (can_open(host)?, run.session_id.as_deref().unwrap_or_default())
         }
     };
-    record_request(conn, task, host, Some(target))
-}
-
-fn record_request(
-    conn: &rusqlite::Connection,
-    task: &Task,
-    host: HostCapability,
-    target: Option<&str>,
-) -> Result<SessionRequest, AppError> {
-    let run = db::runs::request_session(conn, &task.id, &host.id, task.bg_intent, target)?;
+    let run = db::runs::request_ask_session(
+        conn,
+        &crate::ask_thread::run_id_for(id),
+        &task.id,
+        &host.id,
+        task.bg_intent,
+        target,
+    )?;
     Ok(describe(host, run))
 }
 
@@ -647,7 +649,10 @@ fn parse_started(out: &str) -> Option<(String, Option<String>)> {
 /// Added to the prompt of a thread started from Ask.
 const ASK_NOTE: &str = "\nThis was sent from the Ask tab in the CXTasks phone app. Your last \
      message is shown there as the reply, on a phone: put the answer first, in plain words, and \
-     keep it short. Replies from Ask arrive in this same thread.\n";
+     keep it short. To ask something, don't use a question tool, which can't be answered from \
+     there: put the question and numbered choices in your last message, set the task's \
+     `blocked_reason` to what you are waiting for, and end your turn. Replies from Ask arrive in \
+     this same thread; clear `blocked_reason` once you have what you need.\n";
 
 /// Open whatever `run` asked for on THIS machine: a Herdr tab, a T3 thread, or
 /// from Ask a followed thread or a message into one. The session lane's one
@@ -679,17 +684,15 @@ fn start_ask(
     run: &db::runs::TaskRun,
     label: &str,
 ) -> Result<Launched, String> {
-    // Read before the launch: the prompt replays the comments there are now,
-    // and one written while T3 starts must still be sent with the next reply.
-    let given = db::comments::for_task(conn, &task.id)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
-    let started = start_t3(task, label, ASK_NOTE)?;
+    // A reply that opens a thread of its own. The prompt replays the task's
+    // recent comments cut short, so the message being sent goes in whole.
+    let note = match crate::ask_thread::message_of(conn, run).map_err(|e| e.to_string())? {
+        Some(said) => format!("\nWhat you are being asked now, in full:\n\n{said}\n{ASK_NOTE}"),
+        None => ASK_NOTE.to_string(),
+    };
+    let started = start_t3(task, label, &note)?;
     let session_ref = started.launched.session_ref.as_deref().unwrap_or_default();
-    let record =
-        crate::ask_thread::opened(&run.id, &task.id, session_ref, started.t3_run, given);
+    let record = crate::ask_thread::opened(&run.id, &task.id, session_ref, started.t3_run);
     // The thread is open whether or not it can be followed; the phone still
     // has the link.
     if let Err(e) = crate::ask_thread::save(&crate::ask_thread::records_dir(), &record) {
@@ -705,19 +708,18 @@ fn send_ask(
     thread: &str,
     label: &str,
 ) -> Result<Launched, String> {
-    use crate::ask_thread::{opened, records_dir, remove, save, unsent_messages};
+    use crate::ask_thread::{message_of, opened, records_dir, remove, save};
     let t3 = t3_cli()
         .ok_or_else(|| format!("CX Code's `t3` CLI isn't installed on {label}, so nothing was sent."))?;
     let dir = records_dir();
-    let messages = unsent_messages(conn, &dir, run).map_err(|e| e.to_string())?;
-    if messages.is_empty() {
-        return Err("There was no new message to send.".into());
-    }
-    let text = messages.iter().map(|c| c.body.as_str()).collect::<Vec<_>>().join("\n\n");
-    let given = messages.into_iter().map(|c| c.id).collect();
-    // Before the send: if this process dies or T3 goes quiet halfway, the
-    // message may have arrived, and the next reply must not send it again.
-    let mut record = opened(&run.id, &run.task_id, session_ref, None, given);
+    let text = message_of(conn, run)
+        .map_err(|e| e.to_string())?
+        .ok_or("The message is no longer on the task, so nothing was sent.")?;
+    // Before the send, and not followed yet: the thread's newest turn is still
+    // the PREVIOUS message's, and a look now (the other lane's, or after a crash)
+    // would show that old answer as this one's.
+    let mut record = opened(&run.id, &run.task_id, session_ref, None);
+    record.follow = false;
     save(&dir, &record).map_err(|e| format!("Could not record the message, so it wasn't sent: {e}"))?;
     let mut c = Command::new(&t3);
     c.arg("thread").arg("send").arg("--json").arg(thread).arg("-");
@@ -727,6 +729,8 @@ fn send_ask(
             record.t3_run = serde_json::from_str::<serde_json::Value>(out.trim())
                 .ok()
                 .and_then(|j| j.get("runId")?.as_str().map(str::to_string));
+            record.follow = true;
+            record.checked_at = Some(chrono::Utc::now());
             if let Err(e) = save(&dir, &record) {
                 log::warn!("ask: could not record the turn for run {}: {e}", run.id);
             }
@@ -735,13 +739,12 @@ fn send_ask(
                 session_ref: Some(session_ref.to_string()),
             })
         }
-        Err(e) if went_quiet(&e) => {
-            record.follow = false;
-            let _ = save(&dir, &record);
-            Err("CX Code didn't confirm the message. Check the thread before sending it again.".into())
-        }
         Err(e) => {
+            // The run row says what happened; there is no turn to follow.
             remove(&dir, &run.id);
+            if went_quiet(&e) {
+                return Err("CX Code didn't confirm the message. Check the thread before sending it again.".into());
+            }
             Err(format!("Could not send to the CX Code thread: {e}"))
         }
     }
@@ -764,7 +767,7 @@ impl T3Threads {
 
 impl crate::ask_thread::Threads for T3Threads {
     fn show(&self, thread: &str) -> Result<serde_json::Value, String> {
-        let out = self.call(&["show", "--json", "--messages", "20", thread])?;
+        let out = self.call(&["show", "--json", "--messages", "50", thread])?;
         serde_json::from_str(&out).map_err(|e| format!("unreadable reply from t3: {e}"))
     }
 
@@ -808,6 +811,8 @@ fn attach(
         return Ok(false);
     }
     let session_ref = format_t3_session_ref(env, thread);
+    // The look and the row in one step: two prompts in a row run this twice at once.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let me = crate::host::host_id();
     let known = db::runs::list_for_task(conn, &task.id)?.into_iter().any(|r| {
         let its = r.session_id.as_deref().unwrap_or_default();
@@ -838,6 +843,7 @@ fn attach(
         &db::runs::RunOutcome { status: db::runs::FOREGROUND_STATUS.into(), ..Default::default() },
     )?;
     db::runs::record_session_ref(conn, &run.id, &session_ref)?;
+    tx.commit()?;
     Ok(true)
 }
 

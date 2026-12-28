@@ -845,10 +845,13 @@ fn arm(
 
 /// [`arm`] for a T3 thread: `continues` is the run whose thread gets the
 /// message, or `None` for a new thread. A refusal is data here too.
+///
+/// `id` is the phone's id for this message, which makes sending it again safe.
 fn arm_t3(
     conn: &Connection,
     task: Task,
     routing: Routing,
+    id: &str,
     continues: Option<&db::runs::TaskRun>,
 ) -> Result<IntakeResult, AppError> {
     let mut out = IntakeResult { task, routing, queued: None, session: None, held: None };
@@ -856,12 +859,23 @@ fn arm_t3(
         out.held = Some(NO_PLACE.to_string());
         return Ok(out);
     }
-    match crate::session::request_ask(conn, &out.task, continues) {
+    match crate::session::request_ask(conn, &out.task, id, continues) {
         Ok(session) => out.session = Some(session),
         Err(AppError::Dispatch(why)) => out.held = Some(why),
         Err(other) => return Err(other),
     }
     Ok(out)
+}
+
+/// The answer for a message that was already sent: its run, as it is now.
+fn asked_before(
+    conn: &Connection,
+    task: Task,
+    routing: Routing,
+    run: db::runs::TaskRun,
+) -> Result<IntakeResult, AppError> {
+    let session = Some(crate::session::already_requested(conn, run)?);
+    Ok(IntakeResult { task, routing, queued: None, session, held: None })
 }
 
 const NO_PLACE: &str = "no project — pick one and it will run";
@@ -914,21 +928,11 @@ fn replay(
     if armed && run_in == Some(RunIn::T3) {
         // The first send asked already: hand back that run, or a retry after a
         // lost reply would open a second thread for one request.
-        let asked = db::runs::list_for_task(conn, &task.id)?.into_iter().rev().find(|r| {
-            r.mode == "foreground"
-                && r.session_id.as_deref().is_some_and(|s| s.starts_with("t3:"))
-        });
-        if let Some(run) = asked {
-            let session = crate::session::already_requested(conn, run)?;
-            return Ok(IntakeResult {
-                task,
-                routing,
-                queued: None,
-                session: Some(session),
-                held: None,
-            });
+        let id = task.id.clone();
+        if let Some(run) = db::runs::get(conn, &crate::ask_thread::run_id_for(&id))? {
+            return asked_before(conn, task, routing, run);
         }
-        return arm_t3(conn, task, routing, None);
+        return arm_t3(conn, task, routing, &id, None);
     }
     if armed && underway(&task) {
         let queued = crate::api::QueueResult {
@@ -1072,7 +1076,8 @@ pub fn intake(conn: &mut Connection, req: &IntakeRequest) -> Result<IntakeResult
     };
 
     if req.arm && req.run_in == Some(RunIn::T3) {
-        return arm_t3(conn, task, routing, None);
+        let id = task.id.clone();
+        return arm_t3(conn, task, routing, &id, None);
     }
     let (task, queued, held) = arm(conn, task, req.arm, &routing)?;
     Ok(IntakeResult { task, routing, queued, session: None, held })
@@ -1141,6 +1146,9 @@ fn follow_up(
 /// A busy thread is not a reason to hold it, unlike the runner's: T3 queues the
 /// message as the thread's next turn. A done task is reopened, because the
 /// session lane won't open closed work and a reply says there is more to do.
+///
+/// One message is one comment and one run, both named after the phone's id for
+/// it, so sending it again finds them instead of saying it twice.
 fn reply_in_t3(
     conn: &Connection,
     req: &IntakeRequest,
@@ -1148,6 +1156,17 @@ fn reply_in_t3(
     task: Task,
     routing: Routing,
 ) -> Result<IntakeResult, AppError> {
+    let id = req.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if let Some(run) = db::runs::get(conn, &crate::ask_thread::run_id_for(&id))?
+        .filter(|r| r.task_id == task.id)
+    {
+        return asked_before(conn, task, routing, run);
+    }
+    if task.deleted_at.is_some() || task.archived_at.is_some() {
+        return Err(AppError::Validation(
+            "that task is in the trash or the archive. Bring it back to reply.".into(),
+        ));
+    }
     let continues = match req.continue_run.as_deref() {
         None => None,
         Some(id) => {
@@ -1163,8 +1182,8 @@ fn reply_in_t3(
         }
     };
     // Every check above comes before the comment, so a refused reply leaves
-    // nothing behind to be sent with the next one.
-    db::comments::add(conn, &task.id, db::comments::AUTHOR_ME, text)?;
+    // nothing behind.
+    db::comments::add_once(conn, &id, &task.id, db::comments::AUTHOR_ME, text)?;
     let task = if db::tasks::CLOSED_STATUSES.contains(&task.status.as_str()) {
         db::tasks::update(
             conn,
@@ -1174,7 +1193,7 @@ fn reply_in_t3(
     } else {
         task
     };
-    arm_t3(conn, task, routing, continues.as_ref())
+    arm_t3(conn, task, routing, &id, continues.as_ref())
 }
 
 /// Read a typed ANSWER to "which project?": names only, writing nothing.
@@ -1991,6 +2010,47 @@ mod tests {
                    "and the dark theme?");
     }
 
+    /// Found in review 2026-12-28: a phone that never heard back re-sends, and
+    /// two quick replies used to share one waiting request.
+    #[test]
+    fn a_t3_reply_is_said_once_and_two_replies_go_to_their_own_threads() {
+        let mut conn = with_mini();
+        let out = intake(&mut conn, &in_t3("a1", "look at telly")).unwrap();
+        let a = out.session.unwrap().run;
+        opened_as(&conn, &a.id, "mini", "t3:env/thread-a");
+        let task = out.task.id;
+        let reply = |id: &str, to: Option<&str>| IntakeRequest {
+            follow_up_of: Some(task.clone()),
+            continue_run: to.map(str::to_string),
+            ..in_t3(id, &format!("say {id}"))
+        };
+        // A second thread on the same task.
+        let b = intake(&mut conn, &reply("a2", None)).unwrap().session.unwrap().run;
+        opened_as(&conn, &b.id, "mini", "t3:env/thread-b");
+
+        let to_a = intake(&mut conn, &reply("a3", Some(&a.id))).unwrap().session.unwrap().run;
+        let to_b = intake(&mut conn, &reply("a4", Some(&b.id))).unwrap().session.unwrap().run;
+        let again = intake(&mut conn, &reply("a3", Some(&a.id))).unwrap().session.unwrap().run;
+        assert_eq!(again.id, to_a.id);
+        assert_eq!((to_a.session_id.as_deref(), to_b.session_id.as_deref()),
+                   (Some("t3:env/thread-a"), Some("t3:env/thread-b")));
+        for (run, said) in [(&to_a, "say a3"), (&to_b, "say a4")] {
+            assert_eq!(crate::ask_thread::message_of(&conn, run).unwrap().as_deref(), Some(said));
+        }
+        assert_eq!(db::comments::for_task(&conn, &task).unwrap().len(), 3, "each said once");
+    }
+
+    #[test]
+    fn a_t3_reply_to_a_trashed_task_changes_nothing() {
+        let mut conn = with_mini();
+        let out = intake(&mut conn, &in_t3("a1", "look at telly")).unwrap();
+        conn.execute("UPDATE tasks SET deleted_at = datetime('now'), status = 'done' WHERE id = ?1", [&out.task.id]).unwrap();
+        let reply = IntakeRequest { follow_up_of: Some(out.task.id.clone()), ..in_t3("a2", "more") };
+        assert!(matches!(intake(&mut conn, &reply).unwrap_err(), AppError::Validation(_)));
+        assert!(db::comments::for_task(&conn, &out.task.id).unwrap().is_empty());
+        assert_eq!(db::tasks::get(&conn, &out.task.id).unwrap().unwrap().status, "done");
+    }
+
     /// The runner holds a reply to work in progress; T3 queues it itself.
     #[test]
     fn a_t3_reply_to_a_busy_task_is_sent_not_held() {
@@ -2013,18 +2073,18 @@ mod tests {
     fn a_t3_reply_with_no_thread_to_go_to_opens_one_and_a_strangers_run_is_refused() {
         let mut conn = with_mini();
         let t = task_with_status(&conn, "in_review");
-        let reply = |run: Option<String>| IntakeRequest {
+        let reply = |id: &str, run: Option<String>| IntakeRequest {
             follow_up_of: Some(t.id.clone()),
             continue_run: run,
-            ..in_t3("a2", "go on")
+            ..in_t3(id, "go on")
         };
-        let out = intake(&mut conn, &reply(None)).unwrap();
+        let out = intake(&mut conn, &reply("a2", None)).unwrap();
         assert_eq!(out.session.unwrap().run.session_id.as_deref(),
                    Some(db::runs::SESSION_TARGET_T3_ASK));
 
         let other = intake(&mut conn, &in_t3("b1", "something else on telly")).unwrap();
         let before = db::comments::for_task(&conn, &t.id).unwrap().len();
-        let err = intake(&mut conn, &reply(Some(other.session.unwrap().run.id))).unwrap_err();
+        let err = intake(&mut conn, &reply("a3", Some(other.session.unwrap().run.id))).unwrap_err();
         assert!(matches!(err, AppError::Validation(_)), "{err}");
         assert_eq!(db::comments::for_task(&conn, &t.id).unwrap().len(), before, "nothing half-sent");
     }
