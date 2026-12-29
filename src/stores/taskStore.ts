@@ -620,6 +620,9 @@ function keepSelection(tasks: Task[], selectedId: string | null): string | null 
   return tasks[0]?.id ?? null;
 }
 
+/** Picking a place in the board is leaving the Ask view, which covers it. */
+const leaveAsk = () => useUiStore.getState().setAsk(false);
+
 export const useTaskStore = create<TaskState>((set, get) => ({
   tasks: [],
   subtasks: [],
@@ -799,6 +802,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   async setView(view) {
+    leaveAsk();
     set(enterScope(view, null, get));
     await get().refresh();
   },
@@ -1109,6 +1113,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
    * alone. A tag filter is a chip like any other now, so this is the same
    * gesture as picking one from the filter strip's Tag pane. */
   async toggleTagFilter(name) {
+    leaveAsk();
     const chip: ActiveFilter = { facet: "tag", op: "is", value: name };
     const on = activeTagsOf(get().filters).includes(name);
     if (on) await get().removeFilter(chip);
@@ -1119,6 +1124,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
    * filter if it's already the sole selection. `toggleTagFilter` (Option-
    * click) stays available for building an AND filter across several tags. */
   async selectOnlyTag(name) {
+    leaveAsk();
     const { view, activeProject, filters } = get();
     const current = activeTagsOf(filters);
     const isOnlySelected = current.length === 1 && current[0] === name;
@@ -1266,6 +1272,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   async setProject(project) {
+    leaveAsk();
     set(enterScope("all", project, get));
     await get().refresh();
   },
@@ -1352,6 +1359,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   async reveal(id) {
+    leaveAsk();
     // Prefer the loaded row, fall back to a direct fetch. `get` looks past the
     // `LIVE` filter on purpose (restore depends on it), which is exactly what
     // makes a trashed or archived task revealable at all.

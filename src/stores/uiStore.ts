@@ -355,6 +355,13 @@ interface UiState {
    */
   missionControl: boolean;
   /**
+   * The Ask view is showing (`components/ask/AskView.tsx`), over whatever the
+   * sidebar has selected. Not a `ViewName` for `missionControl`'s reason: no
+   * task lives in it. Picking anything in the sidebar leaves it. Not saved.
+   */
+  ask: boolean;
+  setAsk: (ask: boolean) => void;
+  /**
    * The agent setup, collapsed to its one line.
    *
    * **Per-task, and deliberately NOT remembered.** Opening any task collapses
@@ -926,6 +933,7 @@ export function applyTheme(
 export const useUiStore = create<UiState>((set, get) => ({
   detailCollapsed: readFlag(COLLAPSED_KEY),
   missionControl: readFlag(MISSION_KEY),
+  ask: false,
   // Always collapsed to begin with; `TaskDetail` re-collapses on every task.
   launchCollapsed: true,
   // `readFlag` is false for an unset key, so the section starts expanded.
@@ -957,6 +965,10 @@ export const useUiStore = create<UiState>((set, get) => ({
     if (!get().detailCollapsed) return;
     writeFlag(COLLAPSED_KEY, false);
     set({ detailCollapsed: false });
+  },
+
+  setAsk(ask) {
+    if (get().ask !== ask) set({ ask });
   },
 
   toggleMissionControl() {

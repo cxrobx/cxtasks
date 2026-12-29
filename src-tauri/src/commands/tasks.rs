@@ -471,6 +471,48 @@ pub async fn jev_assess_capture(
     cxtasks_core::jev::assess_capture(&conn, &request)
 }
 
+/// Ask, sent from this Mac: the phone's own verbs (`docs/direct-ask.md`),
+/// answered by the core here instead of over HTTP.
+#[tauri::command]
+pub async fn intake(
+    state: State<'_, AppState>,
+    request: cxtasks_core::intake::IntakeRequest,
+) -> Result<cxtasks_core::intake::IntakeResult, AppError> {
+    call(&state, "intake", json!({"request": request}))
+}
+
+/// Its own connection, like `jev_assess_capture`: this one may wait on the
+/// network, and holding the app's lock for that would freeze every list.
+#[tauri::command]
+pub async fn intake_route(text: String) -> Result<cxtasks_core::intake::Assessed, AppError> {
+    let conn = cxtasks_core::runner::open_db()?;
+    cxtasks_core::intake::assess(&conn, &text)
+}
+
+#[tauri::command]
+pub async fn intake_resolve(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<cxtasks_core::intake::Routing, AppError> {
+    call(&state, "intake_resolve", json!({"text": text}))
+}
+
+#[tauri::command]
+pub async fn intake_places(
+    state: State<'_, AppState>,
+) -> Result<cxtasks_core::intake::Places, AppError> {
+    call(&state, "intake_places", json!({}))
+}
+
+/// `null` on every Mac but the one that opened the thread.
+#[tauri::command]
+pub async fn ask_thread(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<Option<cxtasks_core::ask_thread::Snapshot>, AppError> {
+    call(&state, "ask_thread", json!({"run_id": run_id}))
+}
+
 /// Every live tripwire task's volatile row, keyed by task id — one call for
 /// the board, the `task_tag_map` shape.
 #[tauri::command]

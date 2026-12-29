@@ -15,6 +15,7 @@ import {
   Inbox,
   ListTodo,
   Palette,
+  MessageSquareText,
   Pencil,
   RefreshCw,
   Sun,
@@ -216,6 +217,8 @@ export function Sidebar() {
   const deleteTag = useTaskStore((s) => s.deleteTag);
   const tagsCollapsed = useUiStore((s) => s.tagsCollapsed);
   const toggleTags = useUiStore((s) => s.toggleTags);
+  const ask = useUiStore((s) => s.ask);
+  const setAsk = useUiStore((s) => s.setAsk);
   const areasCollapsed = useUiStore((s) => s.areasCollapsed);
   const toggleAreas = useUiStore((s) => s.toggleAreas);
   const expandAreas = useUiStore((s) => s.expandAreas);
@@ -604,7 +607,7 @@ export function Sidebar() {
     const Icon = v.icon;
     const count = v.countKey ? (counts[v.countKey] ?? 0) : 0;
     const selected =
-      (view === v.key || (v.covers?.includes(view) ?? false)) && !activeProject;
+      !ask && (view === v.key || (v.covers?.includes(view) ?? false)) && !activeProject;
     return (
       <button
         type="button"
@@ -737,7 +740,7 @@ export function Sidebar() {
     depth = 0,
     disclosure?: { collapsed: boolean; onToggle: () => void }
   ) {
-    const selected = activeProject === p.name;
+    const selected = !ask && activeProject === p.name;
     const editingThis =
       renaming?.kind === "project" && renaming.original === p.name;
     const closed = p.closed_at !== null;
@@ -1045,6 +1048,22 @@ export function Sidebar() {
           the view now, so the selected row is exactly as true as it looks. */}
       <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-3 pb-3">
       <ul className="flex flex-col gap-px">
+        {/* First and fixed: it isn't a list, so it has no place in their order. */}
+        <li>
+          <button
+            type="button"
+            aria-current={ask ? "page" : undefined}
+            onClick={() => setAsk(true)}
+            className={cn(
+              "flex w-full items-center gap-2 rounded-md px-2 py-[5px] text-left",
+              "transition-colors duration-75",
+              ask ? "bg-selected text-content" : "text-content-secondary hover:bg-content/5"
+            )}
+          >
+            <MessageSquareText size={14} className="shrink-0 text-accent" />
+            <span className="flex-1 truncate">Ask</span>
+          </button>
+        </li>
         {orderedViews.map((v) => (
           <li
             key={v.key}

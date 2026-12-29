@@ -26,6 +26,17 @@ unless somebody carried on with it.
 These threads have full access and no token or time limit. See
 `.claude/rules/execution.md` for the rules behind them.
 
+## On the Mac
+
+The Mac app's Ask view runs the same verbs in its own process, so it doesn't use
+this server. Each Mac and the phone keep their own list of messages. The tasks,
+runs and threads behind them are shared.
+
+`ask_thread` answers only on the Mac that opened the thread. On any other Mac,
+Ask shows which machine is working and takes the reply from the run row's
+`result_text` once sync brings it. The live message and "waiting for your answer"
+don't show there.
+
 ## Sync
 
 The mini's normal sync sends tasks and results to the NAS. With the NAS offline,

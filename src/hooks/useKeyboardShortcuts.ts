@@ -27,7 +27,7 @@ export function useKeyboardShortcuts(
   useEffect(() => {
     const eligible = (target: EventTarget | null) => !isTyping(target) &&
       !(target as HTMLElement | null)?.closest?.("[data-image-paste], [role='dialog'], [role='alertdialog']") &&
-      !useUiStore.getState().settingsOpen;
+      !useUiStore.getState().settingsOpen && !useUiStore.getState().ask;
     const onKeyDown = (event: KeyboardEvent) => {
       if (eligible(event.target)) imagePaste.onKeyDown(event);
     };
@@ -65,6 +65,9 @@ export function useKeyboardShortcuts(
         return;
       }
       if (typing) return;
+      // Ask covers the list, so a bare key must not act on a row you can't see.
+      // ⌘Z still works: it undoes the last thing you did, wherever you are.
+      if (useUiStore.getState().ask && !(e.metaKey && e.key.toLowerCase() === "z")) return;
 
       // ⌘⌫ = Move to Trash, matching Finder.
       //

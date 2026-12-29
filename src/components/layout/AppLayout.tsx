@@ -1,10 +1,12 @@
 import { useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Moon, PanelRight, Radar, Sun } from "lucide-react";
+import { Moon, PanelRight, Radar, SquarePen, Sun } from "lucide-react";
 import { FilterStrip } from "@/components/layout/FilterStrip";
 import { SearchBox } from "@/components/layout/SearchBox";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { GsdBoard } from "@/components/gsd/GsdBoard";
+import { useAskStore } from "@/stores/askStore";
+import { AskView } from "@/components/ask/AskView";
 import { MissionControl } from "@/components/mission/MissionControl";
 import { TaskList } from "@/components/tasks/TaskList";
 import { TaskDetail } from "@/components/tasks/TaskDetail";
@@ -35,7 +37,10 @@ export function AppLayout() {
   const board = useTaskStore((s) => s.board);
   const view = useTaskStore((s) => s.view);
   const activeProject = useTaskStore((s) => s.activeProject);
-  const collapsed = useUiStore((s) => s.detailCollapsed);
+  const ask = useUiStore((s) => s.ask);
+  const asked = useAskStore((s) => s.turns.length > 0);
+  // Ask takes the detail pane's room: nothing in a conversation is selected.
+  const collapsed = useUiStore((s) => s.detailCollapsed) || ask;
   const toggleDetail = useUiStore((s) => s.toggleDetail);
   const mission = useUiStore((s) => s.missionControl);
   const toggleMission = useUiStore((s) => s.toggleMissionControl);
@@ -149,34 +154,55 @@ export function AppLayout() {
                 view's tasks, and without saying so the panel reads as if it
                 were showing everything. */}
             <h1 className="shrink-0 text-[15px] font-semibold">
-              {mission ? "Mission Control" : heading}
+              {ask ? "Ask" : mission ? "Mission Control" : heading}
             </h1>
-            <span className="shrink-0 tabular-nums text-content-faint">
-              {mission ? heading : showingBoard ? board.length : tasks.length}
-            </span>
-            {view === "today" && !activeProject && !mission && <UrgencyPill />}
-            <SearchBox searchRef={searchRef} />
+            {!ask && (
+              <>
+                <span className="shrink-0 tabular-nums text-content-faint">
+                  {mission ? heading : showingBoard ? board.length : tasks.length}
+                </span>
+                {view === "today" && !activeProject && !mission && <UrgencyPill />}
+                <SearchBox searchRef={searchRef} />
+              </>
+            )}
+            {ask && <span className="flex-1" />}
+            {ask && asked && (
+              // Clears the list, not the work: every turn is a task.
+              <button
+                type="button"
+                aria-label="New thread"
+                title="New thread. The tasks stay where they are."
+                onClick={() => useAskStore.getState().clear()}
+                className="shrink-0 rounded-md p-1 text-content-faint transition-colors duration-75 hover:bg-content/10 hover:text-content"
+              >
+                <SquarePen size={14} />
+              </button>
+            )}
 
-            {/* A lens, not a destination — so it's a toolbar toggle next to the
-                other two, not a sidebar entry. Its active state is filled
-                rather than merely tinted: the pane it swaps in is unlike
-                anything else in the app, and "why is my list gone" should be
-                answerable from the chrome. */}
-            <button
-              type="button"
-              aria-label={mission ? "Hide Mission Control" : "Show Mission Control"}
-              aria-pressed={mission}
-              title="Mission Control — live agent runs and spend"
-              onClick={toggleMission}
-              className={cn(
-                "shrink-0 rounded-md p-1 transition-colors duration-75",
-                mission
-                  ? "bg-accent/15 text-accent"
-                  : "text-content-faint hover:bg-content/10 hover:text-content"
-              )}
-            >
-              <Radar size={14} />
-            </button>
+            {!ask && (
+              <>
+                {/* A lens, not a destination — so it's a toolbar toggle next to the
+                    other two, not a sidebar entry. Its active state is filled
+                    rather than merely tinted: the pane it swaps in is unlike
+                    anything else in the app, and "why is my list gone" should be
+                    answerable from the chrome. */}
+                <button
+                  type="button"
+                  aria-label={mission ? "Hide Mission Control" : "Show Mission Control"}
+                  aria-pressed={mission}
+                  title="Mission Control — live agent runs and spend"
+                  onClick={toggleMission}
+                  className={cn(
+                    "shrink-0 rounded-md p-1 transition-colors duration-75",
+                    mission
+                      ? "bg-accent/15 text-accent"
+                      : "text-content-faint hover:bg-content/10 hover:text-content"
+                  )}
+                >
+                  <Radar size={14} />
+                </button>
+              </>
+            )}
 
             {/* Shows the theme you'd get by clicking, not the one you're in —
                 a sun while dark reads as "go light". The icon is the whole
@@ -200,43 +226,49 @@ export function AppLayout() {
               {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
             </button>
 
-            {/* Sits at the far right of the header, directly above the pane it
-                opens and closes, and stays put in both states — a close button
-                inside the pane would vanish along with the way back. */}
-            <button
-              type="button"
-              aria-label={collapsed ? "Show details" : "Hide details"}
-              aria-expanded={!collapsed}
-              title={`${collapsed ? "Show" : "Hide"} details (⌘\\)`}
-              onClick={toggleDetail}
-              className={cn(
-                "-mr-1 shrink-0 rounded-md p-1 transition-colors duration-75",
-                "hover:bg-content/10",
-                collapsed
-                  ? "text-content-secondary"
-                  : "text-content-faint hover:text-content"
-              )}
-            >
-              <PanelRight size={14} />
-            </button>
+            {!ask && (
+              <>
+                {/* Sits at the far right of the header, directly above the pane it
+                    opens and closes, and stays put in both states — a close button
+                    inside the pane would vanish along with the way back. */}
+                <button
+                  type="button"
+                  aria-label={collapsed ? "Show details" : "Hide details"}
+                  aria-expanded={!collapsed}
+                  title={`${collapsed ? "Show" : "Hide"} details (⌘\\)`}
+                  onClick={toggleDetail}
+                  className={cn(
+                    "-mr-1 shrink-0 rounded-md p-1 transition-colors duration-75",
+                    "hover:bg-content/10",
+                    collapsed
+                      ? "text-content-secondary"
+                      : "text-content-faint hover:text-content"
+                  )}
+                >
+                  <PanelRight size={14} />
+                </button>
+              </>
+            )}
           </header>
 
           {/* Everything the list is applying, said out loud (invariant 21).
               Not on the board, which renders projects rather than tasks, and
               not under Mission Control, whose panel is not this list. */}
-          {!showingBoard && !mission && <FilterStrip />}
+          {!showingBoard && !mission && !ask && <FilterStrip />}
 
           {/* No quick-add on the board: there is no task list to add to, and a
               capture field that files into whatever project happens to be
               selected would be a trap. */}
-          {!showingBoard && (
+          {!showingBoard && !ask && (
             <div className="shrink-0">
               <QuickAdd ref={quickAddRef} />
             </div>
           )}
 
           <div className="min-h-0 flex-1">
-            {mission ? (
+            {ask ? (
+              <AskView />
+            ) : mission ? (
               <MissionControl />
             ) : showingBoard ? (
               <GsdBoard />

@@ -97,6 +97,13 @@ full text in `macos-native.md`).
   surface. See gotcha #24. Closed, it says what an agent would get
   (`repo · Instructions written`). Runner and capability only affect unattended
   runs, and say so.
+- **`components/ask/AskView.tsx`** (2026-12-29) is the iPhone's Ask tab over the
+  same verbs, called in-process. `stores/askStore.ts` ports the phone's
+  `AskViewModel`; change both. `uiStore.ask` covers the list, so bare keys do
+  nothing there and picking anything in the sidebar leaves it. Three rules hold
+  the sends: a turn's id is its request id, so sending it again files nothing
+  twice; a reply cut off by a quit is reported, never resent; and a failed
+  answer to "Which project?" puts the question back. See `docs/direct-ask.md`.
 - **`components/tasks/UrgencyPill.tsx`** (2026-12-29) sits beside Today's count
   and narrows the list to what it counted. Rules in `src/lib/urgency.ts`, which
   mirrors the iPhone's `Urgency.swift`; change both. While it is on, the list has

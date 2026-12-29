@@ -39,6 +39,14 @@ import type {
 } from "@/types/task";
 
 import type { SessionTarget } from "@/lib/codeThread";
+import type {
+  AskThread,
+  Assessed,
+  IntakeRequest,
+  IntakeResult,
+  Places,
+  Routing,
+} from "@/types/ask";
 
 export interface DockMenuSettings {
   showToday: boolean;
@@ -310,6 +318,17 @@ export const api = {
     isInstalled: () => invoke<boolean>("is_runner_installed"),
     install: () => invoke<boolean>("install_runner"),
     uninstall: () => invoke<boolean>("uninstall_runner"),
+  },
+  /** Ask: the phone's own verbs. See `docs/direct-ask.md`. */
+  ask: {
+    send: (request: IntakeRequest) => invoke<IntakeResult>("intake", { request }),
+    /** Route and judge, writing nothing. May wait on the network. */
+    route: (text: string) => invoke<Assessed>("intake_route", { text }),
+    /** Read a typed answer to "which project?". */
+    resolve: (text: string) => invoke<Routing>("intake_resolve", { text }),
+    places: () => invoke<Places>("intake_places"),
+    /** `null` on every Mac but the one that opened the thread. */
+    thread: (runId: string) => invoke<AskThread | null>("ask_thread", { runId }),
   },
   sessions: {
     /** Ask the machine that runs this task to open a session on it — the verb
