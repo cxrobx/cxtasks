@@ -172,7 +172,7 @@ export function BudgetPanel() {
             // "BACKGROUND" + this + a chevron + the gear inside a 208px
             // sidebar, and the sum overflows by a hair — which is why the
             // label read "BACKGR…" even after this was cut to a bare count.
-            // A pulsing accent dot beside a number in a panel called
+            // A pulsing blue dot beside a number in a panel called
             // Background does not also need to be told it is running, and
             // dropping the word is ~48px, far more than tightening any gap
             // could find. The `title` says it in full for anyone who wants it.
@@ -190,7 +190,7 @@ export function BudgetPanel() {
                 : String(running),
             title: `${running} background run${running === 1 ? "" : "s"} in progress`,
             tone: "text-content-secondary",
-            dot: "bg-accent",
+            dot: "bg-info",
           }
         : runnerInstalled === false
           ? { label: "Off", tone: "text-content-faint" }
@@ -263,7 +263,7 @@ export function BudgetPanel() {
           <div
             className={cn(
               "h-full rounded-full transition-all",
-              tokenPct > 85 ? "bg-warning" : "bg-accent/70"
+              tokenPct > 85 ? "bg-warning" : "bg-info/70"
             )}
             style={{ width: `${tokenPct}%` }}
           />

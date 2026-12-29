@@ -75,6 +75,29 @@ fn record_foreground_launch(
     Ok(())
 }
 
+/// Show a session's CX Code thread: in the desktop app, else in the browser.
+///
+/// `/usr/bin/open` rather than the shell plugin, whose scope is web links only,
+/// and which reports nothing when no app takes the link. `open` does, and that
+/// is what the browser fallback hangs on.
+#[tauri::command]
+pub async fn open_thread(session_ref: String) -> Result<(), AppError> {
+    let links = crate::session::t3_thread_links(&session_ref).ok_or_else(|| {
+        AppError::Validation("This session has no CX Code thread to open.".into())
+    })?;
+    for link in &links {
+        let opened = Command::new("/usr/bin/open")
+            .arg(link)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if opened.is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+    }
+    Err(AppError::Dispatch("Couldn't open the CX Code thread on this Mac.".into()))
+}
+
 /// Open a fresh Claude tab in the task's Herdr space.
 #[tauri::command]
 pub async fn dispatch_foreground(

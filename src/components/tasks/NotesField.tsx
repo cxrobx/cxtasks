@@ -13,9 +13,9 @@ import { useImagePaste } from "@/hooks/useImagePaste";
  */
 const DEFAULT_HEIGHT = 260;
 
-/** What is left visible under an opened note: the "Add images" line, so the
- *  pane still shows there is more below the box. */
-const ROOM_BELOW = 48;
+/** What is left visible under an opened note: the "Add images" line and the CX
+ *  Code buttons, so a long brief never hides the way to start the work. */
+const ROOM_BELOW = 215;
 
 /**
  * The height a long note opens at: down to the bottom of the visible pane.
@@ -156,7 +156,7 @@ export function NotesField({
         // `cx-notes` moves the focus ring to this box and takes it off the
         // textarea — see the rule in globals.css, and note that doing it with
         // a utility class instead does not work.
-        "cx-notes w-full resize-y overflow-auto rounded-md border border-border bg-input px-2 py-1",
+        "cx-notes cx-panel w-full resize-y overflow-auto px-3 py-2",
         !editing && "cursor-text"
       )}
     >
@@ -194,7 +194,7 @@ export function NotesField({
         // an agent does, and a long unbroken paragraph or a note with hand-
         // pressed Returns should both read as the author meant, not as one
         // block. See the props on `Markdown`.
-        <Markdown className="px-1 py-1 text-content" reflow breaks>
+        <Markdown className="text-content" reflow breaks>
           {value}
         </Markdown>
       ) : (

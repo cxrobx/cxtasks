@@ -88,12 +88,6 @@ describe("RunOnField", () => {
     expect(await screen.findByText(/Mac mini isn't reporting in. This waits/)).toBeInTheDocument();
   });
 
-  it("warns before a read-only machine is handed work that writes", async () => {
-    list.mockResolvedValue(fleet());
-    render(<RunOnField task={task({ run_on: "nas" })} tier="write" />);
-    expect(await screen.findByText(/the NAS is read-only/)).toBeInTheDocument();
-  });
-
   it("names a machine that has been removed", async () => {
     list.mockResolvedValue(fleet());
     render(<RunOnField task={task({ run_on: "gone" })} />);

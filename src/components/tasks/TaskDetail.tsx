@@ -11,13 +11,12 @@ import {
   FileText,
   FolderGit2,
   MoreHorizontal,
-  Shield,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
   Trash2,
   Undo2,
   WandSparkles,
-  Zap,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/tauri";
@@ -25,14 +24,15 @@ import {
   backgroundTier,
   type BackgroundTier,
   formatShortId,
-  lastHandoffRun,
+  isClosed,
+  monitorFinding,
   repoName,
   shortenPath,
   TIER_HINTS,
 } from "@/lib/format";
 import { ReferenceChip } from "@/components/shared/ReferenceChip";
-import { RunOnField } from "@/components/tasks/RunOnField";
-import { DispatchBar } from "@/components/tasks/DispatchBar";
+import { CodeSession } from "@/components/tasks/CodeSession";
+import { CompleteBox } from "@/components/shared/CompleteBox";
 import { PropertyStrip } from "@/components/tasks/PropertyStrip";
 import { DetailTabs } from "@/components/tasks/DetailTabs";
 import { NoteAttachments } from "@/components/tasks/TaskAttachments";
@@ -49,7 +49,6 @@ import {
 
 const FIELD =
   "w-full rounded-md border border-border bg-input px-2 py-1 text-content placeholder:text-content-faint";
-const LABEL = "text-[11px] font-medium uppercase tracking-wide text-content-faint";
 
 export function TaskDetail() {
   const selectedId = useTaskStore((s) => s.selectedId);
@@ -82,6 +81,8 @@ function TaskDetailForm({
   runs: TaskRun[];
 }) {
   const patch = useTaskStore((s) => s.patch);
+  const complete = useTaskStore((s) => s.complete);
+  const tripwire = useTaskStore((s) => s.tripwireByTask[task.id]);
   const restore = useTaskStore((s) => s.restore);
   const unarchive = useTaskStore((s) => s.unarchive);
   const repos = useTaskStore((s) => s.repos);
@@ -94,7 +95,7 @@ function TaskDetailForm({
   const [prompt, setPrompt] = useState(task.prompt ?? "");
   const [repoPath, setRepoPath] = useState(task.repo_path ?? "");
   /**
-   * Every task opens with the launch console collapsed.
+   * Every task opens with its agent setup collapsed.
    *
    * Keyed on `task.id` ALONE, and in its own effect — folding it into the
    * draft reset below would also fire on `updated_at`, which bumps on every
@@ -141,12 +142,8 @@ function TaskDetailForm({
     ];
   }, [repos, projectRepos, task.project]);
 
-  /**
-   * The run a review would audit. Derived here, where `runs` lives, and passed
-   * down — `DispatchBar` is a leaf and must not reach into the store for the
-   * SELECTED task's runs.
-   */
-  const reviewTarget = useMemo(() => lastHandoffRun(runs), [runs]);
+  const finding = monitorFinding(task, tripwire);
+  const setAside = Boolean(task.deleted_at || task.archived_at);
 
   const reference = formatShortId(task.short_id);
 
@@ -174,33 +171,44 @@ function TaskDetailForm({
             className="rounded px-0.5 py-0.5 text-[11px] hover:bg-content/8"
           />
         )}
-        {!task.deleted_at && !task.archived_at && <TaskMenu task={task} />}
+        {!setAside && <TaskMenu task={task} />}
       </div>
 
-      <input
-        value={title}
-        onChange={(e) => setTitle(e.target.value)}
-        onBlur={() =>
-          title.trim() && title !== task.title && commit("title", title)
-        }
-        // Every other field in this pane rests inside a hairline border, so the
-        // global 2px accent focus ring reads as a refinement on them. This one
-        // is borderless and full-width, so the same ring erupts out of nothing
-        // and dominates the pane. A hairline that merely *brightens* on focus
-        // keeps the indicator (and its keyboard accessibility) while matching
-        // the surrounding chrome; the padding stops it hugging the text.
-        className="w-full rounded-md border border-transparent bg-transparent px-2 py-1 text-[15px] font-semibold text-content hover:border-border-subtle hover:bg-content/4 focus:bg-input focus-visible:border-accent focus-visible:outline-1 focus-visible:outline-offset-0"
-      />
+      {/* The iPhone's header: the box that closes the task, the title, then
+          one run of chips, and what a monitor found if it is waiting on you. */}
+      <div className="flex flex-col gap-2">
+        <div className="flex items-start gap-1.5">
+          <CompleteBox
+            title={task.title}
+            closed={isClosed(task.status)}
+            disabled={setAside}
+            onComplete={() => void complete(task.id)}
+            onReopen={() => void patch(task.id, { status: "todo" })}
+            className="mt-[7px]"
+          />
+          <TitleField
+            value={title}
+            onChange={setTitle}
+            onCommit={() => title.trim() && title !== task.title && commit("title", title)}
+          />
+        </div>
 
-      {/* Only what the task HOLDS, as the row's own chips — every editor is a
-          popover, so Notes starts right under the title. See `PropertyStrip`. */}
-      <PropertyStrip task={task} />
+        {/* Only what the task HOLDS, as the row's own chips — every editor is a
+            popover, so Notes starts right under the title. See `PropertyStrip`. */}
+        <PropertyStrip task={task} />
+
+        {finding && (
+          <p data-testid="monitor-finding" className="text-[12px] leading-relaxed text-content-secondary">
+            {finding}
+          </p>
+        )}
+      </div>
 
       {/* A `<section>`, not a `<label>`: a label with no labelable control in
           it forwards a click to nothing, and Notes renders markdown until
           clicked, so the control isn't always there. */}
-      <section className="flex flex-col gap-1">
-        <span className={LABEL}>Notes</span>
+      <section className="flex flex-col gap-1.5">
+        <h3 className="cx-panel-label">Notes</h3>
         <NotesField
           value={body}
           stored={task.body ?? ""}
@@ -211,22 +219,23 @@ function TaskDetailForm({
         <NoteAttachments task={task} />
       </section>
 
-      <ExecutionConsole
-        task={task}
-        reviewTarget={reviewTarget}
-        repos={workspaceRepos}
-        repoPath={repoPath}
-        prompt={prompt}
-        onRepoPathChange={setRepoPath}
-        onPromptChange={setPrompt}
-        onRepoCommit={() =>
-          repoPath !== (task.repo_path ?? "") &&
-          commit("repo_path", repoPath || null)
-        }
-        onPromptCommit={() =>
-          prompt !== (task.prompt ?? "") && commit("prompt", prompt || null)
-        }
-      />
+      <CodeSession task={task}>
+        <AgentSetup
+          task={task}
+          repos={workspaceRepos}
+          repoPath={repoPath}
+          prompt={prompt}
+          onRepoPathChange={setRepoPath}
+          onPromptChange={setPrompt}
+          onRepoCommit={() =>
+            repoPath !== (task.repo_path ?? "") &&
+            commit("repo_path", repoPath || null)
+          }
+          onPromptCommit={() =>
+            prompt !== (task.prompt ?? "") && commit("prompt", prompt || null)
+          }
+        />
+      </CodeSession>
 
       <DetailTabs task={task} subtasks={subtasks} runs={runs} />
 
@@ -236,7 +245,7 @@ function TaskDetailForm({
           beside the reference (`TaskMenu`). Permanent deletion is deliberately
           absent here — it lives only in the Trash view's own row action,
           behind a confirm. */}
-      {(task.deleted_at || task.archived_at) && (
+      {setAside && (
       <div className="mt-auto flex flex-wrap items-center gap-1">
         {task.deleted_at ? (
           <>
@@ -306,7 +315,7 @@ function TaskMenu({ task }: { task: Task }) {
           <Dropdown.Item
             title="Keep it, but off the board. Never auto-deleted."
             onSelect={() => void archive(task.id)}
-            className={cn(item, "data-[highlighted]:bg-accent data-[highlighted]:text-white")}
+            className={cn(item, "data-[highlighted]:bg-accent data-[highlighted]:text-on-accent")}
           >
             <Archive size={13} />
             Archive
@@ -326,10 +335,7 @@ function TaskMenu({ task }: { task: Task }) {
   );
 }
 
-/** Exported for `TaskContextMenu`, which offers the same three grants from
- *  the right-click menu. One list, or the two surfaces end up describing
- *  different capabilities with the same words. */
-export const ACCESS_OPTIONS = [
+const ACCESS_OPTIONS = [
   {
     value: "read-only",
     label: "Inspect",
@@ -350,43 +356,83 @@ export const ACCESS_OPTIONS = [
   },
 ] as const;
 
-/**
- * Which rail node's editor is open, or none.
- *
- * `brief` is on the rail but NOT on the route: the accent progress line spans
- * workspace → runner → capability and stops before it, because the seed prompt
- * is a sibling setting rather than a fourth stage of the handoff.
- */
-type LaunchSetting = "workspace" | "runner" | "capability" | "brief";
+/** Which setting's editor is open, or none. */
+type LaunchSetting = "workspace" | "brief" | "runner" | "capability";
 
+/** The first two shape a CX Code thread; the last two only a run nobody is
+ * watching, which is why they come second and say so (`EDITOR_NOTES`). */
 const LAUNCH_NODES: { key: LaunchSetting; label: string; title: string }[] = [
   { key: "workspace", label: "Workspace", title: "Workspace" },
+  { key: "brief", label: "Brief", title: "Agent instructions" },
   { key: "runner", label: "Runner", title: "Runner" },
   { key: "capability", label: "Capability", title: "Access envelope" },
-  { key: "brief", label: "Brief", title: "Agent instructions" },
 ];
 
 /**
- * The unattended-agent handoff as one launch plan rather than a pile of form
- * fields. The production detail pane ranges from 340–420 px. The console owns
- * its inline-size container, so the route and actions respond to the pane
- * itself instead of the much wider app window.
+ * The title, wrapped rather than cut off. A row shows two lines of it, so the
+ * page showing one and hiding the rest had it backwards.
+ *
+ * A textarea sized by an invisible copy of its own text in the same grid cell:
+ * no measuring, no resize observer, and it re-wraps as the pane is dragged. It
+ * is still ONE line of data, so Return finishes the edit and a pasted line
+ * break becomes a space.
+ */
+function TitleField({
+  value,
+  onChange,
+  onCommit,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  onCommit: () => void;
+}) {
+  const box =
+    "col-start-1 row-start-1 w-full whitespace-pre-wrap break-words border px-1.5 py-1 text-[15px] font-semibold leading-snug";
+  return (
+    <div className="grid min-w-0 flex-1">
+      <span aria-hidden className={cn(box, "invisible border-transparent")}>
+        {value + "\u200b"}
+      </span>
+      <textarea
+        aria-label="Title"
+        rows={1}
+        value={value}
+        onChange={(e) => onChange(e.target.value.replace(/\s*\n\s*/g, " "))}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+          e.preventDefault();
+          e.currentTarget.blur();
+        }}
+        onBlur={onCommit}
+        // Every other field in this pane rests inside a hairline border, so the
+        // global 2px accent focus ring reads as a refinement on them. This one
+        // is borderless and full-width, so the same ring erupts out of nothing
+        // and dominates the pane. A hairline that merely *brightens* on focus
+        // keeps the indicator (and its keyboard accessibility) while matching
+        // the surrounding chrome; the padding stops it hugging the text.
+        className={cn(
+          box,
+          "cx-bare-input resize-none overflow-hidden rounded-md border-transparent bg-transparent text-content hover:border-border-subtle hover:bg-content/4 focus:border-accent focus:bg-input"
+        )}
+      />
+    </div>
+  );
+}
+
+/**
+ * What an agent gets when it takes this task: the repo, the instructions, and
+ * for an unattended run which agent and how much it may touch.
+ *
+ * One quiet line until opened, under the buttons that start a session
+ * (`CodeSession`). It launches nothing itself.
  *
  * **The rail IS the control surface.** Each node is a button that opens its own
- * editor below the rail, one at a time. Before this, the rail stated workspace,
- * runner and capability and then three always-on fieldsets stated the same three
- * things again directly underneath — ~900px of pane for four settings, three of
- * them printed twice. The rail is the summary and the way in; the editor is
- * whichever one you asked for.
- *
- * There is no separate "allow background" switch. Clicking the explicit
- * "Queue for …" action is the opt-in; the backend records that permission in
- * the same write that queues the task. The repo is still a hard prerequisite,
- * and the access envelope still defaults to read-only.
+ * editor below the rail, one at a time: the rail is the summary and the way in,
+ * the editor is whichever one you asked for. The section owns its inline-size
+ * container, so the rail answers to the pane rather than the window.
  */
-function ExecutionConsole({
+function AgentSetup({
   task,
-  reviewTarget,
   repos,
   repoPath,
   prompt,
@@ -396,8 +442,6 @@ function ExecutionConsole({
   onPromptCommit,
 }: {
   task: Task;
-  /** The run a review would audit — see `DispatchBar`, which is where it goes. */
-  reviewTarget: TaskRun | null;
   repos: RepoSuggestion[];
   repoPath: string;
   prompt: string;
@@ -457,27 +501,9 @@ function ExecutionConsole({
   const openNode = open ? LAUNCH_NODES.find((n) => n.key === open)! : null;
 
   return (
-    <section
-      data-testid="execution-console"
-      className={cn(
-        "execution-console shrink-0 overflow-hidden",
-        // A task with no workspace — most errands — gets a single faint line
-        // while collapsed, not a warning-tinted card: for them "needs repo" is
-        // the normal state, not a problem to flag on every open. The SECTION
-        // stays full width even then: it is an inline-size container (for the
-        // rail's breakpoints), and a container can't size to its content — so
-        // `self-start` here collapses it to 0px and the line vanishes. Only the
-        // button below shrinks.
-        !(!hasWorkspace && collapsed) && "rounded-lg border border-accent/25 bg-elevated"
-      )}
-    >
-      {/* One line, and the header is the collapse control. Collapsed, the line
-          IS the plan (repo · runner · access) — a section that hides itself has
-          to keep saying what it is set to, or it is just missing. Expanded, the
-          rail below states it in more detail, so the line names the console
-          instead of repeating it. It was a 36px tile, a title, a subtitle, a
-          pill and a chevron: the tallest thing below Notes on a task that
-          would never be launched. */}
+    <div data-testid="agent-setup" className="execution-console border-t border-border-subtle">
+      {/* The line IS the plan while closed: a section that hides itself has to
+          keep saying what it is set to, or it is just missing. */}
       <button
         type="button"
         aria-expanded={!collapsed}
@@ -485,183 +511,128 @@ function ExecutionConsole({
           leaveOpenEditor();
           toggleCollapsed();
         }}
-        title={collapsed ? "Show the launch console" : "Collapse the launch console"}
-        className={cn(
-          "flex items-center gap-2 text-left",
-          !hasWorkspace && collapsed
-            ? "w-fit rounded-md px-1.5 py-1 text-[11.5px] text-content-faint hover:bg-content/6 hover:text-content"
-            : "w-full px-2.5 py-1.5 hover:bg-content/4",
-          !collapsed && "border-b border-border-subtle"
-        )}
+        title={collapsed ? "Show agent setup" : "Hide agent setup"}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-content/4"
       >
-        <Zap size={13} className={cn("shrink-0", (hasWorkspace || !collapsed) && "text-accent")} />
-        {!hasWorkspace && collapsed ? (
-          <span>Hand to an agent…</span>
-        ) : (
-          <>
-            <span className="min-w-0 flex-1 truncate text-[11.5px] text-content-secondary">
-              {collapsed
-                ? [repoName(repoPath), nodeValue.runner, access.label].join(" · ")
-                : "Launch console"}
-            </span>
-            <span
-              className={cn(
-                "flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
-                hasWorkspace ? "bg-success/10 text-success" : "bg-warning/10 text-warning"
-              )}
-            >
-              <span
-                className={cn("size-1.5 rounded-full", hasWorkspace ? "bg-success" : "bg-warning")}
-              />
-              {hasWorkspace ? "Ready" : "Needs repo"}
-            </span>
-            <ChevronDown
-              size={13}
-              className={cn(
-                "shrink-0 text-content-faint transition-transform duration-200",
-                collapsed && "-rotate-90"
-              )}
-            />
-          </>
-        )}
+        <SlidersHorizontal size={12} className="shrink-0 text-content-faint" />
+        <span className="min-w-0 flex-1 truncate text-[11.5px] text-content-secondary">
+          {collapsed
+            ? [
+                hasWorkspace ? repoName(repoPath) : "No repo",
+                prompt.trim() ? "Instructions written" : "No instructions",
+              ].join(" · ")
+            : "Agent setup"}
+        </span>
+        <ChevronDown
+          size={13}
+          className={cn(
+            "shrink-0 text-content-faint transition-transform duration-200",
+            collapsed && "-rotate-90"
+          )}
+        />
       </button>
 
       {!collapsed && (
-        <>
-          <div className="space-y-3 p-4 pb-3">
-            <div className="relative px-1">
-              {/* The line spans the three ROUTE nodes only — 12.5% is the centre
-                  of the first of four columns, 62.5% the centre of the third. */}
-              <div className="execution-console__route-line absolute left-[12.5%] right-[37.5%] top-[21px] h-px bg-border" />
-              <div
-                className={cn(
-                  "execution-console__route-line absolute left-[12.5%] top-[21px] h-px w-[50%] origin-left bg-accent shadow-[0_0_8px_rgb(var(--accent)/0.55)] transition-transform duration-300",
-                  hasWorkspace ? "scale-x-100" : "scale-x-0"
-                )}
+        <div className="space-y-3 border-t border-border-subtle p-3">
+          <div className="execution-console__rail grid grid-cols-4 gap-1">
+            {LAUNCH_NODES.map((node) => (
+              <LaunchRailNode
+                key={node.key}
+                icon={nodeIcon[node.key]}
+                label={node.label}
+                value={nodeValue[node.key]}
+                open={open === node.key}
+                title={
+                  node.key === "workspace" && hasWorkspace
+                    ? shortenPath(repoPath)
+                    : `Edit ${node.title.toLowerCase()}`
+                }
+                onClick={() => {
+                  leaveOpenEditor();
+                  setOpen((current) => (current === node.key ? null : node.key));
+                }}
               />
-              <div className="execution-console__rail relative grid grid-cols-4 gap-1">
-                {LAUNCH_NODES.map((node) => (
-                  <LaunchRailNode
-                    key={node.key}
-                    icon={nodeIcon[node.key]}
-                    label={node.label}
-                    value={nodeValue[node.key]}
-                    // Only the workspace can be genuinely unset; the other three
-                    // always have a real value, so they are never "missing".
-                    unset={node.key === "workspace" && !hasWorkspace}
-                    open={open === node.key}
-                    title={
-                      node.key === "workspace" && hasWorkspace
-                        ? shortenPath(repoPath)
-                        : `Edit ${node.title.toLowerCase()}`
-                    }
-                    onClick={() => {
-                      leaveOpenEditor();
-                      setOpen((current) => (current === node.key ? null : node.key));
-                    }}
-                  />
-                ))}
-              </div>
-            </div>
-
-            {openNode && (
-              <div className="execution-console__editor rounded-lg border border-accent/25 bg-content/4 p-3">
-                <div className="mb-2 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-accent">
-                  {openNode.key === "capability" ? (
-                    <Shield size={11} />
-                  ) : (
-                    (() => {
-                      const Icon = nodeIcon[openNode.key];
-                      return <Icon size={11} />;
-                    })()
-                  )}
-                  {openNode.title}
-                  <span className="ml-auto font-normal normal-case tracking-normal text-content-faint">
-                    {EDITOR_NOTES[openNode.key]}
-                  </span>
-                </div>
-
-                {open === "workspace" && (
-                  <>
-                    <Combobox
-                      autoFocus
-                      value={repoPath}
-                      placeholder="Choose a repository…"
-                      onValueChange={onRepoPathChange}
-                      options={repos.map((repo) => ({
-                        value: repo.path,
-                        label: shortenPath(repo.path),
-                      }))}
-                      onBlur={onRepoCommit}
-                      className={cn(FIELD, "py-2.5 font-mono text-[12px]")}
-                      panelClassName="font-mono text-[12px]"
-                    />
-                  </>
-                )}
-
-                {open === "runner" && <BackgroundAgentPicker task={task} embedded />}
-
-                {open === "brief" && (
-                  <div className="rounded-lg border border-border bg-input p-3 focus-within:border-accent">
-                    <textarea
-                      autoFocus
-                      value={prompt}
-                      rows={3}
-                      placeholder="What the agent needs: files, findings, what was ruled out, how to tell it is done"
-                      onChange={(event) => onPromptChange(event.target.value)}
-                      onBlur={onPromptCommit}
-                      className="w-full resize-y bg-transparent text-[12px] leading-relaxed text-content placeholder:text-content-faint focus:outline-none"
-                    />
-                    <div className="mt-2 border-t border-border-subtle pt-2 text-[10px] text-content-faint">
-                      {prompt.trim() ? "Agent instructions · only the agent reads these" : "None yet · the agent gets the title and notes"}
-                    </div>
-                  </div>
-                )}
-
-                {open === "capability" && <AccessEnvelope task={task} tier={tier} />}
-              </div>
-            )}
+            ))}
           </div>
+
+          {openNode && (
+            <div className="rounded-lg border border-border-subtle bg-content/4 p-3">
+              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-content-secondary">
+                {openNode.title}
+                <span className="ml-auto font-normal text-content-faint">
+                  {EDITOR_NOTES[openNode.key]}
+                </span>
+              </div>
+
+              {open === "workspace" && (
+                <Combobox
+                  autoFocus
+                  value={repoPath}
+                  placeholder="Choose a repository…"
+                  onValueChange={onRepoPathChange}
+                  options={repos.map((repo) => ({
+                    value: repo.path,
+                    label: shortenPath(repo.path),
+                  }))}
+                  onBlur={onRepoCommit}
+                  className={cn(FIELD, "py-2.5 font-mono text-[12px]")}
+                  panelClassName="font-mono text-[12px]"
+                />
+              )}
+
+              {open === "runner" && <BackgroundAgentPicker task={task} embedded />}
+
+              {open === "brief" && (
+                <div className="rounded-lg border border-border bg-input p-3 focus-within:border-accent">
+                  <textarea
+                    autoFocus
+                    value={prompt}
+                    rows={3}
+                    placeholder="What the agent needs: files, findings, what was ruled out, how to tell it is done"
+                    onChange={(event) => onPromptChange(event.target.value)}
+                    onBlur={onPromptCommit}
+                    className="w-full resize-y bg-transparent text-[12px] leading-relaxed text-content placeholder:text-content-faint focus:outline-none"
+                  />
+                  <div className="mt-2 border-t border-border-subtle pt-2 text-[10px] text-content-faint">
+                    {prompt.trim()
+                      ? "Agent instructions · only the agent reads these"
+                      : "None yet · the agent gets the title and notes"}
+                  </div>
+                </div>
+              )}
+
+              {open === "capability" && <AccessEnvelope task={task} tier={tier} />}
+            </div>
+          )}
 
           {/* Outside the editor block on purpose — see `useExecutorAvailability`
               above. A closed runner editor must not hide the reason the run
               would fail. */}
           {unavailable && (
-            <p className="flex items-start gap-1.5 px-4 pb-3 text-[10.5px] leading-relaxed text-warning">
+            <p className="flex items-start gap-1.5 text-[10.5px] leading-relaxed text-warning">
               <AlertTriangle size={11} className="mt-[2px] shrink-0" />
               <span>{unavailable}</span>
             </p>
           )}
-        </>
+        </div>
       )}
-
-      {!collapsed && <DispatchBar task={task} reviewTarget={reviewTarget} />}
-    </section>
+    </div>
   );
 }
 
-/** The right-hand note in each editor's header — the thing the old always-on
- *  legends carried ("required", "start narrow"). Kept because each one answers
- *  a question the field itself doesn't. */
+/** The note at the right of each editor's title. */
 const EDITOR_NOTES: Record<LaunchSetting, string> = {
-  workspace: "required",
-  runner: "background agent",
-  capability: "start narrow",
+  workspace: "where the work happens",
   brief: "blank uses title + notes",
+  runner: "unattended runs only",
+  capability: "unattended runs only",
 };
 
-/**
- * A rail node: the current value, and the way to change it.
- *
- * `unset` is only ever true for the workspace, which is the one setting with no
- * usable default — a warning ring on a node reads as "this blocks the launch",
- * and that is a claim only the missing repo can make.
- */
+/** One setting: its current value, and the way to change it. */
 function LaunchRailNode({
   icon: Icon,
   label,
   value,
-  unset,
   open,
   title,
   onClick,
@@ -669,7 +640,6 @@ function LaunchRailNode({
   icon: typeof Eye;
   label: string;
   value: string;
-  unset: boolean;
   open: boolean;
   title: string;
   onClick: () => void;
@@ -680,29 +650,16 @@ function LaunchRailNode({
       aria-expanded={open}
       title={title}
       onClick={onClick}
-      className="group flex min-w-0 cursor-default flex-col items-center rounded-lg px-0.5 pb-1 pt-0.5 text-center hover:bg-content/4"
+      className={cn(
+        "flex min-w-0 cursor-default flex-col items-center gap-0.5 rounded-lg px-1 py-2 text-center",
+        open ? "bg-accent/12" : "hover:bg-content/6"
+      )}
     >
+      <Icon size={15} className={open ? "text-accent" : "text-content-muted"} />
+      <span className="mt-1 w-full truncate text-[10px] text-content-faint">{label}</span>
       <span
         className={cn(
-          "z-10 flex size-[42px] items-center justify-center rounded-xl border bg-elevated shadow-macos transition-colors",
-          open
-            ? "border-accent bg-accent/12 text-accent ring-2 ring-accent/25"
-            : unset
-              ? "border-warning/50 text-warning"
-              : "border-accent/40 text-accent group-hover:border-accent/70"
-        )}
-      >
-        <Icon size={16} />
-      </span>
-      {/* 8px / 0.05em, not the 9px / 0.12em this rail used at three-up: a fourth
-          column leaves ~78px, where "CAPABILITY" truncated to "CAPABILI…". A
-          label you have to decode is worse than a small one. */}
-      <span className="mt-1.5 w-full truncate text-[8px] font-semibold uppercase tracking-[0.05em] text-content-faint">
-        {label}
-      </span>
-      <span
-        className={cn(
-          "mt-0.5 w-full truncate text-[11px] font-medium",
+          "w-full truncate text-[11px] font-medium",
           open ? "text-accent" : "text-content-secondary"
         )}
       >
@@ -712,7 +669,7 @@ function LaunchRailNode({
   );
 }
 
-/** The three tool tiers. Split out of `ExecutionConsole` only because it is now
+/** The three tool tiers. Split out of `AgentSetup` only because it is now
  *  one branch of the editor rather than an always-on fieldset. */
 function AccessEnvelope({ task, tier }: { task: Task; tier: BackgroundTier }) {
   const patch = useTaskStore((s) => s.patch);
@@ -761,10 +718,6 @@ function AccessEnvelope({ task, tier }: { task: Task; tier: BackgroundTier }) {
       <p className="mt-2 text-[10.5px] leading-relaxed text-content-faint">
         {TIER_HINTS[task.bg_executor][tier]}
       </p>
-
-      <div className="mt-3 border-t border-border-subtle pt-2.5">
-        <RunOnField task={task} tier={tier} />
-      </div>
     </fieldset>
   );
 }
@@ -780,7 +733,7 @@ function AccessEnvelope({ task, tier }: { task: Task; tier: BackgroundTier }) {
  * rather than the configuration being impossible now.
  *
  * A hook rather than local state inside the picker, because the picker now lives
- * behind a closed editor and the WARNING must not. `ExecutionConsole` renders it
+ * behind a closed editor and the WARNING must not. `AgentSetup` renders it
  * at rail level; the picker renders it only when it is standing on its own.
  */
 function useExecutorAvailability(task: Task): string | null {
@@ -811,10 +764,9 @@ function useExecutorAvailability(task: Task): string | null {
 /**
  * Which agent runs this task in the background.
  *
- * Only ever the *background* agent — foreground "Open in Claude" is unchanged
- * and unaffected, which is why this control lives inside the launch console.
+ * Only ever the *background* agent: a session started here is Claude.
  *
- * `embedded` is set when the launch console's rail has opened this as an editor:
+ * `embedded` is set when the setup rail has opened this as an editor:
  * the panel already carries the title and the availability warning, so
  * repeating either here would print one fact twice. Left off, the component is
  * self-contained.
@@ -869,7 +821,7 @@ export function BackgroundAgentPicker({
               className={cn(
                 "flex size-7 shrink-0 items-center justify-center rounded-lg",
                 task.bg_executor === e.value
-                  ? "bg-accent text-white"
+                  ? "bg-accent text-on-accent"
                   : "bg-content/6 text-content-faint"
               )}
             >

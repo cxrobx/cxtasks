@@ -16,9 +16,6 @@ When enabled, the individual switches provide:
   `too_vague`). Explicit `#project`, `!priority`, due-date syntax, and the selected
   project always win. Answered by the **capture engine** (below), not
   necessarily Jev.
-- **Pre-dispatch check:** checks outcome clarity, context, unresolved user
-  decisions, and scope. A concerning result makes the first click advisory;
-  a second click delegates anyway. Existing runner guards remain authoritative.
 - **Post-run review:** adds a `jev` comment only when a successful handoff may
   miss the request, lack verification, or leave material questions.
 - **Recall reranking:** reorders local FTS search candidates and cited

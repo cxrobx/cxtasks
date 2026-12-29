@@ -351,6 +351,58 @@ export function tripwireUnchecked(
   return now.getTime() - anchor.getTime() > task.tripwire_every_minutes * 60_000 * 3;
 }
 
+export type MonitorState =
+  | "watching"
+  | "needsReview"
+  | "checkFailed"
+  | "unchecked"
+  | "unknown";
+
+/** What a monitor wants from you, rather than that it is one. The iPhone's
+ *  `Tripwire.monitorState` (`Shared/Tripwire.swift`); `null` for a task that
+ *  isn't a monitor. */
+export function monitorState(
+  task: Task,
+  runtime: TripwireRuntime | undefined,
+  now = new Date(),
+): MonitorState | null {
+  if (!isMonitor(task)) return null;
+  if (task.tripwire_health_warning) return "unchecked";
+  switch (task.tripwire_state) {
+    case "tripped":
+      return "needsReview";
+    case "error":
+      return "checkFailed";
+    case "armed":
+      // Without its runtime row an old edit says nothing about whether the
+      // checks are current.
+      return runtime && tripwireUnchecked(task, runtime, now) ? "unchecked" : "watching";
+    default:
+      return "unknown";
+  }
+}
+
+export const MONITOR_STATES: Record<MonitorState, { label: string; className: string }> = {
+  watching: { label: "Watching", className: "bg-info/15 text-info" },
+  needsReview: { label: "Needs review", className: "bg-warning/15 text-warning" },
+  checkFailed: { label: "Check failed", className: "bg-error/15 text-error" },
+  unchecked: { label: "Check overdue", className: "bg-error/15 text-error" },
+  unknown: { label: "Unknown state", className: "bg-warning/15 text-warning" },
+};
+
+/** What the monitor found, in the check's own words, while it is waiting on
+ *  you. A tripped monitor can be checked again and answer "not yet"; that
+ *  later answer isn't the finding, so it is left out. */
+export function monitorFinding(
+  task: Task,
+  runtime: TripwireRuntime | undefined,
+): string | null {
+  const state = monitorState(task, runtime);
+  const wanted = state === "needsReview" ? "tripped" : state === "checkFailed" ? "error" : null;
+  if (!wanted || runtime?.last_outcome !== wanted) return null;
+  return runtime.last_note?.split(/\s+/).filter(Boolean).join(" ") || null;
+}
+
 /** One line for a tooltip or a status row: what the tripwire is, when it was
  *  last checked, and what came of it. */
 export function describeTripwire(
@@ -394,17 +446,21 @@ export const STATUS_HINTS: Record<TaskStatus, string> = {
   done: "Finished. To drop a task instead, archive it.",
 };
 
-/** Tailwind classes for the status pill. */
+/**
+ * Tailwind classes for the status pill. The iPhone's tints: blue is moving,
+ * amber wants you, green is finished. Never the accent, which marks what you
+ * can press.
+ */
 export function statusClass(status: TaskStatus): string {
   switch (status) {
     case "in_progress":
-      return "bg-accent/15 text-accent";
+      return "bg-info/15 text-info";
     case "queued":
-      return "bg-warning/15 text-warning";
+      return "bg-content/8 text-content-muted";
     case "in_review":
-      return "bg-success/15 text-success";
+      return "bg-warning/15 text-warning";
     case "done":
-      return "bg-content/10 text-content-faint";
+      return "bg-success/15 text-success";
     default:
       return "bg-content/8 text-content-muted";
   }
@@ -417,7 +473,7 @@ export function statusClass(status: TaskStatus): string {
 export const PRIORITY_COLORS = [
   "text-error",         // P0
   "text-warning",       // P1
-  "text-content-muted", // P2
+  "text-info",          // P2
   "text-content-faint", // P3
 ] as const;
 
@@ -433,7 +489,7 @@ export const PRIORITY_COLORS = [
 export const PRIORITY_EDGE = [
   "bg-error",           // P0
   "bg-warning",         // P1
-  "bg-content-muted/50",// P2
+  "bg-info",            // P2
   "bg-transparent",     // P3
 ] as const;
 
@@ -501,22 +557,6 @@ export const INTENT_LABELS: Record<BackgroundIntent, string> = {
 };
 
 /**
- * The consequence of each intent, in one line. Same convention as
- * `TIER_HINTS`: the label names the choice, the hint says what it costs you.
- *
- * "Continue" never needs to justify itself as "do the task" — the control is
- * hidden until a finished run has left a handoff, so by the time it is on
- * screen the work has already started.
- */
-export const INTENT_HINTS: Record<BackgroundIntent, string> = {
-  work: "Picks up where the last run left off, with its handoff in the prompt.",
-  review:
-    "Audits the last handoff instead of continuing. Starts read-only on the " +
-    "other agent — change either above.",
-  check: "A tripwire check the runner started on its own — not something you arm.",
-};
-
-/**
  * What a run's status is called on screen.
  *
  * **Shared because two surfaces render this and they did not agree.** Mission
@@ -547,7 +587,7 @@ export const RUN_STATUS_LABELS: Record<TaskRun["status"], string> = {
   timeout: "Timed out",
   budget_stopped: "Stopped — budget",
   turns_exhausted: "Stopped — turn limit",
-  dispatched: "Opened in Ghostty",
+  dispatched: "Session opened",
   abandoned: "Lost track",
   discarded: "Check discarded",
 };
@@ -561,15 +601,15 @@ export const RUN_STATUS_LABELS: Record<TaskRun["status"], string> = {
  * because a hung agent genuinely is one.
  *
  * `dispatched` is deliberately **muted, not green**: opening a session is not
- * an accomplishment, and colouring every "Open in Claude" as a success would
+ * an accomplishment, and colouring every opened session as a success would
  * make a task look worked the moment it was looked at. `abandoned` is a
  * warning for the same reason the guard states are — we lost the thread, which
  * is not the same as the work having broken.
  */
 export const RUN_STATUS_CLASS: Record<TaskRun["status"], string> = {
   requested: "text-content-secondary",
-  running: "text-accent",
-  ready_for_review: "text-accent",
+  running: "text-info",
+  ready_for_review: "text-warning",
   needs_action: "text-warning",
   unverified: "text-warning",
   succeeded: "text-content-secondary",
@@ -582,40 +622,6 @@ export const RUN_STATUS_CLASS: Record<TaskRun["status"], string> = {
   abandoned: "text-warning",
   discarded: "text-warning",
 };
-
-/**
- * The run a review would audit: the newest FINISHED run that left a non-empty
- * handoff. Mirrors `dispatch::reviewable_run` on the Rust side, which backs
- * both the queue guard and the prompt's replay — if these two disagree, the UI
- * offers a review the backend refuses, or hides one it would have accepted.
- *
- * Deliberately not filtered to `succeeded`: a timed-out run's partial handoff
- * is genuinely reviewable, and often the one most worth a second opinion.
- *
- * `runs` arrives **newest-first** — `db::runs::list_for_task` is
- * `ORDER BY started_at DESC, rowid DESC`. Do NOT sort or reverse it here: that
- * exact mistake shipped once on the Rust side and reported the three OLDEST
- * runs as the most recent (invariant 18).
- */
-export function lastHandoffRun(runs: TaskRun[]): TaskRun | null {
-  return (
-    runs.find(
-      (r) => r.finished_at !== null && (r.result_text ?? "").trim() !== "",
-    ) ?? null
-  );
-}
-
-/**
- * The agent that did NOT produce this run — what arming a review preselects,
- * because a second opinion from the same agent is not much of a second opinion.
- *
- * Correct only while there are exactly TWO executors. A third makes "the other
- * one" a choice rather than a function — the same shape as the reason
- * `enabled_sql()` is generated from `ALL` on the Rust side.
- */
-export function otherExecutor(e: BackgroundExecutor): BackgroundExecutor {
-  return e === "claude" ? "codex" : "claude";
-}
 
 export function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;

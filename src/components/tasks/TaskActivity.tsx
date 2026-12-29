@@ -5,7 +5,9 @@ import { useImagePaste } from "@/hooks/useImagePaste";
 import { cn } from "@/lib/utils";
 import { Markdown } from "@/components/shared/Markdown";
 import { formatAge, parseDbTimestamp, RUN_STATUS_CLASS, RUN_STATUS_LABELS } from "@/lib/format";
+import { useSessionStore } from "@/stores/sessionStore";
 import { useTaskStore } from "@/stores/taskStore";
+import { useUiStore } from "@/stores/uiStore";
 import { EXECUTOR_LABELS, type Comment, type Task, type TaskRun } from "@/types/task";
 import { AttachmentGrid, pickImagePaths } from "@/components/tasks/TaskAttachments";
 import { CancelRunButton } from "@/components/tasks/CancelRunButton";
@@ -220,6 +222,8 @@ function CommentEntry({ comment: c }: { comment: Comment }) {
 function RunEntry({ run: r, task, latestWork }: { run: TaskRun; task: Task; latestWork?: string }) {
   const review = r.intent === "review";
   const [continuing, setContinuing] = useState(false);
+  const startSession = useSessionStore((s) => s.start);
+  const sessionTarget = useUiStore((s) => s.sessionTarget);
   const canContinue = latestWork === r.id && (r.status === "needs_action" || r.status === "unverified") &&
     !task.deleted_at && !task.archived_at && task.status !== "done" && task.status !== "in_progress" && task.status !== "queued";
   return (
@@ -249,15 +253,10 @@ function RunEntry({ run: r, task, latestWork }: { run: TaskRun; task: Task; late
             className="mt-2 rounded border border-border-subtle px-2 py-1 text-[11px] text-content-secondary hover:bg-content/6 disabled:opacity-50"
             onClick={async () => {
               setContinuing(true);
-              try {
-                await api.dispatch.foreground(r.task_id);
-                await useTaskStore.getState().refresh();
-                if (useTaskStore.getState().selectedId === r.task_id) await useTaskStore.getState().select(r.task_id);
-              } catch (error) {
-                useTaskStore.setState({ error: String(error) });
-              } finally { setContinuing(false); }
+              await startSession(r.task_id, true);
+              setContinuing(false);
             }}>
-            {continuing ? "Opening…" : "Continue in Claude"}
+            {continuing ? "Opening…" : sessionTarget === "t3" ? "Continue in CX Code" : "Continue in Claude"}
           </button>
         )}
         <RunCheckpoint run={r} />
@@ -361,7 +360,7 @@ export function CommentComposer({ task }: { task: Task }) {
             aria-label="Post"
             title="Post (⌘↩)"
             onClick={() => void submit()}
-            className="rounded bg-accent p-1 text-white hover:bg-accent-hover"
+            className="rounded bg-accent p-1 text-on-accent hover:bg-accent-hover"
           >
             <Send size={12} />
           </button>

@@ -344,7 +344,7 @@ function TripwireStatus({
         Machine not checking — check Run on and the latest health warning in Activity
       </span>
     ) : isMonitor(task) ? (
-      <span className="flex items-center gap-1 font-medium text-accent" data-testid="monitor-state">
+      <span className="flex items-center gap-1 font-medium text-info" data-testid="monitor-state">
         <RefreshCw size={10} />
         Monitor · {formatCadence(task.tripwire_every_minutes)}
       </span>

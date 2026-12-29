@@ -68,13 +68,18 @@
 
   --color-accent: rgb(var(--accent));
   --color-accent-hover: rgb(var(--accent-hover));
+  /* Text and icons ON an accent fill. Not `white`: the dark theme's green is
+     light, and white on it holds about 2:1. */
+  --color-on-accent: rgb(var(--on-accent));
+  /* A live state: in progress, running, P2, watching. Blue in every theme, so
+     it never reads as something to press. */
+  --color-info: rgb(var(--info));
 
   /* Where you ARE, as opposed to what you can DO. The sidebar's selected row
      used to be a filled accent slab, which is the loudest mark in the window
-     spent on the least surprising fact — the thing you just clicked. Blue now
-     means an action or a live state (queue, primary buttons, an active filter
-     chip, a running row); a selection is a neutral ink lift, the way the
-     surrounding chrome already lifts.
+     spent on the least surprising fact — the thing you just clicked. Green now
+     means an action (primary buttons, an active filter chip); a selection is a
+     neutral ink lift, the way the surrounding chrome already lifts.
 
      Full colors rather than triplets, and for the same reason the borders are:
      these tint whatever pane is behind them, so they must be alpha-on-ink, not
@@ -127,8 +132,12 @@
   --text-muted: 175 175 175; /* --text-tertiary    #afafaf  */
   --text-faint: 143 143 143; /* no Codex equal — CXTasks has a fourth step */
 
-  --accent: 58 131 247; /* --blue-400 #3a83f7 */
-  --accent-hover: 44 103 197; /* --blue-500 #2c67c5 */
+  /* The iPhone app's Accent and AccentPressed (`Shared/ColorTheme.swift`), so
+     the two read as one app. Green is what you press; blue is a state. */
+  --accent: 95 199 154; /* #5fc79a */
+  --accent-hover: 125 214 175; /* #7dd6af — brighter, since the ground is dark */
+  --on-accent: 24 24 24;
+  --info: 58 131 247; /* the iPhone's Info, #3a83f7 */
 
   /* Selection, as ink lifted off the bar rather than a colour laid on it.
      0.10 over the #2a2b2b bar lands at ~#3f4040 — the same step the elevated
@@ -198,8 +207,10 @@
   --text-muted: 100 96 88;
   --text-faint: 140 135 126;
 
-  --accent: 10 132 255; /* cxmail / macOS system blue #0a84ff */
-  --accent-hover: 8 106 204;
+  --accent: 43 122 85; /* the iPhone's Accent, #2b7a55 */
+  --accent-hover: 34 101 70; /* #226546 */
+  --on-accent: 255 255 255;
+  --info: 58 131 247; /* the iPhone's Info, #3a83f7 */
 
   /* Ink lifted off the bar, in the warm ink rather than black, so a selected
      row reads as a deeper patch of the same paper. */
@@ -334,29 +345,18 @@ body {
   overflow: hidden;
 }
 
-/* The launch console lives in a resizable split pane, so its breakpoints must
-   follow the pane rather than the full window. At the minimum app width the
-   detail column is 340px (308px after padding): turn the densest three-up row
-   into readable full-width choices and give the primary action its own line. */
+/* The agent setup lives in a resizable split pane, so its breakpoints must
+   follow the pane rather than the full window. */
 .execution-console {
   container-type: inline-size;
 }
 
-/* The rail carries FOUR nodes (workspace · runner · capability · brief), which
-   leaves ~78px per column at the narrow end. Below 300px, go 2x2 instead of
-   squeezing every label into an ellipsis — the rail is the console's only
-   summary now, so an unreadable one costs more than a second row. */
+/* Four settings leave ~78px per column at the narrow end. Below 300px, go 2x2
+   instead of squeezing every label into an ellipsis. */
 @container (max-width: 300px) {
   .execution-console__rail {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     row-gap: 10px;
-  }
-
-  /* The connector's 12.5%/62.5% offsets are the centres of FOUR columns. Once
-     the rail wraps they point at nothing, and the line draws straight through
-     the middle of the grid — so it goes with the single row it describes. */
-  .execution-console__route-line {
-    display: none;
   }
 }
 
@@ -390,18 +390,6 @@ body {
     position: static;
     grid-column: 3;
     grid-row: 1 / span 2;
-  }
-
-  .execution-console__actions {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-
-  .execution-console__queue {
-    grid-column: 1 / -1;
-  }
-
-  .execution-console__open {
-    justify-content: center;
   }
 }
 
@@ -479,6 +467,11 @@ button {
   font-size: inherit;
 }
 
+/* Native checkboxes and radios, which otherwise keep the system blue. */
+input {
+  accent-color: rgb(var(--accent));
+}
+
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
@@ -493,7 +486,8 @@ button:focus-visible {
    search field had — and the inner input goes bare. A rule here rather than a
    utility class because the generic rule is unlayered and beats Tailwind's
    layered utilities whatever their specificity. */
-.cx-filterbar input:focus-visible {
+.cx-filterbar input:focus-visible,
+.cx-bare-input:focus-visible {
   outline: none;
 }
 .cx-filterbar:focus-within {
@@ -618,7 +612,8 @@ button:focus-visible {
 :root,
 [data-density="comfortable"] {
   --row-py: 10px;
-  --row-pl: 16px;
+  --row-pl: 18px;
+  --row-edge-y: 11px;
   --row-pr: 12px;
   --row-gap: 6px;
   --row-title: 13px;
@@ -626,7 +621,8 @@ button:focus-visible {
 }
 [data-density="compact"] {
   --row-py: 5px;
-  --row-pl: 12px;
+  --row-pl: 16px;
+  --row-edge-y: 7px;
   --row-pr: 10px;
   --row-gap: 3px;
   --row-title: 13px;
@@ -634,7 +630,8 @@ button:focus-visible {
 }
 [data-density="ultra"] {
   --row-py: 2px;
-  --row-pl: 10px;
+  --row-pl: 14px;
+  --row-edge-y: 5px;
   --row-pr: 8px;
   --row-gap: 2px;
   --row-title: 12px;
@@ -645,6 +642,11 @@ button:focus-visible {
    the element itself, which is also why the utilities were left in place: they
    are the comfortable values, so a stylesheet that fails to load still renders
    a sane row. */
+.cx-row-edge {
+  left: 6px;
+  top: var(--row-edge-y);
+  bottom: var(--row-edge-y);
+}
 .cx-task-card {
   padding: var(--row-py) var(--row-pr) var(--row-py) var(--row-pl) !important;
   font-size: var(--row-title);
@@ -661,10 +663,12 @@ button:focus-visible {
   align-items: baseline;
   gap: 8px;
 }
-[data-density="compact"] .cx-row-titleline,
-[data-density="ultra"] .cx-row-titleline {
-  flex: 1 1 auto;
-  min-width: 0;
+[data-density="compact"] .cx-row-title,
+[data-density="ultra"] .cx-row-title {
+  /* Basis 0, or a long title takes a whole line before the facts are placed. */
+  flex: 1 1 0;
+  -webkit-line-clamp: 1;
+  word-break: break-all;
 }
 [data-density="compact"] .cx-row-meta,
 [data-density="ultra"] .cx-row-meta {
@@ -688,8 +692,8 @@ button:focus-visible {
    on the title's line. */
 [data-density="compact"] .cx-row-tags,
 [data-density="ultra"] .cx-row-tags,
-/* Waiting's evidence line is a second line by definition, so it cannot
-   survive a one-line row. The badge beside it still says a date is pending. */
+/* Waiting's evidence and a monitor's finding are a second line by definition,
+   so they cannot survive a one-line row. The badge still says there is one. */
 [data-density="compact"] .cx-row-evidence,
 [data-density="ultra"] .cx-row-evidence {
   display: none;
@@ -701,6 +705,19 @@ button:focus-visible {
 /* The gap between the title line and whatever survives under it. */
 .cx-row-body {
   gap: var(--row-gap) !important;
+}
+
+/* A task-page section: the row's card material, standing still. No hover glow,
+   tilt or states, because nothing about it is a thing to pick. */
+.cx-panel {
+  border-radius: 10px;
+  background: rgb(var(--card-fill) / var(--card-fill-a-hover));
+  box-shadow: inset 0 0 0 1px rgb(var(--card-rim-hover));
+}
+.cx-panel-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgb(var(--text-muted));
 }
 
 .cx-task-card {
@@ -734,7 +751,7 @@ button:focus-visible {
 }
 
 /* The row you are on, and the rows in the multi-select set: both are the
-   ORIGINAL blue fill, at the original strengths (0.12 / 0.22). Selection went
+   accent fill, at the original strengths (0.12 / 0.22). Selection went
    through an accent-rim phase while the card material was being worked out —
    the reasoning was that a fill and a rim are two channels, so the two states
    could not collide. They can't, but a rim reads as a drawn box, and a
@@ -748,7 +765,7 @@ button:focus-visible {
 
    These two are the ONLY states the card paints. A live background run briefly
    had an accent rim as well, which was redundant twice over: the status pill
-   already says "In progress" in accent, and a second accent mark on the same
+   already says "In progress", and a second mark on the same
    row is a louder way of saying something already said. `--card-rim` now
    carries one meaning — the card's edge — and no state claims it. */
 .cx-task-card[data-card-state="selected"] {

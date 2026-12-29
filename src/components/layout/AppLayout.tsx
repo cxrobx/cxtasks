@@ -9,6 +9,7 @@ import { MissionControl } from "@/components/mission/MissionControl";
 import { TaskList } from "@/components/tasks/TaskList";
 import { TaskDetail } from "@/components/tasks/TaskDetail";
 import { QuickAdd } from "@/components/tasks/QuickAdd";
+import { UrgencyPill } from "@/components/tasks/UrgencyPill";
 import { UndoToast } from "@/components/shared/UndoToast";
 import { SettingsDialog } from "@/components/layout/SettingsDialog";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
@@ -153,6 +154,7 @@ export function AppLayout() {
             <span className="shrink-0 tabular-nums text-content-faint">
               {mission ? heading : showingBoard ? board.length : tasks.length}
             </span>
+            {view === "today" && !activeProject && !mission && <UrgencyPill />}
             <SearchBox searchRef={searchRef} />
 
             {/* A lens, not a destination — so it's a toolbar toggle next to the

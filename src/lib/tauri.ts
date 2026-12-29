@@ -21,12 +21,10 @@ import type {
   ProjectKind,
   ProjectRepo,
   ProjectSummary,
-  QueueResult,
   ProjectUpdate,
   RepoSuggestion,
   Retrospective,
   RetrospectiveSpec,
-  ReadinessAssessment,
   RunEvent,
   RunWithTask,
   Section,
@@ -39,6 +37,8 @@ import type {
   TripwireRuntime,
   ViewCounts,
 } from "@/types/task";
+
+import type { SessionTarget } from "@/lib/codeThread";
 
 export interface DockMenuSettings {
   showToday: boolean;
@@ -228,8 +228,6 @@ export const api = {
       projects: string[];
       tags: string[];
     }) => invoke<CaptureAssessment | null>("jev_assess_capture", { request }),
-    assessReadiness: (taskId: string) =>
-      invoke<ReadinessAssessment | null>("jev_assess_readiness", { taskId }),
   },
   tripwires: {
     /** Every live tripwire task's runtime row keyed by task id — one call for
@@ -276,6 +274,8 @@ export const api = {
     /** Across every task, running first — Mission Control's feed. */
     recent: (limit?: number) =>
       invoke<RunWithTask[]>("recent_runs", { limit: limit ?? null }),
+    /** `null` for a run that no longer exists. */
+    get: (runId: string) => invoke<RunWithTask | null>("get_run", { runId }),
     /**
      * Ask an in-flight background run to stop. `true` = the request was taken,
      * `false` = the run was already terminal (or is a foreground session, which
@@ -310,8 +310,14 @@ export const api = {
     isInstalled: () => invoke<boolean>("is_runner_installed"),
     install: () => invoke<boolean>("install_runner"),
     uninstall: () => invoke<boolean>("uninstall_runner"),
-    /** Drain the queue once, now, without installing the LaunchAgent. */
-    runOnce: () => invoke<string>("run_queue_once"),
+  },
+  sessions: {
+    /** Ask the machine that runs this task to open a session on it — the verb
+     * the phone uses. Returns at once; watch `runs.get` for the thread. */
+    request: (taskId: string, target: SessionTarget) =>
+      invoke<SessionRequest>("request_session", { taskId, target }),
+    /** Show a CX Code thread (`t3:<environment>/<thread>`). */
+    openThread: (sessionRef: string) => invoke<void>("open_thread", { sessionRef }),
   },
   dispatch: {
     foreground: (taskId: string) =>
@@ -322,8 +328,6 @@ export const api = {
     herdrHost: () => invoke<string | null>("herdr_host"),
     saveHerdrHost: (host: string) =>
       invoke<string | null>("save_herdr_host", { host }),
-    queueBackground: (taskId: string) =>
-      invoke<QueueResult>("queue_background", { taskId }),
     /**
      * `null` = this agent is installed and usable; a string = why it isn't.
      *
@@ -454,6 +458,16 @@ export interface HostCapability {
   paused: boolean;
   gate: string | null;
   executors_ready: string[];
+}
+
+/** `session::SessionRequest`: the run to follow, and what to say meanwhile. */
+export interface SessionRequest {
+  run: TaskRun;
+  host_id: string;
+  host_label: string;
+  message: string;
+  /** The machine looks asleep, so the request may lapse. */
+  warning: string | null;
 }
 
 export interface HostEntry {

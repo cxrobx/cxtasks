@@ -60,7 +60,7 @@ const LABEL = "text-[11px] font-medium uppercase tracking-wide text-content-fain
  *  panel there shows the wallpaper through it (gotcha #22). */
 const PANEL = "z-50 rounded-lg border border-border bg-elevated shadow-2xl";
 const MENU_ITEM =
-  "flex w-full cursor-default select-none items-start gap-2 rounded-md px-2 py-1.5 text-left text-[13px] text-content-secondary outline-none data-[highlighted]:bg-accent data-[highlighted]:text-white";
+  "flex w-full cursor-default select-none items-start gap-2 rounded-md px-2 py-1.5 text-left text-[13px] text-content-secondary outline-none data-[highlighted]:bg-accent data-[highlighted]:text-on-accent";
 
 const TONES = {
   neutral: "bg-content/6 text-content-secondary hover:bg-content/10",
@@ -279,7 +279,7 @@ export function PropertyStrip({ task }: { task: Task }) {
                   </span>
                   <span className="flex min-w-0 flex-col">
                     <span>{STATUS_LABELS[s]}</span>
-                    <span className="text-[11px] leading-snug text-content-faint group-data-[highlighted]:text-white/75">
+                    <span className="text-[11px] leading-snug text-content-faint group-data-[highlighted]:text-on-accent/75">
                       {STATUS_HINTS[s]}
                     </span>
                   </span>

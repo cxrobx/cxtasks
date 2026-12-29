@@ -232,6 +232,26 @@ pub async fn list_run_events(
     call(&state, "list_run_events", json!({"run_id": run_id, "after_seq": after_seq}))
 }
 
+/// One run by id: what a session request is watched with until it opens.
+#[tauri::command]
+pub async fn get_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<Option<db::runs::RunWithTask>, AppError> {
+    call(&state, "get_run", json!({"run_id": run_id}))
+}
+
+/// Ask the machine that runs this task to open a session on it, the same verb
+/// the phone uses. `target` is `"t3"` (CX Code) or `"herdr"`.
+#[tauri::command]
+pub async fn request_session(
+    state: State<'_, AppState>,
+    task_id: String,
+    target: String,
+) -> Result<cxtasks_core::session::SessionRequest, AppError> {
+    call(&state, "request_session", json!({"task_id": task_id, "target": target}))
+}
+
 #[tauri::command]
 pub async fn recent_runs(
     state: State<'_, AppState>,
@@ -449,20 +469,6 @@ pub async fn jev_assess_capture(
 ) -> Result<Option<CaptureAssessment>, AppError> {
     let conn = cxtasks_core::runner::open_db()?;
     cxtasks_core::jev::assess_capture(&conn, &request)
-}
-
-#[tauri::command]
-pub async fn jev_assess_readiness(
-    state: State<'_, AppState>,
-    task_id: String,
-) -> Result<Option<ReadinessAssessment>, AppError> {
-    let task = {
-        let conn = state.db.safe_lock();
-        db::tasks::resolve_ref(&conn, &task_id)?
-            .ok_or_else(|| AppError::NotFound(format!("task {task_id} not found")))?
-    };
-    let conn = cxtasks_core::runner::open_db()?;
-    cxtasks_core::jev::assess_readiness(&conn, &task)
 }
 
 /// Every live tripwire task's volatile row, keyed by task id — one call for

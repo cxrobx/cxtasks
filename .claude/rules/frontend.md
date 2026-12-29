@@ -44,8 +44,8 @@ full text in `macos-native.md`).
   and a line you type into must not do either (gotcha #16). The section and
   project builders take `rows` so the strip can subtract its tasks first.
   Person tags render through `tagLabel` (`@sam`, not `#@sam`).
-- **Below Notes is `components/tasks/DetailTabs.tsx`** (2026-09-28): the
-  launch console as ONE line, then **Activity · Subtasks · Links**. It
+- **Below Notes is `components/tasks/DetailTabs.tsx`** (2026-09-28):
+  **Activity · Subtasks · Links**. It
   replaced seven headed sections (Tags, Subtasks, Blocked by, Continuity,
   Runs, Comments, the Archive/Trash footer) that rendered whether or not they
   held anything — ~600px below the note on a bare task, three of them saying
@@ -69,18 +69,46 @@ full text in `macos-native.md`).
   kept on `TaskActivity`).
   **(5) Only the newest Activity entry opens in full** (2026-11-14); older
   ones are one line (author, first line, age) that opens on click. A running
-  run and the run offering "Continue in Claude" never fold. The default is
+  run and the run offering "Continue in CX Code" never fold. The default is
   derived per render (`entryOpen`), for (2)'s reason.
   **(4) `TaskLinks` pickers are `Combobox`, never `<select>`** (gotcha #6). A
   pick is recognised by the field's text EXACTLY matching an option
   (`T188 · title`), since `Combobox` only sets the value; typing part of a
   title links nothing.
-- **`TaskDetail.tsx`'s `ExecutionConsole`** is the **launch console**, where the
-  four-node rail (workspace · runner · capability · brief) IS the control
-  surface — see gotcha #24. Its header is one line: collapsed, the line IS the
-  plan (`repo · runner · access` + Ready); with no workspace it is a faint
-  "Hand to an agent…" instead of a warning card, since for an errand no repo
-  is the normal state.
+- **`components/tasks/CodeSession.tsx`** is how a task reaches an agent, set up
+  like the iPhone's (2026-12-29, Chris: "match ios setup"). It replaced
+  `DispatchBar` and its Delegate button. **There is no background run or Codex
+  review in the UI any more**: agents still queue them over MCP, and Mission
+  Control still shows them. Don't add the button back.
+  "Start & stay" / "Start & open", then "New thread" + "Open latest thread"
+  once the task has one (`newestThread` in `src/lib/codeThread.ts`). Nothing
+  shows until `taskStore.runsFor` is this task, or a start button turns into
+  "Open latest" under the pointer.
+  `stores/sessionStore.ts` owns the start: the request is the phone's own verb
+  (`request_session`), the machine in Run on opens the thread, and this Mac
+  watches the run row. It is a store because a start outlives the pane, and the
+  right-click menu starts tasks that aren't open. **A request for ANOTHER
+  machine must be pushed with `api.sync.now()`**: `sync/auto.rs` only watches
+  this machine's runs. Threads open through `t3code://threads/<env>/<thread>`
+  (`session::t3_thread_links`), NOT the phone's `cxcode://`, which no Mac app
+  claims. Settings → "Start tasks in" switches to Herdr.
+- **`TaskDetail.tsx`'s `AgentSetup`** is the line under those buttons: the
+  four-node rail (workspace · brief · runner · capability), which IS the control
+  surface. See gotcha #24. Closed, it says what an agent would get
+  (`repo · Instructions written`). Runner and capability only affect unattended
+  runs, and say so.
+- **`components/tasks/UrgencyPill.tsx`** (2026-12-29) sits beside Today's count
+  and narrows the list to what it counted. Rules in `src/lib/urgency.ts`, which
+  mirrors the iPhone's `Urgency.swift`; change both. While it is on, the list has
+  no groups, no collapse and no drag, and j/k walk `focusedTasks`. Unsaved.
+- **Task rows** follow the iPhone: the title alone, a monitor's finding under
+  it, then ONE line of facts. "To do" is never printed. `monitorState` and
+  `monitorFinding` in `src/lib/format.ts` decide what a monitor says.
+- **Color** (2026-12-29): the accent is green and means "press this" or
+  "selected". Blue is `info` and means a state (in progress, running, watching).
+  Text on an accent fill is `text-on-accent`, never `text-white`: the dark
+  theme's green carries dark text. `src/lib/namedThemes.ts` holds the light and
+  dark themes, painted through `deriveVaultTheme` like the vault's.
 - **`components/tasks/NotesField.tsx`** is Notes: **rendered markdown until you
   click into it**, through the one `Markdown` surface (gotcha #28). Three things
   in it are structural rather than styling. The **wrapper owns the height** —
@@ -94,8 +122,8 @@ full text in `macos-native.md`).
   resizing to read. It is deliberately NOT wrapped in a `<label>` — a label
   whose control is only sometimes mounted forwards a click to nothing. A long
   note opens **down to the visible bottom of the pane** (`openingHeight`,
-  measured against the nearest scrolling ancestor, floor 260px, 48px left for
-  the line under it) — measured rather than a bigger constant, which would
+  measured against the nearest scrolling ancestor, floor 260px, 215px left
+  so the CX Code buttons stay on screen) — measured rather than a bigger constant, which would
   overshoot a short window and undershoot a tall one.
 - **`components/tasks/PropertyStrip.tsx`** replaced the detail pane's nine-field
   grid (2026-09-27): only what the task HOLDS gets a chip, in the row's own
@@ -421,7 +449,7 @@ state owns one slot and cannot claim another's.
   states tinted, they are told apart by strength alone.
 - **`data-card-state` is selection ONLY** (`checked` / `selected` / absent). A
   running task briefly set it too, and that was one thing said twice: the status
-  pill already reads "In progress" in accent. `--card-rim` now means the card's
+  pill already reads "In progress" in blue. `--card-rim` now means the card's
   edge and nothing else — no state claims it, which is also what keeps the rim
   free to stay as faint as gotcha #32's geometry note requires.
 - `background-color` is deliberately untouched by the card. `.cx-row-flash`
@@ -522,14 +550,14 @@ level while the CSS still read correctly. Inline styles beat any selector, so
 the current form has no such ordering to get wrong.)
 
 ### 24. A field that UNMOUNTS loses its blur, and a commit-on-blur draft with it
-**Symptom:** type a new repo path into the launch console's workspace editor,
+**Symptom:** type a new repo path into the agent setup's workspace editor,
 click another rail node, and the value is still on screen — then silently
 reverts at the next live-refresh. Nothing errors. It looks saved right up until
 it isn't.
 **Cause:** `repo_path` and `prompt` are local drafts in `TaskDetailForm`
 committed on **blur** (`onRepoCommit` / `onPromptCommit`), which was safe for as
 long as the fields were always mounted: focus moving anywhere fired blur. The
-launch console's rail renders **one editor at a time**, so clicking another node
+agent setup rail renders **one editor at a time**, so clicking another node
 — or collapsing the console — *removes the focused input from the DOM*, and a
 focused element that is unmounted does **not** reliably fire blur. The commit
 never runs. `patch` then bumps `updated_at`, whose effect resets every draft in
@@ -738,7 +766,7 @@ Five rules in there that a refactor breaks quietly:
    re-points the workspace (invariant 17's prefill), and undoing restored the
    project name while leaving the repo pointing into the project you just left
    — recreating the exact stale-workspace dispatch footgun the prefill exists
-   to prevent, with the launch console showing the wrong repo as though you had
+   to prevent, with the agent setup showing the wrong repo as though you had
    chosen it. `bg_executor` → `model` (invariant 15) is the same shape and was
    the one first noticed, but it is nearly unreachable: nothing in the UI sets a
    per-task model. `reminded_at` moves too and is deliberately NOT restored —

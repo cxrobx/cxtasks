@@ -53,7 +53,7 @@ export function Content({ children }: { children: React.ReactNode }) {
 const ITEM =
   "flex w-full cursor-default select-none items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[13px] outline-none";
 const ENABLED =
-  "text-content-secondary data-[highlighted]:bg-accent data-[highlighted]:text-white";
+  "text-content-secondary data-[highlighted]:bg-accent data-[highlighted]:text-on-accent";
 const DISABLED = "text-content-faint opacity-50";
 
 /**

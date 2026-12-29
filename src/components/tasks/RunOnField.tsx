@@ -1,18 +1,18 @@
 /**
- * Which machine this task runs on, for background runs and tripwires alike.
+ * Which machine this task runs on, for sessions, background runs and tripwires
+ * alike.
  *
- * One field in two places, because a tripwire task may never open the
- * background console and a background task may have no tripwire. "Default" is a
+ * One field in two places, because a tripwire task may never start a session
+ * and a task with a session may have no tripwire. "Default" is a
  * real choice with a real machine behind it, so the row names that machine.
  *
  * A machine that is off doesn't refuse the choice: the task waits for it, and
- * this says so. A machine that could never run the task is the queue's refusal
- * to make, but saying so here costs nothing and saves the trip.
+ * this says so.
  */
 import { useEffect, useState } from "react";
 
 import { Select } from "@/components/shared/Select";
-import { api, type HostEntry, type ToolTier } from "@/lib/tauri";
+import { api, type HostEntry } from "@/lib/tauri";
 import { useTaskStore } from "@/stores/taskStore";
 import type { Task } from "@/types/task";
 
@@ -23,7 +23,6 @@ const DEFAULT = "__default__";
 function warning(
   task: Task,
   hosts: HostEntry[],
-  tier: ToolTier | undefined,
 ): string | null {
   const host = task.run_on
     ? hosts.find((h) => h.capability.id === task.run_on)
@@ -32,16 +31,13 @@ function warning(
     return "That machine no longer exists. Pick another one.";
   }
   if (!host) return "No machine takes unassigned work. Choose one in Settings.";
-  if (tier && tier !== "read-only" && host.capability.max_tier === "read-only") {
-    return `${host.capability.label} is read-only, so it can't run this at this access level.`;
-  }
   if (!host.alive) {
     return `${host.capability.label} isn't reporting in. This waits for it.`;
   }
   return null;
 }
 
-export function RunOnField({ task, tier }: { task: Task; tier?: ToolTier }) {
+export function RunOnField({ task }: { task: Task }) {
   const patch = useTaskStore((s) => s.patch);
   const [hosts, setHosts] = useState<HostEntry[] | null>(null);
 
@@ -67,7 +63,7 @@ export function RunOnField({ task, tier }: { task: Task; tier?: ToolTier }) {
     },
     ...hosts.map((h) => ({ value: h.capability.id, label: h.capability.label })),
   ];
-  const note = warning(task, hosts, tier);
+  const note = warning(task, hosts);
 
   return (
     <div data-testid="run-on">

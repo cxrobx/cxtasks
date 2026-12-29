@@ -20,13 +20,15 @@ import { activityEntries, TaskActivity } from "@/components/tasks/TaskActivity";
 import { useTaskStore } from "@/stores/taskStore";
 import type { Comment, Task, TaskRun } from "@/types/task";
 
-const foreground = vi.hoisted(() => vi.fn(async () => {}));
+const request = vi.hoisted(() =>
+  vi.fn(async () => Promise.reject(new Error("Background runs are paused.")))
+);
 
 vi.mock("@/lib/tauri", () => ({
   api: {
     comments: { list: vi.fn(async () => []), add: vi.fn(), remove: vi.fn() },
     runs: { events: vi.fn(async () => []) },
-    dispatch: { foreground },
+    sessions: { request },
   },
 }));
 
@@ -199,20 +201,20 @@ describe("continuing incomplete work", () => {
   it("offers a local continuation for the latest incomplete result", async () => {
     render(<TaskActivity task={{ ...task, status: "todo" }} runs={[incomplete("r1")]} />);
     expect(screen.getByText("Needs action")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Continue in Claude" }));
-    await waitFor(() => expect(foreground).toHaveBeenCalledWith("t1"));
-    expect(useTaskStore.getState().refresh).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Continue in CX Code" }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("t1", "t3"));
+    await waitFor(() => expect(useTaskStore.getState().refresh).toHaveBeenCalled());
   });
 
   it("does not reopen stale incomplete work after a newer ready report", () => {
     render(<TaskActivity task={{ ...task, status: "in_review" }} runs={[incomplete("r2", "ready_for_review"), incomplete("r1")]} />);
     expect(screen.getByText("Ready for review")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Continue in Claude" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Continue in CX Code" })).toBeNull();
   });
 
   it.each(["done", "in_progress", "queued"] as const)("does not launch a continuation for a task at %s", (status) => {
     render(<TaskActivity task={{ ...task, status }} runs={[incomplete("r1", "unverified")]} />);
     expect(screen.getByText("Needs verification")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Continue in Claude" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Continue in CX Code" })).toBeNull();
   });
 });

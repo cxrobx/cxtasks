@@ -45,6 +45,15 @@ export interface VaultPalette {
   accentHover: RGB;
 }
 
+/**
+ * What can be painted: the vault's palette, or a named theme's
+ * (`namedThemes.ts`). A named theme leaves the accent out, so the app's green
+ * stays, and may bring status colours of its own.
+ */
+export type ThemePalette = Omit<VaultPalette, "revision" | "accent" | "accentHover"> &
+  Partial<Pick<VaultPalette, "accent" | "accentHover">> &
+  Partial<Record<"success" | "error" | "warning" | "info", RGB>>;
+
 const COLOUR_KEYS = [
   "bgPrimary",
   "bgSidebar",
@@ -116,6 +125,11 @@ export const VAULT_VARS = [
   "--text-faint",
   "--accent",
   "--accent-hover",
+  "--on-accent",
+  "--info",
+  "--success",
+  "--error",
+  "--warning",
   "--selected",
 ] as const;
 
@@ -151,12 +165,12 @@ const BLACK: RGB = [0, 0, 0];
 const WHITE: RGB = [255, 255, 255];
 
 /** The sidebar and pane as they composite over black at slider `t`. */
-export function glassGrounds(p: VaultPalette, t: number, floor: number): RGB[] {
+export function glassGrounds(p: ThemePalette, t: number, floor: number): RGB[] {
   const a = transparencyToAlphas(t, "light", { floor, curve: "lead" });
   return [over(p.bgSidebar, a.sidebar, BLACK), over(p.bgPrimary, a.pane, BLACK)];
 }
 
-function holds(colour: RGB, floors: [number, number][], p: VaultPalette, floor: number): boolean {
+function holds(colour: RGB, floors: [number, number][], p: ThemePalette, floor: number): boolean {
   return floors.every(([t, ratio]) =>
     glassGrounds(p, t, floor).every((ground) => contrast(colour, ground) >= ratio),
   );
@@ -169,7 +183,7 @@ function holds(colour: RGB, floors: [number, number][], p: VaultPalette, floor: 
  * Checked on the ROUNDED colour, since that is what reaches CSS; checking the
  * float could pass at 3.001 and ship 2.998.
  */
-function shade(p: VaultPalette, floors: [number, number][], floor: number): RGB {
+function shade(p: ThemePalette, floors: [number, number][], floor: number): RGB {
   const round = (c: RGB): RGB => [Math.round(c[0]), Math.round(c[1]), Math.round(c[2])];
   let best: RGB = p.ink;
   for (let step = 1; step <= 200; step += 1) {
@@ -185,7 +199,7 @@ function shade(p: VaultPalette, floors: [number, number][], floor: number): RGB 
  * it takes for the vault's INK to hold muted's floors. (If ink holds them, some
  * shade between ink and ground does too; if ink cannot, no shade can.)
  */
-function lightFloor(p: VaultPalette): number {
+function lightFloor(p: ThemePalette): number {
   let floor = PANE_FLOOR.light;
   while (floor < 1 && !holds(p.ink, GLASS_TEXT_FLOORS.muted, p, floor)) {
     floor = Math.min(1, Math.round((floor + 0.01) * 100) / 100);
@@ -206,7 +220,7 @@ export interface VaultTheme {
 }
 
 /** The vault palette as CXTasks' tokens, floor and window colour. */
-export function deriveVaultTheme(p: VaultPalette): VaultTheme {
+export function deriveVaultTheme(p: ThemePalette): VaultTheme {
   const light = p.mode === "light";
   const paneFloor = light ? lightFloor(p) : PANE_FLOOR.dark;
   const [secondary, muted, faint] = light
@@ -240,14 +254,21 @@ export function deriveVaultTheme(p: VaultPalette): VaultTheme {
   // CXTasks FILLS with its accent (primary buttons, the selected segment of a
   // switch, the queue) and puts white text on it; Onyx only ever uses it as
   // text. So the vault's accent is taken only when it can carry white text AND
-  // read on the ground — otherwise the built-in blue stays, which is always
+  // read on the ground — otherwise the built-in green stays, which is always
   // legible.
   const accentFromVault =
-    contrast(WHITE, p.accent) >= 3 && contrast(p.accent, p.bgPrimary) >= 3;
-  if (accentFromVault) {
+    p.accent !== undefined &&
+    contrast(WHITE, p.accent) >= 3 &&
+    contrast(p.accent, p.bgPrimary) >= 3;
+  if (p.accent && accentFromVault) {
     vars["--accent"] = triplet(p.accent);
-    vars["--accent-hover"] = triplet(p.accentHover);
+    vars["--accent-hover"] = triplet(p.accentHover ?? p.accent);
+    vars["--on-accent"] = triplet(WHITE);
   }
+  if (p.success) vars["--success"] = triplet(p.success);
+  if (p.error) vars["--error"] = triplet(p.error);
+  if (p.warning) vars["--warning"] = triplet(p.warning);
+  if (p.info) vars["--info"] = triplet(p.info);
 
   return { mode: p.mode, vars, paneFloor, base: p.bgPrimary, accentFromVault };
 }

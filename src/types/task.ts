@@ -189,31 +189,11 @@ export const EXECUTOR_LABELS: Record<BackgroundExecutor, string> = {
  * Continuation is not on this axis: a second run of an already-worked task
  * reframes itself from the presence of history, with no stored state and no
  * user choice. Only a *review* is chosen.
- */
-/**
+ *
  * `check` is MACHINE-ONLY: it appears on a run row when the runner evaluated
- * an `agent:` tripwire, never on a task, and never in the picker below —
- * `BACKGROUND_INTENTS` is typed against the two a person can arm.
+ * an `agent:` tripwire, never on a task. `review` is armed over MCP.
  */
 export type BackgroundIntent = "work" | "review" | "check";
-export type ArmableIntent = Exclude<BackgroundIntent, "check">;
-
-export const BACKGROUND_INTENTS = [
-  {
-    value: "work",
-    label: "Continue",
-    hint: "Picks up where the last run left off.",
-  },
-  {
-    value: "review",
-    label: "Review",
-    hint: "Audits the last handoff instead of continuing.",
-  },
-] as const satisfies readonly {
-  value: ArmableIntent;
-  label: string;
-  hint: string;
-}[];
 
 /**
  * **Claude's** background model choices. Sonnet is the default — see
@@ -597,16 +577,6 @@ export interface CaptureAssessment {
   too_vague: boolean;
   /** Which engine answered; a Decisions failure that fell back says `jev`. */
   engine: CaptureEngine | null;
-}
-
-export interface ReadinessAssessment {
-  label: "ready" | "needs_context";
-  clear_outcome: number;
-  enough_context: number;
-  unresolved_decision: number;
-  bounded: number;
-  should_block: boolean;
-  note: string;
 }
 
 export interface Comment {
@@ -1060,19 +1030,6 @@ export interface DispatchResult {
   run_id: string;
   repo_path: string;
   scratch_dir: string;
-}
-
-/**
- * Mirrors `commands::dispatch::QueueResult`. Queueing succeeds regardless, but
- * "Queued" with nothing draining the queue looks identical on screen to
- * "Queued, running shortly" — and stays that way forever. These two say which.
- */
-export interface QueueResult {
-  task: Task;
-  runner_installed: boolean;
-  paused: boolean;
-  /** Which agent will pick it up, so the confirmation can name it. */
-  executor: BackgroundExecutor;
 }
 
 export interface RepoSuggestion {

@@ -1,5 +1,5 @@
 /**
- * Below Notes: one launch line, then Activity · Subtasks · Links.
+ * Below Notes: CX Code, then Activity · Subtasks · Links.
  *
  * What can go wrong is what a tab HIDES: a blocker on a tab you didn't pick,
  * a default decided against lists that hadn't loaded yet, and the set-aside
@@ -14,13 +14,12 @@ import type { Task, TaskRelations } from "@/types/task";
 
 vi.mock("@/lib/tauri", () => ({
   api: {
+    hosts: { list: vi.fn(async () => []) },
     dispatch: {
       executorAvailable: vi.fn(async () => null),
-      queueBackground: vi.fn(),
       foreground: vi.fn(),
       prompt: vi.fn(),
     },
-    runner: { runOnce: vi.fn(), install: vi.fn() },
     appearance: { setNative: vi.fn(async () => {}) },
     tripwires: { scripts: vi.fn(async () => []), runtime: vi.fn(async () => ({})) },
   },
@@ -95,6 +94,7 @@ function mount(
     selectedId: TASK.id,
     subtasks,
     runs: [],
+    runsFor: TASK.id,
     repos: [],
     projectRecords: [],
     projectRepos: [],
@@ -128,10 +128,9 @@ describe("a bare task", () => {
     expect(tab(/Activity/)).toHaveAttribute("aria-selected", "true");
   });
 
-  it("offers the launch console as one faint line when there is no workspace", () => {
+  it("says in one line that an agent would get no repo and no instructions", () => {
     mount();
-    expect(screen.getByTitle(/Show the launch console/)).toHaveTextContent("Hand to an agent…");
-    expect(screen.queryByText("Needs repo")).toBeNull();
+    expect(screen.getByTitle(/Show agent setup/)).toHaveTextContent("No repo · No instructions");
   });
 });
 

@@ -1,6 +1,7 @@
 import {
   Archive,
   ArchiveRestore,
+  ArrowUpRight,
   CalendarClock,
   CalendarOff,
   CalendarPlus,
@@ -8,7 +9,6 @@ import {
   Clipboard,
   FolderOpen,
   Flag,
-  Moon,
   RotateCcw,
   Terminal,
   Trash2,
@@ -16,11 +16,12 @@ import {
 import { open as openPath } from "@tauri-apps/plugin-shell";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import * as Menu from "@/components/shared/Menu";
-import { ACCESS_OPTIONS } from "./TaskDetail";
 import { api } from "@/lib/tauri";
-import { backgroundTier, STATUS_LABELS } from "@/lib/format";
+import { isClosed, STATUS_LABELS } from "@/lib/format";
+import { useSessionStore } from "@/stores/sessionStore";
 import { useTaskStore } from "@/stores/taskStore";
-import { EXECUTOR_LABELS, USER_STATUSES, type Task } from "@/types/task";
+import { useUiStore } from "@/stores/uiStore";
+import { USER_STATUSES, type Task } from "@/types/task";
 
 /**
  * Right-click menu for a task row.
@@ -34,7 +35,7 @@ import { EXECUTOR_LABELS, USER_STATUSES, type Task } from "@/types/task";
  * same store action the buttons call, so undo is simply how the store already
  * behaves and there is nothing to keep in step.
  *
- * Order matches the menu it replaces: delegation first (it is the reason to
+ * Starting a session comes first (it is the reason to
  * right-click a row at all), then the three fields worth changing without opening
  * the detail pane, then the destructive tail.
  */
@@ -77,84 +78,25 @@ export default function TaskContextMenu({
   const restore = useTaskStore((s) => s.restore);
   const archive = useTaskStore((s) => s.archive);
   const unarchive = useTaskStore((s) => s.unarchive);
-
-  /**
-   * Set the grant, then queue. In that order and both awaited: the runner reads
-   * the tier off the row, so queueing first would race a run against the
-   * capability it is supposed to be bounded by.
-   *
-   * The flags are written exactly as the launch console writes them — the three
-   * tiers are mutually exclusive, and `backgroundTier` reads `writes` first.
-   */
-  const delegate = async (grant: (typeof ACCESS_OPTIONS)[number]["value"]) => {
-    await patch(task.id, {
-      bg_writes_allowed: grant === "write",
-      bg_shell_allowed: grant === "shell",
-    });
-    const r = await api.dispatch.queueBackground(task.id);
-    // Queued either way — but say so when the queue has no reader. Silence here
-    // is the whole bug: the badge flips to "Queued" and then nothing ever
-    // happens, with nothing on screen to explain why. The native menu had no
-    // return value to inspect and had to be told over an event from Rust; this
-    // route just reads the result, which is why that event no longer exists.
-    if (r.runner_installed && !r.paused) return;
-    const store = useTaskStore.getState();
-    store.setBackgroundIdle({
-      taskId: task.id,
-      installed: r.runner_installed,
-      paused: r.paused,
-    });
-    // Select it, so the notice and its two escape hatches land next to the
-    // thing that was queued.
-    void store.select(task.id);
-  };
+  const sessionTarget = useUiStore((s) => s.sessionTarget);
+  const openSession = useSessionStore((s) => s.open);
 
   // Mirrors `Task::is_dispatchable` — a whitespace-only repo is not a repo.
   const hasRepo = Boolean(task.repo_path && task.repo_path.trim() !== "");
   const trashed = task.deleted_at !== null;
   const archived = task.archived_at !== null;
-  // The agent's short action name. `EXECUTOR_LABELS.claude` is "Claude Code",
-  // which is the product; the verb wants the handoff. Matches DispatchBar.
-  const agent = task.bg_executor === "claude" ? "Claude" : EXECUTOR_LABELS[task.bg_executor];
-  const tier = backgroundTier(task);
-
   return (
     <Menu.Root onOpenChange={(open) => open && onOpen?.()}>
       <Menu.Trigger className={triggerClassName}>{children}</Menu.Trigger>
       <Menu.Content>
-        {/* Always enabled: a task with no repo dispatches at $HOME rather than
-            refusing to (invariant 12 — foreground only). */}
+        {/* One item, not a start and an open: the latest thread if the task
+            has one, else a new one. The task page has the finer choice. */}
         <Menu.Item
-          icon={Terminal}
-          label="Open in Claude"
-          onSelect={() => void api.dispatch.foreground(task.id)}
+          icon={sessionTarget === "t3" ? ArrowUpRight : Terminal}
+          label={sessionTarget === "t3" ? "Open in CX Code" : "Open in Claude"}
+          disabled={trashed || archived || isClosed(task.status)}
+          onSelect={() => void openSession(task.id)}
         />
-        {/* "Delegate to", not "Queue for": `queued` is a status this passes
-            through, not the thing being asked for. A repo stays the visible
-            gate because an unattended agent needs a bounded workspace.
-
-            THE TIER IS A SUBMENU RATHER THAN A DEFAULT, and that is the point
-            of it. Queueing straight from one item would hand an unattended
-            agent whatever grant the task happened to be carrying — a value set
-            days ago in another pane, invisible at the moment it matters. The
-            one gesture that starts an unsupervised run is the one place the
-            grant has to be said out loud, so there is no "just delegate": every
-            path through this item names what the agent may touch. The current
-            grant is ticked, so choosing is confirming rather than re-deciding
-            from nothing. */}
-        <Menu.SubMenu icon={Moon} label={`Delegate to ${agent}`}>
-          <Menu.Label>What {agent} may touch</Menu.Label>
-          {ACCESS_OPTIONS.map((option) => (
-            <Menu.Item
-              key={option.value}
-              icon={option.icon}
-              label={`${option.label} · ${option.short}`}
-              disabled={!hasRepo}
-              checked={tier === option.value}
-              onSelect={() => void delegate(option.value)}
-            />
-          ))}
-        </Menu.SubMenu>
         <Menu.Item
           icon={Clipboard}
           label="Copy Seed Prompt"
@@ -168,7 +110,7 @@ export default function TaskContextMenu({
         <Menu.SubMenu icon={CircleDot} label="Status">
           {/* USER_STATUSES, not TASK_STATUSES: `queued` is the runner's claim
               key, and picking it here would enter the drain queue past every
-              check `queue_background` runs first — "Delegate to" is that door.
+              check `queue_background` runs first.
               A queued task therefore shows no tick, which is accurate. */}
           {USER_STATUSES.map((s) => (
             <Menu.Item

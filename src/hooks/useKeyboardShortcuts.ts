@@ -1,4 +1,5 @@
 import { useEffect, type RefObject } from "react";
+import { focusedTasks } from "@/lib/urgency";
 import { useTaskStore } from "@/stores/taskStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useImagePaste } from "@/hooks/useImagePaste";
@@ -108,7 +109,13 @@ export function useKeyboardShortcuts(
         return;
       }
 
-      const { tasks, selectedId } = store;
+      const { selectedId } = store;
+      // The rows on screen: with the urgency pill pressed that is fewer.
+      const tasks = focusedTasks(
+        store.tasks,
+        store.tripwireByTask,
+        useUiStore.getState().todayFocus
+      );
       const index = tasks.findIndex((t) => t.id === selectedId);
 
       switch (e.key) {

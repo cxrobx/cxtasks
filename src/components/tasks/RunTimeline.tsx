@@ -260,7 +260,7 @@ function PhaseIcon({ phase }: { phase: DisplayPhase }) {
   if (phase === "failed" || phase === "interrupted") {
     return <X size={9} className="text-error" />;
   }
-  return <Circle size={7} className={cn("animate-pulse fill-accent text-accent")} />;
+  return <Circle size={7} className={cn("animate-pulse fill-info text-info")} />;
 }
 
 function phaseLabel(phase: DisplayPhase): string {

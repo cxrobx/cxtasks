@@ -1,5 +1,5 @@
 /**
- * The launch console's rail, as the control surface.
+ * The agent setup rail, as the control surface.
  *
  * These pin the two properties the redesign turns on. **One editor at a time**
  * is what makes the console small — regress it and you are back to the stacked
@@ -8,7 +8,7 @@
  * runner editor must not hide the reason an unattended run would fail, which is
  * the whole point of checking before queue time rather than at it.
  *
- * Driven through the real `TaskDetail` rather than a lifted `ExecutionConsole`,
+ * Driven through the real `TaskDetail` rather than a lifted `AgentSetup`,
  * so the store wiring and the collapse preference are exercised too.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,11 +25,9 @@ vi.mock("@/lib/tauri", () => ({
     hosts: { list: () => Promise.resolve([]) },
     dispatch: {
       executorAvailable: (e: BackgroundExecutor) => executorAvailable(e),
-      queueBackground: vi.fn(),
       foreground: vi.fn(),
       prompt: vi.fn(),
     },
-    runner: { runOnce: vi.fn(), install: vi.fn() },
     appearance: { setNative: vi.fn(async () => {}) },
     tripwires: { scripts: vi.fn(async () => []), runtime: vi.fn(async () => ({})) },
   },
@@ -88,6 +86,7 @@ function mount(
     selectedId: TASK.id,
     subtasks: [],
     runs,
+    runsFor: TASK.id,
     repos: [{ name: "cxtasks", path: "/Users/me/Projects/cxtasks" }],
     projectRecords: [],
     projectRepos: [],
@@ -98,13 +97,11 @@ function mount(
     relations: { blocked_by: [], blocking: [], is_blocked: false },
     patch: vi.fn(async () => {}),
     refresh: vi.fn(async () => {}),
-    backgroundIdle: null,
-    setBackgroundIdle: vi.fn(),
   } as never);
   const result = render(<TaskDetail />);
   // Every task now opens with the console collapsed, so anything exercising
   // the rail has to open it first — through the header, the way a user does.
-  if (expand) fireEvent.click(screen.getByTitle(/Show the launch console/));
+  if (expand) fireEvent.click(screen.getByTitle(/Show agent setup/));
   return result;
 }
 
@@ -196,7 +193,7 @@ describe("leaving an editor with unsaved text", () => {
     fireEvent.change(screen.getByPlaceholderText(/What the agent needs/), {
       target: { value: "start with the failing test" },
     });
-    fireEvent.click(screen.getByTitle(/Collapse the launch console/));
+    fireEvent.click(screen.getByTitle(/Hide agent setup/));
     expect(useTaskStore.getState().patch).toHaveBeenCalledWith("t1", {
       prompt: "start with the failing test",
     });
@@ -214,19 +211,19 @@ describe("leaving an editor with unsaved text", () => {
 });
 
 describe("collapsing the console", () => {
-  it("hides the rail and the launch action, and states the plan instead", () => {
+  it("hides the rail, states the plan instead, and leaves the start buttons", () => {
     mount();
-    fireEvent.click(screen.getByTitle(/Collapse the launch console/));
-    expect(screen.queryByRole("button", { name: /Delegate to Claude/ })).toBeNull();
+    fireEvent.click(screen.getByTitle(/Hide agent setup/));
+    expect(screen.getByRole("button", { name: "Start & open" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Capability/ })).toBeNull();
     // Collapsed still has to say what it is set to, or it is just missing.
-    expect(screen.getByText("cxtasks · Claude · Inspect")).toBeInTheDocument();
+    expect(screen.getByText("cxtasks · No instructions")).toBeInTheDocument();
   });
 
   it("opens collapsed", () => {
     mount({}, { expand: false });
     expect(screen.queryByRole("button", { name: /Capability/ })).toBeNull();
-    expect(screen.getByTitle(/Show the launch console/)).toBeInTheDocument();
+    expect(screen.getByTitle(/Show agent setup/)).toBeInTheDocument();
   });
 
   /**
@@ -246,7 +243,7 @@ describe("collapsing the console", () => {
     });
 
     expect(screen.queryByRole("button", { name: /Capability/ })).toBeNull();
-    expect(screen.getByTitle(/Show the launch console/)).toBeInTheDocument();
+    expect(screen.getByTitle(/Show agent setup/)).toBeInTheDocument();
   });
 
   /**

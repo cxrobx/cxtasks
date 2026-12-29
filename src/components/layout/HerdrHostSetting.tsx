@@ -59,7 +59,7 @@ export function HerdrHostSetting() {
           type="button"
           disabled={busy}
           onClick={() => void save()}
-          className="shrink-0 whitespace-nowrap rounded-md bg-accent px-2.5 py-1 text-[11.5px] font-medium text-white disabled:opacity-50"
+          className="shrink-0 whitespace-nowrap rounded-md bg-accent px-2.5 py-1 text-[11.5px] font-medium text-on-accent disabled:opacity-50"
         >
           {busy ? <Loader2 size={12} className="animate-spin" /> : "Save Herdr host"}
         </button>

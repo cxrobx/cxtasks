@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useRef,
   useState,
@@ -10,12 +11,11 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import {
   Ban,
   CalendarClock,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CircleAlert,
   Flag,
-  GitBranch,
   GripVertical,
   Plus,
   RefreshCw,
@@ -34,9 +34,12 @@ import {
   isDecision,
   isDeferred,
   isOverdue,
-  isMonitor,
   isTripwireArmed,
+  DECISION_TAG,
   describeTripwire,
+  MONITOR_STATES,
+  monitorFinding,
+  monitorState,
   orderTagsByKind,
   tripwireUnchecked,
   PRIORITY_COLORS,
@@ -44,6 +47,7 @@ import {
   STATUS_LABELS,
   statusClass,
 } from "@/lib/format";
+import { focusedTasks } from "@/lib/urgency";
 import { useTaskStore } from "@/stores/taskStore";
 import TaskContextMenu from "./TaskContextMenu";
 import {
@@ -53,6 +57,7 @@ import {
   type GroupBy,
 } from "@/stores/uiStore";
 import { BulkActionBar } from "@/components/tasks/BulkActionBar";
+import { CompleteBox } from "@/components/shared/CompleteBox";
 import { DateField } from "@/components/shared/DateField";
 import { ReferenceChip } from "@/components/shared/ReferenceChip";
 import { TagMark } from "@/components/shared/TagMark";
@@ -107,13 +112,17 @@ interface Group {
 }
 
 export function TaskList() {
-  const tasks = useTaskStore((s) => s.tasks);
+  const allTasks = useTaskStore((s) => s.tasks);
   const selectedId = useTaskStore((s) => s.selectedId);
   const loading = useTaskStore((s) => s.loading);
   const flashIds = useTaskStore((s) => s.flashIds);
   const blockedIds = useTaskStore((s) => s.blockedIds);
   const tagsByTask = useTaskStore((s) => s.tagsByTask);
   const tripwireByTask = useTaskStore((s) => s.tripwireByTask);
+  /** The urgency pill is pressed, so this list is only the rows it counted. */
+  const focus = useUiStore((s) => s.todayFocus);
+  const setTodayFocus = useUiStore((s) => s.setTodayFocus);
+  const tasks = focusedTasks(allTasks, tripwireByTask, focus);
   const complete = useTaskStore((s) => s.complete);
   const reorder = useTaskStore((s) => s.reorder);
   const sections = useTaskStore((s) => s.sections);
@@ -146,7 +155,9 @@ export function TaskList() {
    * the dead group-by segment gets, rather than accepted and quietly ignored.
    */
   const sortKey = useUiStore((s) => s.sort.key);
-  const reorderable = sortKey === "default";
+  // Nor under the urgency filter, where a drop would write positions for the
+  // rows you can see and shuffle them against the ones you can't.
+  const reorderable = sortKey === "default" && focus === null;
   const density = useUiStore((s) => s.density);
   const setGroupBy = useUiStore((s) => s.setGroupBy);
   const hidden = view === "trash" || view === "archive";
@@ -276,7 +287,8 @@ export function TaskList() {
    * used to say — before areas existed, being inside one meant every row shared
    * a project. An area with projects under it is the case that broke that.
    */
-  const mode: GroupBy = hidden
+  // The urgency filter is a short answer to one question, so it isn't carved up.
+  const mode: GroupBy = hidden || focus !== null
     ? "none"
     : groupBy === "project" && activeProject !== null && nested.length === 0
       ? "section"
@@ -522,6 +534,8 @@ export function TaskList() {
 
   useEffect(() => {
     if (revealTick === 0 || !selectedId) return;
+    // A reveal outranks the urgency filter, which may be hiding the row.
+    if (!tasks.some((t) => t.id === selectedId)) setTodayFocus(null);
     const holder = groups.find((g) => g.rows.some((t) => t.id === selectedId));
     if (holder) setCollapsed((c) => c.filter((k) => k !== holder.key));
     setPendingReveal(selectedId);
@@ -614,15 +628,10 @@ export function TaskList() {
           onClick={() => void setView(k)}
           className={cn(
             "rounded-[5px] px-2 py-0.5 transition-colors duration-75",
-            // `bg-accent` + white is the app's active-state pairing everywhere
-            // else, but it is only 3.64:1 — below the 4.5:1 floor — and the
-            // sidebar gets away with it because those rows are 13px. Inside
-            // this header the label inherits 11px, where thin white strokes on
-            // a light blue visibly turn to mud. `accent-hover` is the same hue
-            // two steps darker and measures 5.45:1, and the medium weight
-            // thickens the strokes rather than relying on colour alone.
+            // The accent carries its own text color (`on-accent`), readable at the
+            // 11px this header sets. The medium weight thickens the strokes.
             view === k
-              ? "bg-accent-hover font-medium text-white"
+              ? "bg-accent font-medium text-on-accent"
               : "text-content-secondary hover:bg-content/8 hover:text-content"
           )}
         >
@@ -712,11 +721,8 @@ export function TaskList() {
             onClick={() => setGroupBy(opt.value)}
             className={cn(
               "rounded-[5px] px-2 py-0.5 transition-colors duration-75",
-              // `accent-hover` rather than `accent`, for the same reason the
-              // Archive/Trash segments use it: at 11px the 3.64:1 pairing turns
-              // to mud, and this control inherits that size.
               mode === opt.value
-                ? "bg-accent-hover font-medium text-white"
+                ? "bg-accent font-medium text-on-accent"
                 : "text-content-secondary hover:bg-content/8 hover:text-content",
               dead && "cursor-default opacity-40 hover:bg-transparent hover:text-content-secondary"
             )}
@@ -776,7 +782,7 @@ export function TaskList() {
       <div className="flex h-full flex-col">
         {sectionHeader}
         <div className="flex flex-1 items-center justify-center text-content-faint">
-          Nothing here.
+          {focus ? "No more matches. Click the pill to see the rest of Today." : "Nothing here."}
         </div>
       </div>
     );
@@ -894,7 +900,8 @@ export function TaskList() {
         {sectionHeader}
         <div ref={groupedRef} className="min-h-0 flex-1 overflow-y-auto">
           {visible.map((group) => {
-            const isCollapsed = collapsed.includes(group.key);
+            // The pill counted every match, so none may hide in a shut group.
+            const isCollapsed = focus === null && collapsed.includes(group.key);
             const sectionId = group.sectionId;
             return (
               <div
@@ -1132,7 +1139,8 @@ export function TaskRow({
   const due = formatDue(task.due_at);
   const deferred = isDeferred(task);
   const armed = isTripwireArmed(task);
-  const monitor = isMonitor(task);
+  const monitor = monitorState(task, tripwire);
+  const finding = monitorFinding(task, tripwire);
   // Completing something you've deleted is meaningless, so in the hidden views
   // the trailing action becomes "put it back" instead.
   const restorable = Boolean(onRestore);
@@ -1161,7 +1169,7 @@ export function TaskRow({
         title={
           reorderable
             ? undefined
-            : "Reordering is off while a sort is applied — set Sort back to Default to drag rows."
+            : "Rows can be dragged only in the default sort, with nothing filtered to what's urgent."
         }
         // The ROW is the selection control now — ⌘-click to add one, ⇧-click for
         // a range, plain click for just this one. The modifiers have to be read
@@ -1240,110 +1248,50 @@ export function TaskRow({
         )}
       >
         {/* Priority as a left edge bar: the whole column reads as one scale in a
-            single glance, which a chip buried mid-row cannot do. Redundant with
-            the P chip on purpose — the bar is the scannable form, the chip the
-            one that survives being colour-blind or read aloud. Transparent at P3,
-            so an untriaged list carries no marks at all. */}
-        <span
-          aria-hidden
-          className={cn(
-            "pointer-events-none absolute inset-y-2 left-0 w-[3px] rounded-full",
-            PRIORITY_EDGE[task.priority]
-          )}
-        />
-        {/* The leading SQUARE closes the task — Things 3's convention, and the
-            reason the shape matters rather than being decoration.
-
-            A circle in the leading slot is what Finder, Photos and Mail use for
-            multi-select, so a circle that completed work was reading as "pick a
-            few of these" and quietly closing rows instead. Moving completion out
-            to a hover-only trailing button fixed the misfire and cost the thing
-            a todo list is for: closing a task is THE verb, and it had ended up
-            behind a hover on the far edge of the row.
-
-            A square is a checkbox everywhere on this platform, including in the
-            two todo apps this one is measured against. It reads as "tick when
-            done" without a caption, which frees the whole row for the selection
-            gesture the circle was being mistaken for — ⌘-click and ⇧-click,
-            handled on the row itself below. One shape, one meaning, and neither
-            of them hidden behind a hover. */}
-        <button
-          type="button"
-          role="checkbox"
-          aria-checked={closed}
+            single glance, which a tag in the facts line cannot do. Redundant with
+            that tag on purpose — the bar is the scannable form, the tag the one
+            that survives being colour-blind or read aloud. None at P3, so an
+            untriaged list carries no marks. Inset, because flush with the edge
+            the card's own corners cut it. */}
+        {!closed && (
+          <span
+            aria-hidden
+            className={cn(
+              "cx-row-edge pointer-events-none absolute w-[3px] rounded-full",
+              PRIORITY_EDGE[task.priority]
+            )}
+          />
+        )}
+        <CompleteBox
+          title={task.title}
+          closed={closed}
           disabled={restorable}
-          aria-label={
-            closed ? `Reopen ${task.title}` : `Mark ${task.title} done`
-          }
-          title={
-            restorable
-              ? "Put this back before closing it"
-              : closed
-                ? "Reopen"
-                : "Mark done"
-          }
-          onClick={(e) => {
-            // Never let the row's own click handler see this — it would rewrite
-            // the multi-select set on the way to closing a task, so ticking off
-            // one row of six you had selected would silently drop the other five.
-            e.stopPropagation();
-            if (restorable) return;
-            // Reopen is NOT `onComplete` again. `complete_task` is one-way — it
-            // sets `done` unconditionally — so routing both through it means a
-            // click on a closed recurring task spawns a fresh instance every
-            // time, which looks like the list breeding rows on its own.
-            if (closed) onReopen?.();
-            else onComplete();
-          }}
-          className={cn(
-            "mt-px flex size-[15px] shrink-0 items-center justify-center rounded-[4px] border transition-colors duration-75",
-            restorable && "opacity-40",
-            closed
-              ? "border-success bg-success text-white"
-              : "border-content-muted/60 hover:border-success hover:bg-success/10",
-            restorable && "cursor-default hover:border-content-muted/60 hover:bg-transparent"
-          )}
-        >
-          {closed && <Check size={10} strokeWidth={3} />}
-        </button>
+          onComplete={onComplete}
+          onReopen={onReopen}
+          className="mt-px"
+        />
 
+        {/* The iPhone's row: the title alone on its line, so every title starts
+            at the same place, then one line of facts. */}
         <div className="cx-row-body flex min-w-0 flex-1 flex-col gap-1">
-          <div className="cx-row-titleline flex min-w-0 items-baseline gap-2">
-            {/* The speakable reference, next to the priority chip. Mono and
-                boxed because it's an address, not a status — the border makes it
-                read as a citable token you can say out loud, while staying quiet
-                enough to ignore the rest of the time. Clicking it copies it:
-                an address you can't take with you is half an address. */}
-            {task.short_id !== null && (
-              <ReferenceChip
-                reference={formatShortId(task.short_id)!}
-                className="cx-row-ref rounded border border-border-subtle bg-content/5 px-1 text-[10px] data-[copied]:border-success/50 data-[copied]:bg-success/10"
-              />
+          <div
+            className={cn(
+              "cx-row-title line-clamp-2 min-w-0 break-words font-medium leading-snug",
+              closed ? "text-content-faint line-through" : "text-content"
             )}
-            {/* P0..P2 show; P3 does not. This was `> 0`, which is exactly
-                inverted under invariant 9 — it hid the chip on P0, the "drop
-                everything" priority, and printed one on every untriaged P3. The
-                tell was that `PRIORITY_COLORS[0]` (red) was unreachable dead
-                code: index 0 could never render. */}
-            {task.priority < PRIORITY_LOWEST && (
-              <span
-                className={cn(
-                  "shrink-0 text-[11px] font-semibold tabular-nums",
-                  PRIORITY_COLORS[task.priority]
-                )}
-              >
-                P{task.priority}
-              </span>
-            )}
-            <span
-              className={cn(
-                "truncate",
-                closed ? "text-content-faint line-through" : "text-content"
-              )}
-            >
-              {task.title}
-            </span>
+          >
+            {task.title}
           </div>
+
+          {/* Why a monitor is asking for you, in the check's own words. */}
+          {finding && (
+            <div
+              className="cx-row-evidence line-clamp-2 text-[12px] leading-snug text-content-secondary"
+              data-testid="monitor-finding"
+            >
+              {finding}
+            </div>
+          )}
 
           {task.tripwire_health_warning && (
             <div className="truncate text-[11px] text-warning" data-testid="tripwire-health-warning">
@@ -1373,28 +1321,55 @@ export function TaskRow({
             </div>
           )}
 
-          <div className="cx-row-meta flex items-center gap-2 text-[11px] text-content-faint">
-            <span
-              className={cn(
-                "rounded px-1.5 py-px font-medium",
-                statusClass(task.status)
-              )}
-            >
-              {STATUS_LABELS[task.status]}
-            </span>
-            {task.project && !hideProject && (
-              <span className="cx-row-tags truncate">#{task.project}</span>
+          <div className="cx-row-meta flex min-w-0 items-center gap-2 text-[11px] text-content-faint">
+            {/* The speakable reference. Mono because it's an address, not a
+                status, and a click copies it: an address you can't take with you
+                is half an address. */}
+            {task.short_id !== null && (
+              <ReferenceChip
+                reference={formatShortId(task.short_id)!}
+                className="cx-row-ref rounded text-[11px] text-content-muted"
+              />
             )}
-            {/* Tags read like the project — same `#name` shape, one notch fainter.
-                Two different axes ("where does this live" vs "what kind of thing
-                is this"), so the weight difference is what keeps them from
-                scanning as one list, while the shared `#` keeps both legible as
-                labels. Deliberately after the project: a task has at most one, and
-                tags are unbounded, so this order stops a heavily-tagged row from
-                pushing its project off the line. */}
-            {orderTagsByKind((tags ?? []).map((name) => ({ name }))).map(({ name: tag }) => (
-              <TagMark key={tag} name={tag} className="cx-row-tags shrink-0 text-content-faint/70" />
-            ))}
+            {/* P0..P2 show; P3, the default, does not (invariant 9: P0 is the
+                highest). P0 alone is filled, so it can be spotted in a long list
+                without reading the tags. */}
+            {task.priority < PRIORITY_LOWEST && (
+              <span
+                className={cn(
+                  "shrink-0 font-mono text-[11px] tabular-nums",
+                  PRIORITY_COLORS[task.priority],
+                  task.priority === 0 ? "rounded-full bg-error/18 px-1.5 font-bold" : "font-medium"
+                )}
+              >
+                P{task.priority}
+              </span>
+            )}
+            {/* An open box already says "To do", so only the other states get a
+                pill. */}
+            {task.status !== "todo" && (
+              <span
+                className={cn(
+                  "shrink-0 rounded-[5px] px-1.5 py-px font-medium",
+                  statusClass(task.status)
+                )}
+              >
+                {STATUS_LABELS[task.status]}
+              </span>
+            )}
+            {isDecision(tags) && <TagMark name={DECISION_TAG} className="shrink-0" />}
+            {/* Where it lives, then what kind of thing it is, as one run. The
+                only part that may be cut short, so it takes what is left. */}
+            <span className="cx-row-tags min-w-0 flex-1 truncate text-[11.5px] text-content-muted">
+              {task.project && !hideProject && <span>#{task.project} </span>}
+              {orderTagsByKind((tags ?? []).map((name) => ({ name })))
+                .filter(({ name }) => !isDecision([name]))
+                .map(({ name }) => (
+                  <Fragment key={name}>
+                    <TagMark name={name} className="align-baseline" />{" "}
+                  </Fragment>
+                ))}
+            </span>
             {/* A HOLD, never a status (v27): dependency-blocking is DERIVED from
                 `task_deps`, and a written reason is `blocked_reason`. Both draw
                 the one badge, because on screen they are one fact — "this can't
@@ -1402,7 +1377,7 @@ export function TaskRow({
                 "blocked" from being a dead end, so it is one hover away. */}
             {(blocked || task.blocked_reason) && (
               <span
-                className="flex items-center gap-0.5 rounded bg-error/15 px-1 py-px font-medium text-error"
+                className="flex shrink-0 items-center gap-0.5 rounded bg-error/15 px-1 py-px font-medium text-error"
                 title={task.blocked_reason ?? "Waiting on another task"}
               >
                 <Ban size={9} />
@@ -1417,7 +1392,7 @@ export function TaskRow({
                 spent one means nothing. */}
             {deferred && (
               <span
-                className="flex items-center gap-0.5 rounded bg-warning/15 px-1 py-px font-medium text-warning"
+                className="flex shrink-0 items-center gap-0.5 rounded bg-warning/15 px-1 py-px font-medium text-warning"
                 title="Deferred — hidden from Open and Today until its start date"
               >
                 <CalendarClock size={9} />
@@ -1431,27 +1406,25 @@ export function TaskRow({
                 when a cadenced check has gone three intervals without an
                 attempt: that is the runner-not-running tell, and a badge that
                 looked calm through it would be lying. */}
-            {/* A MONITOR is badged in every state, done included — it is
-                the one thing that tells a standing check from a gate at a
-                glance, and a done monitor is still being checked. */}
+            {/* A MONITOR is badged in every state, done included: it is the one
+                thing that tells a standing check from a gate at a glance. The
+                badge says what it wants, not just what it is. */}
             {monitor ? (
               <span
                 className={cn(
-                  "flex items-center gap-0.5 rounded px-1 py-px font-medium",
-                  tripwireUnchecked(task, tripwire)
-                    ? "bg-error/15 text-error"
-                    : "bg-accent/15 text-accent"
+                  "flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px font-medium",
+                  MONITOR_STATES[monitor].className
                 )}
                 title={describeTripwire(task, tripwire)}
                 data-testid="monitor-badge"
               >
-                <RefreshCw size={9} />
-                monitor
+                {monitor === "watching" ? <RefreshCw size={9} /> : <CircleAlert size={9} />}
+                {MONITOR_STATES[monitor].label}
               </span>
             ) : armed && (
               <span
                 className={cn(
-                  "flex items-center gap-0.5 rounded px-1 py-px font-medium",
+                  "flex shrink-0 items-center gap-0.5 rounded px-1 py-px font-medium",
                   tripwireUnchecked(task, tripwire)
                     ? "bg-error/15 text-error"
                     : "bg-warning/15 text-warning"
@@ -1464,14 +1437,7 @@ export function TaskRow({
               </span>
             )}
             {task.recurrence && (
-              <Repeat size={11} aria-label={`Repeats ${task.recurrence}`} />
-            )}
-            {task.repo_path && (
-              <GitBranch
-                size={11}
-                aria-label="Has execution context"
-                className="text-accent"
-              />
+              <Repeat size={11} className="shrink-0" aria-label={`Repeats ${task.recurrence}`} />
             )}
             {due && !restorable && (
               <span
@@ -1646,7 +1612,8 @@ function DecideLine({
   const [answer, setAnswer] = useState("");
   return (
     <form
-      className="mt-1 flex items-center gap-1.5"
+      // One field with its button inside, as on the phone.
+      className="mt-1 flex items-center gap-1 rounded-lg border border-border bg-input p-0.5 pl-2 focus-within:border-accent"
       onClick={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
       onSubmit={(e) => {
@@ -1663,12 +1630,12 @@ function DecideLine({
         onKeyDown={(e) => e.stopPropagation()}
         placeholder="Your call, one line — Enter closes it and records the reason"
         aria-label={`Decide: ${title}`}
-        className="min-w-0 flex-1 rounded border border-border bg-input px-1.5 py-0.5 text-[11px] placeholder:text-content-faint focus:outline-none"
+        className="cx-bare-input min-w-0 flex-1 bg-transparent text-[11.5px] placeholder:text-content-faint"
       />
       <button
         type="submit"
         disabled={!answer.trim()}
-        className="shrink-0 rounded bg-accent px-2 py-0.5 text-[11px] font-medium text-white hover:bg-accent-hover disabled:cursor-default disabled:opacity-40"
+        className="shrink-0 rounded-md bg-accent px-2 py-0.5 text-[11px] font-medium text-on-accent hover:bg-accent-hover disabled:cursor-default disabled:opacity-40"
       >
         Decide
       </button>

@@ -82,7 +82,7 @@ function ActivityStrip({ strip }: { strip: number[] }) {
           key={i}
           className={cn(
             "w-[3px] rounded-t-[1px]",
-            n > 0 ? "bg-accent/70" : "bg-content/10"
+            n > 0 ? "bg-info/70" : "bg-content/10"
           )}
           style={{ height: n > 0 ? `${Math.max(3, (n / peak) * 14)}px` : "2px" }}
         />

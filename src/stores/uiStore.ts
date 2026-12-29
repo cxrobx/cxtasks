@@ -19,6 +19,10 @@ import {
   type VaultTheme,
 } from "@/lib/vaultLook";
 
+import { namedTheme } from "@/lib/namedThemes";
+import { SESSION_TARGETS, type SessionTarget } from "@/lib/codeThread";
+import type { UrgencyLevel } from "@/lib/urgency";
+
 export { PANE_FLOOR, TRANSPARENCY_DEFAULT, transparencyToAlphas, type Theme };
 
 /**
@@ -147,13 +151,16 @@ const THEME_BASE_RGB: Record<Theme, readonly [number, number, number]> = {
 };
 
 /**
- * The vault palette being worn right now, derived — or `null` for the built-in
- * theme. Module state for the same reason `reduceTransparency` is:
+ * The palette being worn right now — the vault's or a named theme's — derived,
+ * or `null` for a built-in block in `globals.css`. Module state for the same reason `reduceTransparency` is:
  * `applyWindow` and `applyGlass` run on every frame of a slider drag and need
  * the floor and the window colour without re-deriving the palette each time.
  * Only `applyTheme` writes it.
  */
 let activeVault: VaultTheme | null = null;
+
+/** Which named theme each mode wears (`namedThemes.ts`), by id. */
+export type ThemePicks = Record<Theme, string>;
 
 /** The theme actually painted. Written only by `applyTheme`; read by the
  * callers that repaint the window without changing the theme. */
@@ -348,7 +355,7 @@ interface UiState {
    */
   missionControl: boolean;
   /**
-   * The launch console's body, collapsed to its header.
+   * The agent setup, collapsed to its one line.
    *
    * **Per-task, and deliberately NOT remembered.** Opening any task collapses
    * it again (`TaskDetail` resets this on `task.id`); expanding is a decision
@@ -356,9 +363,7 @@ interface UiState {
    * execution context at all, so a console that stayed open followed you across
    * the whole board after one use.
    *
-   * It lives in the store rather than in component state because the header,
-   * the body and `DispatchBar` all read it, and because the reset must key on
-   * `task.id` ALONE — `TaskDetailForm`'s draft-reset effect also fires on
+   * The reset keys on `task.id` ALONE — `TaskDetailForm`'s draft-reset effect also fires on
    * `updated_at`, so sharing it would slam the console shut on every patch,
    * including the ones the runner writes while you are looking at it.
    *
@@ -448,10 +453,18 @@ interface UiState {
    * localStorage is hand-editable and every value ends up in a CSS property.
    */
   vaultLook: VaultPalette | null;
+  /** The named theme Light and Dark each mean. Vault ignores both. */
+  themePicks: ThemePicks;
   /** Where `vaultLook` came from on the latest check. Not persisted. */
   vaultLookSource: VaultLookSource;
   /** 0 = fully opaque, 1 = as translucent as the current theme allows. */
   transparency: number;
+  /** Where "start this task" opens a session. This Mac's choice, like the
+   * phone's own. */
+  sessionTarget: SessionTarget;
+  /** The urgency pill is pressed: Today shows only these. Never stored, and
+   * dropped on leaving Today (`UrgencyPill`). */
+  todayFocus: UrgencyLevel | null;
   /** The settings sheet. Chrome state like the rest of this store. */
   settingsOpen: boolean;
   toggleDetail: () => void;
@@ -468,6 +481,8 @@ interface UiState {
   /** Forget them — the scope goes back to its baseline. */
   forgetViewFilters: (key: string) => void;
   setTheme: (theme: ThemePreference) => void;
+  /** Choose what Light or Dark means, and wear it. */
+  setThemePick: (mode: Theme, id: string) => void;
   /** Record a vault-look check: a palette from Onyx, or `null` for "Onyx did
    * not answer", which keeps the last good palette. */
   setVaultLook: (palette: VaultPalette | null) => void;
@@ -482,6 +497,8 @@ interface UiState {
   expandArea: (id: string) => void;
   toggleTheme: () => void;
   setTransparency: (value: number) => void;
+  setSessionTarget: (target: SessionTarget) => void;
+  setTodayFocus: (level: UrgencyLevel | null) => void;
   setSettingsOpen: (open: boolean) => void;
   setViewOrder: (order: ViewName[]) => void;
 }
@@ -493,8 +510,13 @@ const SHOW_HIDDEN_KEY = "cxtasks.showHidden";
 const MISSION_KEY = "cxtasks.missionControl";
 const GROUP_KEY = "cxtasks.groupBy";
 const THEME_KEY = "cxtasks.theme";
+const THEME_PICK_KEYS: Record<Theme, string> = {
+  light: "cxtasks.lightTheme",
+  dark: "cxtasks.darkTheme",
+};
 const VAULT_LOOK_KEY = "cxtasks.vaultLook";
 const WINDOW_KEY = "cxtasks.transparency";
+const SESSION_TARGET_KEY = "cxtasks.sessionTarget";
 const VIEW_ORDER_KEY = "cxtasks.viewOrder";
 const AREAS_KEY = "cxtasks.collapsedAreas";
 const SORT_KEY = "cxtasks.sortBy";
@@ -760,6 +782,30 @@ export function readTheme(): ThemePreference {
   }
 }
 
+/** The named themes picked for each mode. An id nothing answers to reads as the
+ * mode's built-in theme. */
+export function readThemePicks(): ThemePicks {
+  const read = (mode: Theme) => {
+    let saved: string | null = null;
+    try {
+      saved = localStorage.getItem(THEME_PICK_KEYS[mode]);
+    } catch {
+      // No storage: the built-in theme.
+    }
+    return namedTheme(mode, saved).id;
+  };
+  return { light: read("light"), dark: read("dark") };
+}
+
+function readSessionTarget(): SessionTarget {
+  try {
+    const saved = localStorage.getItem(SESSION_TARGET_KEY);
+    return SESSION_TARGETS.find((t) => t.value === saved)?.value ?? "t3";
+  } catch {
+    return "t3";
+  }
+}
+
 /** The persisted vault palette, validated, or `null`. */
 export function readVaultLook(): VaultPalette | null {
   try {
@@ -846,10 +892,12 @@ export function applyWindow(transparency: number, theme: Theme): void {
  * always. */
 export function applyTheme(
   preference: ThemePreference,
-  vaultLook: VaultPalette | null = readVaultLook()
+  vaultLook: VaultPalette | null = readVaultLook(),
+  picks: ThemePicks = readThemePicks()
 ): void {
-  const palette = preference === "vault" ? vaultLook : null;
   const theme = resolveTheme(preference, vaultLook);
+  const palette =
+    preference === "vault" ? vaultLook : namedTheme(theme, picks[theme]).palette;
   // Palette, `data-theme` and alphas together, before anything paints: the
   // floor and the window colour below both read `activeVault`.
   activeVault = palette ? deriveVaultTheme(palette) : null;
@@ -892,8 +940,11 @@ export const useUiStore = create<UiState>((set, get) => ({
   viewOrder: readViewOrder(),
   theme: readTheme(),
   vaultLook: readVaultLook(),
+  themePicks: readThemePicks(),
   vaultLookSource: readVaultLook() ? "cache" : "none",
   transparency: readTransparency(),
+  sessionTarget: readSessionTarget(),
+  todayFocus: null,
   settingsOpen: false,
 
   toggleDetail() {
@@ -1002,8 +1053,19 @@ export const useUiStore = create<UiState>((set, get) => ({
     } catch {
       // A write failure only costs the preference across restarts.
     }
-    applyTheme(theme, get().vaultLook);
+    applyTheme(theme, get().vaultLook, get().themePicks);
     set({ theme });
+  },
+
+  setThemePick(mode, id) {
+    const picks = { ...get().themePicks, [mode]: namedTheme(mode, id).id };
+    try {
+      localStorage.setItem(THEME_PICK_KEYS[mode], picks[mode]);
+    } catch {
+      // A write failure only costs the preference across restarts.
+    }
+    set({ themePicks: picks });
+    get().setTheme(mode);
   },
 
   setVaultLook(palette) {
@@ -1046,6 +1108,19 @@ export const useUiStore = create<UiState>((set, get) => ({
     // set first would re-render the dialog before the window updates.
     applyWindow(next, paintedTheme);
     set({ transparency: next });
+  },
+
+  setSessionTarget(target) {
+    try {
+      localStorage.setItem(SESSION_TARGET_KEY, target);
+    } catch {
+      // A write failure only costs the preference across restarts.
+    }
+    set({ sessionTarget: target });
+  },
+
+  setTodayFocus(level) {
+    set({ todayFocus: level });
   },
 
   setSettingsOpen(open) {

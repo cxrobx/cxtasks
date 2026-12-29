@@ -68,6 +68,10 @@ interface TaskState {
   tasks: Task[];
   subtasks: Task[];
   runs: TaskRun[];
+  /** The task `runs` belongs to. While a newly opened task loads, `runs` is
+   * still the last one's, and a button built from it would open that task's
+   * thread. */
+  runsFor: string | null;
   projects: ProjectSummary[];
   /**
    * Directory names under ~/Projects — candidates for the WORKSPACE picker.
@@ -169,18 +173,6 @@ interface TaskState {
   /** Transient confirmation after a ⌘Z, so an undo fired from the keyboard with
    * no toast on screen still says something happened. */
   undoNotice: string | null;
-  /** Set when a task was queued but nothing will drain the queue.
-   *
-   * Lives in the store rather than in `DispatchBar` because there are two ways
-   * to queue — the button and the native right-click menu — and only one of
-   * them has a return value to inspect. The menu route emits
-   * `background-idle-warning` instead, and both end up rendering the same
-   * notice from here. */
-  backgroundIdle: { taskId: string; installed: boolean; paused: boolean } | null;
-  setBackgroundIdle: (
-    v: { taskId: string; installed: boolean; paused: boolean } | null
-  ) => void;
-
   loadRepos: () => Promise<void>;
   /** Map a directory to a project. Returns an error message on failure. */
   addProjectRepo: (
@@ -632,6 +624,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   tasks: [],
   subtasks: [],
   runs: [],
+  runsFor: null,
   projects: [],
   projectRecords: [],
   projectRepos: [],
@@ -680,8 +673,6 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   undoStack: [],
   undoToastKey: null,
   undoNotice: null,
-  backgroundIdle: null,
-  setBackgroundIdle: (v) => set({ backgroundIdle: v }),
 
   flash(id) {
     set({ flashIds: [...new Set([...get().flashIds, id])] });
@@ -1354,7 +1345,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       ]);
       // Guard against an out-of-order response overwriting a newer selection.
       if (get().selectedId === id)
-        set({ subtasks, runs, tags, relations, comments, attachments });
+        set({ subtasks, runs, runsFor: id, tags, relations, comments, attachments });
     } catch (e) {
       set({ error: String(e) });
     }

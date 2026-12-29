@@ -5,6 +5,8 @@ import { cn } from "@/lib/utils";
 import { api, type DockMenuSettings } from "@/lib/tauri";
 import { Select } from "@/components/shared/Select";
 import { deriveVaultTheme } from "@/lib/vaultLook";
+import { SESSION_TARGETS } from "@/lib/codeThread";
+import { ThemeSettings } from "@/components/layout/ThemeSettings";
 import {
   DENSITY_OPTIONS,
   ONYX_URL,
@@ -51,6 +53,8 @@ export function SettingsDialog() {
   const vaultLookSource = useUiStore((s) => s.vaultLookSource);
   const density = useUiStore((s) => s.density);
   const setDensity = useUiStore((s) => s.setDensity);
+  const sessionTarget = useUiStore((s) => s.sessionTarget);
+  const setSessionTarget = useUiStore((s) => s.setSessionTarget);
   const [dock, setDock] = useState<DockMenuSettings | null>(null);
   const [dockError, setDockError] = useState("");
   const dockSaveQueue = useRef<Promise<unknown>>(Promise.resolve());
@@ -136,11 +140,8 @@ export function SettingsDialog() {
                   onClick={() => setDensity(o.value)}
                   className={cn(
                     "flex-1 rounded-[5px] px-2 py-1 transition-colors duration-75",
-                    // `accent-hover` rather than `accent`, the same reason the
-                    // group-by segments use it: at 11px the 3.64:1 pairing
-                    // turns to mud.
                     density === o.value
-                      ? "bg-accent-hover font-medium text-white"
+                      ? "bg-accent font-medium text-on-accent"
                       : "text-content-secondary hover:bg-content/8 hover:text-content"
                   )}
                 >
@@ -152,6 +153,40 @@ export function SettingsDialog() {
               Compact puts each task on one line and drops its tags. Badges that
               say a task can’t be worked — blocked, deferred, tripwire — stay at
               every density.
+            </p>
+          </section>
+
+          <section className="mb-4 border-b border-border pb-3.5">
+            <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-content-faint">
+              Start tasks in
+            </h3>
+            <div
+              role="radiogroup"
+              aria-label="Start tasks in"
+              className="flex items-center gap-px rounded-md border border-border-subtle p-px text-[11px]"
+            >
+              {SESSION_TARGETS.map((t) => (
+                <button
+                  key={t.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={sessionTarget === t.value}
+                  onClick={() => setSessionTarget(t.value)}
+                  className={cn(
+                    "flex-1 rounded-[5px] px-2 py-1 transition-colors duration-75",
+                    sessionTarget === t.value
+                      ? "bg-accent font-medium text-on-accent"
+                      : "text-content-secondary hover:bg-content/8 hover:text-content"
+                  )}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <p className="mt-2 text-[11px] leading-snug text-content-faint">
+              {sessionTarget === "t3"
+                ? "Opens a CX Code thread on the machine in the task’s Run on."
+                : "Opens Claude in Herdr, or in Ghostty when Herdr isn’t set up."}
             </p>
           </section>
 
@@ -174,7 +209,7 @@ export function SettingsDialog() {
                   className={cn(
                     "flex flex-1 items-center justify-center gap-1.5 rounded-[5px] px-2 py-1 transition-colors duration-75",
                     theme === value
-                      ? "bg-accent-hover font-medium text-white"
+                      ? "bg-accent font-medium text-on-accent"
                       : "text-content-secondary hover:bg-content/8 hover:text-content"
                   )}
                 >
@@ -183,10 +218,11 @@ export function SettingsDialog() {
                 </button>
               ))}
             </div>
+            <ThemeSettings />
             <p className="mt-2 text-[11px] leading-snug text-content-faint">{vaultStatus}</p>
             {theme === "vault" && vault && !vault.accentFromVault && (
               <p className="mt-1 text-[11px] leading-snug text-content-faint">
-                The vault’s accent can’t carry white text, so buttons keep the blue.
+                The vault’s accent can’t carry white text, so buttons keep the green.
               </p>
             )}
             {theme === "vault" && vaultCapped && (

@@ -51,7 +51,7 @@ export function JevSettingsPanel() {
     }
   };
 
-  const toggle = (field: keyof Pick<JevSettings, "capture" | "readiness" | "review" | "recall">, label: string) => (
+  const toggle = (field: keyof Pick<JevSettings, "capture" | "review" | "recall">, label: string) => (
     <label className="flex items-center justify-between gap-3 py-1 text-[11.5px] text-content-secondary">
       <span>{label}</span>
       <input
@@ -79,7 +79,6 @@ export function JevSettingsPanel() {
       </p>
       <div className="grid grid-cols-2 gap-x-4">
         {toggle("capture", "Capture suggestions")}
-        {toggle("readiness", "Pre-dispatch check")}
         {toggle("review", "Post-run review")}
         {toggle("recall", "Search reranking")}
       </div>
@@ -130,7 +129,7 @@ export function JevSettingsPanel() {
           type="button"
           disabled={busy}
           onClick={() => void save()}
-          className="rounded-md bg-accent px-2.5 py-1 text-[11.5px] font-medium text-white disabled:opacity-50"
+          className="rounded-md bg-accent px-2.5 py-1 text-[11.5px] font-medium text-on-accent disabled:opacity-50"
         >
           {busy ? <Loader2 size={12} className="animate-spin" /> : "Save Jev settings"}
         </button>

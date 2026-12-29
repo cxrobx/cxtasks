@@ -1,8 +1,6 @@
 /**
  * The rendered right-click menu (gotcha #9).
  *
- * Two things here are pinning real bugs rather than describing the component.
- *
  * 1. **The menu has to OPEN.** The row lives inside Radix's trigger, so the
  *    `stopPropagation()` the native version needed in the row's own
  *    `onContextMenu` — to keep the event off ancestors — stops the event
@@ -10,11 +8,9 @@
  *    invisible in a type check and invisible in a diff; it only shows up when
  *    something actually dispatches a `contextmenu`.
  *
- * 2. **Delegating must NOT be able to skip the grant.** The whole point of the
- *    tier submenu is that queueing an unattended agent cannot inherit whatever
- *    capability the row happened to be carrying. So the test asserts the flags
- *    are written BEFORE the queue call, in that order — a race there would run
- *    an agent against a capability that had not landed yet.
+ * 2. **Its one session item returns before it starts.** A task that already has
+ *    a CX Code thread opens that thread; starting a second one is the task
+ *    page's job, where the menu says so.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -23,18 +19,18 @@ import TaskContextMenu from "@/components/tasks/TaskContextMenu";
 import { useTaskStore } from "@/stores/taskStore";
 import type { Task } from "@/types/task";
 
-const calls: string[] = [];
+const list = vi.hoisted(() => vi.fn());
+const request = vi.hoisted(() => vi.fn(async () => Promise.reject(new Error("not in this test"))));
+const openThread = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("@/lib/tauri", () => ({
   api: {
     dispatch: {
       foreground: vi.fn(async () => ({ repo_path: "/tmp" })),
       prompt: vi.fn(async () => "seed"),
-      queueBackground: vi.fn(async () => {
-        calls.push("queue");
-        return { runner_installed: true, paused: false, executor: "claude", task: {} };
-      }),
     },
+    runs: { list },
+    sessions: { request, openThread },
   },
 }));
 
@@ -93,18 +89,7 @@ function openMenu(task = fixture()) {
   fireEvent.contextMenu(screen.getByTestId("row"));
 }
 
-/** Radix opens a submenu on pointer or keyboard, never a plain click, and this
- *  project has no `user-event`. ArrowRight on the focused trigger is both the
- *  deterministic route in jsdom and the one a keyboard user actually takes. */
-async function openGrantSubmenu() {
-  const trigger = await screen.findByText("Delegate to Claude");
-  const item = trigger.closest("[role='menuitem']") as HTMLElement;
-  item.focus();
-  fireEvent.keyDown(item, { key: "ArrowRight" });
-}
-
 afterEach(() => {
-  calls.length = 0;
   vi.clearAllMocks();
 });
 
@@ -114,53 +99,23 @@ describe("the rendered right-click menu", () => {
     // If the row ever regains a `stopPropagation()` in its own handler, this is
     // the assertion that fails, and it fails loudly rather than silently
     // shipping a menu nobody can open.
-    expect(await screen.findByText("Open in Claude")).toBeTruthy();
+    expect(await screen.findByText("Open in CX Code")).toBeTruthy();
   });
 
-  it("offers no way to delegate without naming the grant", async () => {
+  it("opens the thread a task already has, and starts one only when there is none", async () => {
+    useTaskStore.setState({ refresh: vi.fn(async () => {}), selectedId: null } as never);
+    list.mockResolvedValueOnce([
+      { id: "r1", task_id: "t1", session_id: "t3:env/thread", status: "dispatched" },
+    ]);
     openMenu();
-    await screen.findByText("Open in Claude");
-    // The top level offers the SUBMENU, never a bare "delegate and go".
-    expect(screen.queryByText("Delegate to Claude")).toBeTruthy();
-    expect(calls).toEqual([]);
-  });
+    fireEvent.click(await screen.findByText("Open in CX Code"));
+    await waitFor(() => expect(openThread).toHaveBeenCalledWith("t3:env/thread"));
+    expect(request).not.toHaveBeenCalled();
 
-  it("writes the capability BEFORE queueing, not after", async () => {
-    const patch = vi.fn(async () => {
-      calls.push("patch");
-    });
-    useTaskStore.setState({ patch } as never);
-
-    openMenu();
-    await openGrantSubmenu();
-    fireEvent.click(await screen.findByText("Build · Edit files"));
-
-    await waitFor(() => expect(calls).toEqual(["patch", "queue"]));
-    // `write` is the tier, and the three are mutually exclusive — `shell` false
-    // is as load-bearing as `writes` true, since `backgroundTier` reads writes
-    // first and a stale shell flag would describe a grant nobody chose.
-    expect(patch).toHaveBeenCalledWith("t1", {
-      bg_writes_allowed: true,
-      bg_shell_allowed: false,
-    });
-  });
-
-  it("ticks the grant the task already carries, so choosing is confirming", async () => {
-    openMenu(fixture({ bg_shell_allowed: true }));
-    await openGrantSubmenu();
-
-    const row = (await screen.findByText("Run · Shell")).closest(
-      "[role='menuitem']"
-    ) as HTMLElement;
-    // The tick, specifically — asserting the item merely EXISTS would pass
-    // against a menu that never marks the current grant, which is the whole
-    // affordance turning "choose a capability" into "confirm this one".
-    expect(row.querySelector(".lucide-check")).toBeTruthy();
-
-    const other = (await screen.findByText("Inspect · Read only")).closest(
-      "[role='menuitem']"
-    ) as HTMLElement;
-    expect(other.querySelector(".lucide-check")).toBeNull();
+    list.mockResolvedValueOnce([]);
+    fireEvent.contextMenu(screen.getByTestId("row"));
+    fireEvent.click(await screen.findByText("Open in CX Code"));
+    await waitFor(() => expect(request).toHaveBeenCalledWith("t1", "t3"));
   });
 
   it("sets any human status from the Status submenu, and Done goes through complete", async () => {

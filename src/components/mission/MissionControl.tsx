@@ -144,7 +144,7 @@ export function MissionControl() {
           label="Running"
           value={running.length}
           icon={CircleDot}
-          tone={running.length > 0 ? "text-accent" : undefined}
+          tone={running.length > 0 ? "text-info" : undefined}
           live={running.length > 0}
         />
         <Tile
@@ -269,7 +269,7 @@ function BudgetMeter({ budget }: { budget: BudgetStatus }) {
           <div
             className={cn(
               "h-full rounded-full transition-all duration-500",
-              pct > 85 ? "bg-warning" : "bg-accent"
+              pct > 85 ? "bg-warning" : "bg-info"
             )}
             style={{ width: `${pct}%` }}
           />
@@ -324,7 +324,7 @@ function RunCard({
         // changed nothing on screen reads as a dead control.
         selected ? "bg-accent/12" : "bg-surface hover:bg-elevated",
         live
-          ? "border-accent/30"
+          ? "border-info/30"
           : run.status === "ready_for_review" || run.status === "succeeded"
             ? "border-border-subtle"
             : run.status === "needs_action" || run.status === "unverified"
@@ -336,10 +336,10 @@ function RunCard({
         {live ? (
           <>
             <span className="relative flex size-1.5">
-              <span className="absolute inline-flex size-full animate-ping rounded-full bg-accent opacity-60" />
-              <span className="relative inline-flex size-1.5 rounded-full bg-accent" />
+              <span className="absolute inline-flex size-full animate-ping rounded-full bg-info opacity-60" />
+              <span className="relative inline-flex size-1.5 rounded-full bg-info" />
             </span>
-            <span className="font-medium text-accent">
+            <span className="font-medium text-info">
               Running · {formatAge(run.started_at)}
             </span>
           </>
@@ -408,7 +408,7 @@ function RunCard({
                 ? "bg-error"
                 : run.latest_event_phase === "succeeded"
                   ? "bg-success"
-                  : "animate-pulse bg-accent"
+                  : "animate-pulse bg-info"
             )}
           />
           <span className="truncate">{run.latest_event_summary}</span>

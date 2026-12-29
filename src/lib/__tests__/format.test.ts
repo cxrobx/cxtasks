@@ -10,8 +10,6 @@ import {
   repoName,
   shortenPath,
   modelLabel,
-  lastHandoffRun,
-  otherExecutor,
   TIER_HINTS,
   TIER_LABELS,
 } from "@/lib/format";
@@ -20,7 +18,7 @@ import {
   isoToLocalInput,
   localInputToIso,
 } from "@/components/shared/DateField";
-import type { Task, TaskRun } from "@/types/task";
+import type { Task } from "@/types/task";
 
 const baseTask: Task = {
   id: "t",
@@ -351,67 +349,5 @@ describe("modelLabel", () => {
   it("returns null for an unknown Claude model", () => {
     expect(modelLabel(null)).toBeNull();
     expect(modelLabel(null, "claude")).toBeNull();
-  });
-});
-
-/**
- * The UI's half of `dispatch::reviewable_run`. If the two disagree the control
- * offers a review the backend refuses, or hides one it would have accepted.
- */
-describe("lastHandoffRun", () => {
-  function run(overrides: Partial<TaskRun> = {}): TaskRun {
-    return {
-      id: "r",
-      task_id: "t1",
-      mode: "background",
-      status: "succeeded",
-      started_at: "2026-08-01 10:00:00",
-      finished_at: "2026-08-01 10:04:00",
-      session_id: null,
-      exit_code: 0,
-      result_text: "a handoff",
-      output_tokens: null,
-      scratch_dir: null,
-      input_tokens: null,
-      cache_read_tokens: null,
-      cache_write_tokens: null,
-      model: null,
-      executor: "claude",
-      intent: "work",
-      ...overrides,
-    };
-  }
-
-  it("skips runs that are unfinished or left nothing", () => {
-    expect(lastHandoffRun([])).toBeNull();
-    expect(lastHandoffRun([run({ finished_at: null, result_text: null })])).toBeNull();
-    expect(lastHandoffRun([run({ result_text: null })])).toBeNull();
-    expect(lastHandoffRun([run({ result_text: "   " })])).toBeNull();
-  });
-
-  // A timed-out run's partial handoff is genuinely reviewable — and often the
-  // one most worth a second pair of eyes. Filtering to `succeeded` here would
-  // refuse it while the backend accepts it.
-  it("accepts a partial handoff from a run that did not succeed", () => {
-    expect(lastHandoffRun([run({ status: "timeout", result_text: "got halfway" })])?.id).toBe("r");
-  });
-
-  /**
-   * The list arrives newest-first from SQL. This fixture's `started_at` values
-   * are deliberately ASCENDING while the array order is authoritative, so a
-   * well-meaning `[...runs].sort()` fails here — the same mistake invariant 18
-   * records as having already shipped once on the Rust side.
-   */
-  it("trusts the list's newest-first order rather than re-sorting it", () => {
-    const newest = run({ id: "newest", started_at: "2026-08-01 09:00:00" });
-    const older = run({ id: "older", started_at: "2026-08-01 11:00:00" });
-    expect(lastHandoffRun([newest, older])?.id).toBe("newest");
-  });
-});
-
-describe("otherExecutor", () => {
-  it("is what a review preselects — never the agent that wrote the handoff", () => {
-    expect(otherExecutor("claude")).toBe("codex");
-    expect(otherExecutor("codex")).toBe("claude");
   });
 });

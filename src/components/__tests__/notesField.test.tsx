@@ -145,8 +145,8 @@ describe("the Notes field", () => {
 
   /**
    * The floor is not the target: inside a scrolling pane a long note opens
-   * down to the pane's visible bottom, less the room kept for the line under
-   * it. jsdom lays nothing out, so the two rects are stubbed — the pane's
+   * down to the pane's visible bottom, less the room kept for the CX
+   * Code buttons under it. jsdom lays nothing out, so the two rects are stubbed — the pane's
    * bottom at 900, the box's top at 200.
    */
   it("opens a long note down to the bottom of the scrolling pane", () => {
@@ -165,7 +165,7 @@ describe("the Notes field", () => {
     rect.mockRestore();
 
     const box = container.querySelector(".cx-notes") as HTMLElement;
-    expect(box.style.height).toBe(`${900 - 200 - 48}px`);
+    expect(box.style.height).toBe(`${900 - 200 - 215}px`);
   });
 
   it("never opens a long note below the floor, however little pane is left", () => {

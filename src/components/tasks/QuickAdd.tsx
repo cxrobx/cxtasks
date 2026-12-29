@@ -156,7 +156,7 @@ export const QuickAdd = forwardRef<HTMLTextAreaElement>(function QuickAdd(_props
         <button
           type="submit"
           disabled={!value.trim() || busy}
-          className="shrink-0 rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition-colors hover:bg-accent-hover disabled:cursor-default disabled:opacity-40"
+          className="shrink-0 rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-on-accent transition-colors hover:bg-accent-hover disabled:cursor-default disabled:opacity-40"
         >
           {busy ? "Creating…" : "Create task"}
         </button>

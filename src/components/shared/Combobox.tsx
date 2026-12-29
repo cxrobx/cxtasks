@@ -183,7 +183,7 @@ export const Combobox = forwardRef<HTMLInputElement, ComboboxProps>(function Com
                   className={cn(
                     "relative flex cursor-default select-none items-center rounded-[5px]",
                     "py-[3px] pl-6 pr-3 text-content outline-none",
-                    "data-[highlighted]:bg-accent data-[highlighted]:text-white"
+                    "data-[highlighted]:bg-accent data-[highlighted]:text-on-accent"
                   )}
                 >
                   {selected && (

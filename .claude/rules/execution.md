@@ -514,9 +514,8 @@ independent certification of correctness.
     review that died at spawn would consume the arming and send the user back to
     re-queue a review they never got.
 
-    **Foreground honours intent too.** The Review control sits next to *both*
-    "Delegate to X" and "Open in Claude", so one honouring it and the other
-    silently ignoring it is the half-wired divergence gotcha #18 is about. The
+    **Foreground honours intent too**, so a task armed for review means the same
+    thing however it is opened (gotcha #18's half-wired divergence). The
     foreground review tail asks for the verdict via `comment_task` and says
     **not** to call `complete_task` — closing the task would claim work finished
     that nobody has done.
@@ -610,12 +609,9 @@ paused }` and the UI says which case it's in, with two ways out: **Run it now**
 clicking a per-task menu item shouldn't quietly also decide to run unattended
 agents at every login from now on. Doing *nothing*, though, was the worst of the
 three.
-**The native menu is a separate path and needs its own wiring** — it has no
-return value for the caller to read, so `lib.rs`'s `dispatch_bg` arm emits
-`background-idle-warning`, `useMcpActivity` listens, and both routes render the
-same notice from `taskStore.backgroundIdle`. Fixing only the button leaves the
-right-click route silently dead-ending, which is the route this was reported
-from.
+**Nothing in the Mac app queues any more** (2026-12-29; the CX Code buttons
+replaced Delegate). `QueueResult` still has to say it for the callers left: the
+MCP, the HTTP server and Quick Ask's handoff.
 
 ### 19. `codex` on PATH is a **node script**, and the runner's PATH can't find node
 **Symptom:** every Codex background run fails instantly with

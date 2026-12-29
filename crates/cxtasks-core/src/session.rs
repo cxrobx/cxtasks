@@ -510,6 +510,23 @@ pub(crate) fn is_safe_t3_segment(value: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
 }
 
+/// The links that open a session's CX Code thread on a Mac, best first: the
+/// desktop app's own scheme, then the hosted page. `None` for a Herdr session,
+/// a request nobody has opened yet, or a ref with no environment in it.
+///
+/// The phone's scheme is `cxcode://` (`SessionLink` in the iOS app); no Mac app
+/// claims that one. The ref syncs between machines and ends up in `open(1)`, so
+/// both halves are checked here rather than by the caller.
+pub fn t3_thread_links(session_ref: &str) -> Option<[String; 2]> {
+    let (env, thread) = session_ref.strip_prefix("t3:")?.split_once('/')?;
+    (is_safe_t3_segment(env) && is_safe_t3_segment(thread)).then(|| {
+        [
+            format!("t3code://threads/{env}/{thread}"),
+            format!("https://app.t3.codes/threads/{env}/{thread}"),
+        ]
+    })
+}
+
 fn t3_environment_id_in(home: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(home.join("userdata/environment-id")).ok()?;
     let env = raw.trim();
@@ -1161,6 +1178,18 @@ mod tests {
         let b = request(&c, &t.id, SessionTarget::Herdr).unwrap();
         assert_eq!(a.run.id, b.run.id);
         assert!(b.message.contains("CX Code"), "says what will actually open: {}", b.message);
+    }
+
+    /// The ref came over sync, and what this returns is handed to `open`.
+    #[test]
+    fn a_thread_link_is_built_only_from_a_whole_and_plain_ref() {
+        let links = t3_thread_links("t3:env-1/mcp:thread-2").unwrap();
+        assert_eq!(links[0], "t3code://threads/env-1/mcp:thread-2");
+        assert_eq!(links[1], "https://app.t3.codes/threads/env-1/mcp:thread-2");
+        for bad in ["", "t3", "t3:thread-only", "t3:env/", "t3:/thread", "t3:env/a/b",
+                    "t3:env/a?x=1", "t3:env/../a", "t3:env/a b", "/tmp/scratch"] {
+            assert!(t3_thread_links(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]
