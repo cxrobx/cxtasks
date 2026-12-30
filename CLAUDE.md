@@ -60,7 +60,6 @@ target/release/cxtasks-runner --once       # Drain one batch for real, then exit
 target/release/cxtasks-runner --health     # One line and an exit code
 target/release/cxtasks-runner --sync-now   # Reconcile once (or scripts/sync-control.sh now)
 target/release/cxtasks-runner --prose-audit  # A week of agent prose; exit 0 = tripped
-target/release/cxtasks-runner --tag-audit    # Near-duplicate or misplaced tags; exit 0 = tripped
 
 # The server, on a THROWAWAY database, never the live one. It refuses to start
 # without TZ, which decides what "today" means.

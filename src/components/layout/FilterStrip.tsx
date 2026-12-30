@@ -31,7 +31,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
-import { STATUS_LABELS, tagLabel } from "@/lib/format";
+import { STATUS_LABELS, offeredTags, tagLabel } from "@/lib/format";
 import { useTaskStore } from "@/stores/taskStore";
 import { useUiStore } from "@/stores/uiStore";
 import { baselineFor, lockedChips, sameFilters, scopeKey } from "@/lib/viewScopes";
@@ -75,7 +75,7 @@ const WAITING_KINDS: { value: WaitingKind; label: string }[] = [
 ];
 
 const FACET_LABELS: Record<FilterFacet, string> = {
-  tag: "Tag",
+  tag: "Tag or person",
   project: "Project",
   status: "Status",
   priority: "Priority",
@@ -448,7 +448,7 @@ export function FilterStrip() {
               />
               {pane === "tag" && (
                 <ValueList
-                  values={allTags.map((t) => ({ value: t.name, label: tagLabel(t.name) }))}
+                  values={offeredTags(allTags).map((t) => ({ value: t.name, label: tagLabel(t.name) }))}
                   isActive={(v) => active({ facet: "tag", op, value: v })}
                   onToggle={(v) => toggle({ facet: "tag", op, value: v })}
                   empty="No tags yet"

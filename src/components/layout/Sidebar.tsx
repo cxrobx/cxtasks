@@ -10,6 +10,7 @@ import {
   FolderGit2,
   FolderInput,
   Eye,
+  EyeOff,
   Hourglass,
   Layers,
   Inbox,
@@ -51,7 +52,7 @@ import { orderViews, useUiStore } from "@/stores/uiStore";
 import type { Project, ViewName } from "@/types/task";
 import { hueFor, hueStyle, type Hue } from "@/lib/hues";
 import { NodeIcon } from "@/lib/nodeIcons";
-import { DECISION_TAG, orderTagsByKind, tagKind } from "@/lib/format";
+import { DECISION_TAG, offeredTags, tagKind } from "@/lib/format";
 
 /**
  * The sidebar's default glyph per tag KIND, so a person and the two system
@@ -215,6 +216,7 @@ export function Sidebar() {
   const selectOnlyTag = useTaskStore((s) => s.selectOnlyTag);
   const renameTag = useTaskStore((s) => s.renameTag);
   const deleteTag = useTaskStore((s) => s.deleteTag);
+  const setTagListed = useTaskStore((s) => s.setTagListed);
   const tagsCollapsed = useUiStore((s) => s.tagsCollapsed);
   const toggleTags = useUiStore((s) => s.toggleTags);
   const ask = useUiStore((s) => s.ask);
@@ -234,24 +236,18 @@ export function Sidebar() {
   const [iconFor, setIconFor] = useState<IconTarget | null>(null);
 
   /**
-   * Tags worth showing: the ones with open work, plus any that are currently
-   * filtering regardless of count.
-   *
-   * A tag nothing carries at all no longer exists — the backend collects it
-   * (`db::tags::gc`), so nothing here has to hide those. What this drops is the
-   * narrower case GC deliberately leaves alone: a tag whose tasks are all done
-   * or archived. It is still real and still on those tasks, it just isn't open
-   * work, and the sidebar is a filter over open work. It comes back by itself
-   * the moment a task carrying it reopens.
-   *
-   * The `activeTags` exception is what stops this stranding you: filter by a
-   * tag, close the last open task carrying it, and without that clause the row
-   * vanishes mid-filter — leaving the board narrowed by something you can no
-   * longer see or click off.
+   * Labels are a short list the user keeps, so all of them show, even at zero.
+   * People show while they have open work. `activeTags` keeps a row that is
+   * filtering on screen, or closing its last task would leave the board
+   * narrowed by something you can't click off. System marks (`decision`,
+   * `agent-filed`) are in the filter strip, not here.
    */
-  const visibleTags = orderTagsByKind(
-    allTags.filter((t) => t.open_count > 0 || activeTags.includes(t.name))
-  );
+  const shownTags = offeredTags(allTags, activeTags);
+  const labelRows = shownTags.filter((t) => tagKind(t.name) === "label");
+  const peopleRows = shownTags.filter((t) => tagKind(t.name) === "person");
+  /** The "add a label" field, or null when closed. */
+  const [newLabel, setNewLabel] = useState<string | null>(null);
+  const [labelError, setLabelError] = useState<string | null>(null);
 
   /**
    * The view rows, in the user's order.
@@ -1205,59 +1201,97 @@ export function Sidebar() {
         )}
       </div>
 
-        {visibleTags.length > 0 && (
           <div className="flex flex-col gap-px">
-            {/* Tags can grow as agents file them. Keep their section toggle
-                independent of Areas so each can be put away on its own. */}
-            <button
-              type="button"
-              onClick={toggleTags}
-              aria-expanded={!tagsCollapsed}
-              title={tagsCollapsed ? "Show tags" : "Hide tags"}
-              className={cn(
-                "group flex w-full items-center gap-1 rounded-md px-2 pb-1 pt-px text-left",
-                "text-[11px] font-semibold uppercase tracking-wider text-content-faint",
-                "transition-colors duration-75 hover:text-content-secondary"
-              )}
-            >
-              {tagsCollapsed ? (
-                <ChevronRight size={11} className="shrink-0" />
-              ) : (
-                <ChevronDown size={11} className="shrink-0" />
-              )}
-              <span>Tags</span>
-              {/* Collapsed, the count is the only thing left saying how many
-                  there are — and it is also what tells you a filter is still
-                  on when the row applying it is hidden. */}
-              {tagsCollapsed && (
-                <span className="ml-auto tabular-nums font-normal normal-case tracking-normal">
-                  {activeTags.length > 0
-                    ? `${activeTags.length} filtering`
-                    : visibleTags.length}
-                </span>
-              )}
-            </button>
-            {/* Tags scroll INSIDE their own box rather than lengthening the
-                sidebar's. The list is unbounded — it grows with every tag ever
-                used — so without this it pushes Projects, and the budget panel
-                below it, off the bottom of a short window, and the only way to
-                reach either is to scroll past every tag. A nested scroller
-                costs the outer one nothing here because the sidebar's own
-                scroll is still what moves Views and Projects.
-                `overscroll-contain` stops hitting the end of the tag list from
-                handing the wheel to the sidebar and jumping the whole column. */}
+            <div className="flex items-center">
+              <button
+                type="button"
+                onClick={toggleTags}
+                aria-expanded={!tagsCollapsed}
+                title={tagsCollapsed ? "Show tags" : "Hide tags"}
+                className={cn(
+                  "group flex min-w-0 flex-1 items-center gap-1 rounded-md px-2 pb-1 pt-px text-left",
+                  "text-[11px] font-semibold uppercase tracking-wider text-content-faint",
+                  "transition-colors duration-75 hover:text-content-secondary"
+                )}
+              >
+                {tagsCollapsed ? (
+                  <ChevronRight size={11} className="shrink-0" />
+                ) : (
+                  <ChevronDown size={11} className="shrink-0" />
+                )}
+                <span>Tags</span>
+                {/* Collapsed, this is what tells you a filter is still on when
+                    the row applying it is hidden. */}
+                {tagsCollapsed && (
+                  <span className="ml-auto tabular-nums font-normal normal-case tracking-normal">
+                    {activeTags.length > 0 ? `${activeTags.length} filtering` : labelRows.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="New tag"
+                title="Add a tag to your list. Agents can only use the tags listed here."
+                onClick={() => {
+                  if (tagsCollapsed) toggleTags();
+                  setNewLabel("");
+                  setLabelError(null);
+                }}
+                className="mr-2 rounded p-0.5 text-content-faint hover:bg-content/10 hover:text-content"
+              >
+                <Plus size={12} />
+              </button>
+            </div>
+            {newLabel !== null && !tagsCollapsed && (
+              <div className="px-2 py-[3px]">
+                <input
+                  autoFocus
+                  value={newLabel}
+                  placeholder="Tag name…"
+                  aria-label="New tag name"
+                  onChange={(e) => setNewLabel(e.target.value)}
+                  onBlur={() => {
+                    if (!newLabel.trim()) setNewLabel(null);
+                  }}
+                  onKeyDown={async (e) => {
+                    if (e.key === "Escape") {
+                      setNewLabel(null);
+                      setLabelError(null);
+                    } else if (e.key === "Enter" && newLabel.trim()) {
+                      const err = await setTagListed(newLabel, true);
+                      setLabelError(err);
+                      if (!err) setNewLabel(null);
+                    }
+                  }}
+                  className="w-full rounded border border-border bg-input px-1.5 py-1 text-[12px]"
+                />
+                {labelError && <p className="pt-1 text-[10px] text-error">{labelError}</p>}
+              </div>
+            )}
+            {/* Scrolls inside its own box, so a long list of people can't push
+                the budget panel off a short window. */}
             <ul
               className={cn(
                 "max-h-56 flex-col gap-px overflow-y-auto overscroll-contain",
                 tagsCollapsed ? "hidden" : "flex"
               )}
             >
-              {visibleTags.map((t) => {
+              {[...labelRows, ...peopleRows].map((t) => {
                 const on = activeTags.includes(t.name);
                 const editingThis =
                   renaming?.kind === "tag" && renaming.original === t.name;
+                const person = tagKind(t.name) === "person";
                 return (
-                  <li key={t.id}>
+                  <Fragment key={t.id}>
+                  {t === peopleRows[0] && (
+                    <li
+                      aria-hidden
+                      className="px-2 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wider text-content-faint"
+                    >
+                      People
+                    </li>
+                  )}
+                  <li>
                     {editingThis ? (
                       renameField
                     ) : (
@@ -1270,6 +1304,13 @@ export function Sidebar() {
                             onSelect: () => setIconFor({ kind: "tag", name: t.name, icon: t.icon, color: t.color }),
                           },
                           { separator: true },
+                          ...(person
+                            ? []
+                            : [{
+                                label: "Take Off the List",
+                                icon: EyeOff,
+                                onSelect: () => void setTagListed(t.name, false),
+                              }]),
                           { label: "Delete Tag…", icon: Trash2, danger: true, onSelect: () => void confirmDeleteTag(t.name) },
                         ]}
                       >
@@ -1313,6 +1354,7 @@ export function Sidebar() {
                       </ListMenu>
                     )}
                   </li>
+                  </Fragment>
                 );
               })}
             </ul>
@@ -1322,7 +1364,6 @@ export function Sidebar() {
               </p>
             )}
           </div>
-        )}
       </div>
 
       <BudgetPanel />

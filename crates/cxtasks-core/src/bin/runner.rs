@@ -1,7 +1,7 @@
 //! `cxtasks-runner` — drains queued background tasks.
 //!
 //! Normally installed as a LaunchAgent (`com.cxtasks.app.runner`) and left
-//! alone. Six flags for operating it by hand:
+//! alone. Flags for operating it by hand:
 //!   --once      run a single tick and exit (what the tests use)
 //!   --status    print the gate decision and exit, changing nothing
 //!   --health    one line, exit 0 or 1 — for a container healthcheck
@@ -16,10 +16,6 @@
 //!               the weekly check is a two-line shim in the tripwires directory
 //!               that execs this — the scoring lives in ONE place
 //!               (`cxtasks_core::prose`), not in a script beside it.
-//!   --tag-audit  the same contract for the tag vocabulary: near-duplicate
-//!               tags, a new tag restating a project or field, or a burst of
-//!               new one-off tags (`cxtasks_core::db::tags::audit`, the matcher
-//!               the MCP's new-tag guard uses).
 //!
 //! `--sync-now` lives HERE rather than being a verb, because `sync_now` is in
 //! `api::HOST_LOCAL` and is refused over `/rpc` on purpose: routed through a
@@ -55,21 +51,6 @@ fn prose_audit_once(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     std::process::exit(if audit.tripped() { 0 } else { 1 });
 }
 
-/// The weekly tag-vocabulary audit, same exit-code contract as
-/// [`prose_audit_once`].
-fn tag_audit_once(conn: &rusqlite::Connection) -> anyhow::Result<()> {
-    const WINDOW_DAYS: i64 = 7;
-    let audit = match db::tags::audit(conn, WINDOW_DAYS) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("tag audit failed: {e}");
-            std::process::exit(2);
-        }
-    };
-    println!("{}", audit.evidence());
-    std::process::exit(if audit.tripped() { 0 } else { 1 });
-}
-
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
@@ -93,7 +74,6 @@ fn main() -> anyhow::Result<()> {
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let sync_now = args.iter().any(|a| a == "--sync-now");
     let prose_audit = args.iter().any(|a| a == "--prose-audit");
-    let tag_audit = args.iter().any(|a| a == "--tag-audit");
 
     // **An unknown flag must not fall through to the drain loop.** Every mode
     // above is opt-in, so anything unrecognised — a typo, or a flag a NEWER
@@ -109,7 +89,6 @@ fn main() -> anyhow::Result<()> {
         "--dry-run",
         "--sync-now",
         "--prose-audit",
-        "--tag-audit",
     ];
     // `--attach-thread T42 <thread id>`: the only mode with arguments, so it is
     // recognised by its shape before the flag check. Called by a prompt hook,
@@ -139,9 +118,6 @@ fn main() -> anyhow::Result<()> {
     // inside a live runner's tick, so it must not reclaim anything on the way.
     if prose_audit {
         return prose_audit_once(&conn);
-    }
-    if tag_audit {
-        return tag_audit_once(&conn);
     }
 
     // A run left `running` by a crash occupies a concurrency slot forever, so

@@ -630,6 +630,15 @@ pub async fn set_project_appearance(
 }
 
 #[tauri::command]
+pub async fn set_tag_listed(
+    state: State<'_, AppState>,
+    name: String,
+    listed: bool,
+) -> Result<(), AppError> {
+    call(&state, "set_tag_listed", json!({"name": name, "listed": listed}))
+}
+
+#[tauri::command]
 pub async fn set_tag_appearance(
     state: State<'_, AppState>,
     name: String,

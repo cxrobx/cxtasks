@@ -15,6 +15,7 @@ import {
   parseJevTripwire,
   parseTripwireSpec,
   tripwireUnchecked,
+  STICKY_TAG,
 } from "@/lib/format";
 import { Select } from "@/components/shared/Select";
 import { useTaskStore } from "@/stores/taskStore";
@@ -56,6 +57,9 @@ export function TripwireField({
   runtime?: TripwireRuntime;
 }) {
   const patch = useTaskStore((s) => s.patch);
+  // The SELECTED task's tags, which is this task's: the editor only opens there.
+  const tags = useTaskStore((s) => s.tags);
+  const setTaskTags = useTaskStore((s) => s.setTaskTags);
   const parsed = parseTripwireSpec(task.tripwire);
   const agentCondition = parseAgentTripwire(task.tripwire);
   const jevCondition = parseJevTripwire(task.tripwire);
@@ -267,6 +271,20 @@ export function TripwireField({
                         : "Back on the board with the evidence, for you to read."}
                   </p>
                 </label>
+
+                {monitor && (
+                  <label className="col-span-2 flex items-center gap-2 text-[12px] text-content-secondary">
+                    <input
+                      type="checkbox"
+                      checked={tags.some((t) => t.name === STICKY_TAG)}
+                      onChange={(e) => {
+                        const rest = tags.map((t) => t.name).filter((n) => n !== STICKY_TAG);
+                        void setTaskTags(task.id, e.target.checked ? [...rest, STICKY_TAG] : rest);
+                      }}
+                    />
+                    Stay on the board until I clear it
+                  </label>
+                )}
               </>
             )}
           </>

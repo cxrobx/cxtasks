@@ -84,7 +84,7 @@ silently missing column is not.
 | `app_meta['bg_daily_token_cap']` (raised) | v15 | The one-shot lift of a cap **nobody chose** — see gotcha #30. Gated on the exact pre-v15 default (`meta::LEGACY_DAILY_TOKEN_CAP`), never on `value < new`: "still on the default" and "deliberately set low" are different states, and only the first is the migration's to overwrite. They are distinguishable here only because there was no UI to edit the number until the same change that raised it — so an exact match can only be the default. |
 | `app_meta['bg_max_turns']` (raised) | v17 | **The same lift, on the sibling setting** — gotcha #30's second instance, and required for the identical reason: the key is present in the real DB at `30`, so raising `meta::DEFAULT_MAX_TURNS` alone would have changed nothing on the one machine that matters. Gated on the exact pre-v17 default (`meta::LEGACY_MAX_TURNS`), never on `value < new`, and distinguishable for v15's reason — there was no UI for this number until the same change that raised it. Note what v17 does **not** add: `bg_run_token_cap` is a brand-new key, so `get_i64`'s default already applies and a migration would have nothing to correct. |
 | `tasks.bg_timeout_minutes` / `.bg_run_token_cap` / `task_runs.timeout_minutes` | v18 | **A per-task run budget, and the record of which one a run got.** All three nullable with no default, so the safe value and the absent value coincide and nothing needs backfilling (v7's argument) — NULL means "use the global", which is what every pre-v18 row was already doing. Two on the task because the clock alone is nearly useless: a measured Opus run touched **24.6M of the 25M ceiling in 14 minutes**, so a task given 60 minutes on the default cap dies on tokens around minute 15 and the new clock never matters. Bounds ONE run; `daily_token_cap` is untouched and deliberately not overridable, so this cannot spend more than the day allows. **The run-side column is not bookkeeping** — see invariant 20, which it exists to keep true. |
-| `tags`, `task_tags` | v3 | Shared many-to-many labels. |
+| `tags`, `task_tags` | v3 | Shared many-to-many labels. `tags.listed` (v32) puts a label on the short list; see below. |
 | `projects.icon` / `tags.icon` (+ `color`, now written) | v29 | **How a node is drawn in the sidebar** — `lucide:<name>` or a small PNG `data:` URI (an app's own icon, found in its repos by `src-tauri/src/commands/icons.rs`, trimmed and scaled to 64px), and `color` as a hue NAME. Inline rather than an attachment: a few KB that rides the whole-row sync both tables already have, where the blob path (invariant 23) would be machinery for one icon. **Validated on write by `db::appearance`** — only PNG, magic bytes checked, ≤48 KB, no SVG, no URL — because every device renders the row. Only on `TagWithCount`, never the per-task `Tag`, which rides every task listing. Nullable, additive: a pre-v29 binary shows the default icon. |
 | `task_deps` | v3 | `task_id` is blocked by `blocked_by_id`. |
 | `task_comments` | v3 | Append-only per-task log. |
@@ -99,60 +99,31 @@ you accumulate three spellings of one label while filters silently miss rows.
 Multi-tag filtering is **AND** (narrowing), via `tags::task_ids_with_all`.
 `rename` onto a name that already exists **merges** rather than failing the
 UNIQUE constraint — that is what "rename A to B" means when B exists.
-Tag names are **not** in the FTS index, so `search_tasks` will never find a task
-by tag; use the `tags` filter on `list_tasks`.
+Tag names are **not** in the FTS index. Typing a tag's exact name still finds its
+tasks, through its own lane (`search::tag_name_ids`), unlisted tags included.
 
-**A tag is emergent; a project is curated — and that asymmetry is already in the
-schema.** `projects` became its own table in v4 *specifically* so a project could
-exist with no tasks in it, because otherwise "+ New project" is impossible. Tags
-never got that argument and must not be given it: `upsert` has exactly one caller
-(`attach`), so a tag comes into existence **only** by being put on a task, and
-there is deliberately no "+ New tag" in the app or the MCP. `color` corroborates
-it — nothing outside `tags.rs` has ever set it, so a tag holds no state that
-re-typing the name would lose.
+**A label is curated; the list is short (v32, 2026-12-30).** Until then a tag
+existed because someone put it on a task, and that made 128 tags of which 59 sat
+on one task. The near-duplicate guard and weekly `--tag-audit` that tried to
+contain it are gone. Now `tags.listed` decides, and only `set_tag_listed` writes
+it (the `+` beside Tags in the Mac sidebar).
 
-So a tag with no tasks left is **garbage, not vocabulary**, and `tags::gc` deletes
-it rather than leaving it to pile up. Agents file tags ad hoc and schemes get
-abandoned, so without this the sidebar fills with labels nobody will use again
-and stops being worth reading.
-
-Three things about it that fail quietly if bent:
-
-* **GC keys on having no `task_tags` rows, NEVER on `open_count`.** They are
-  different numbers, and the real DB had a case proving it: `outreach` showed 0
-  in the sidebar while still being on a finished task. Collapsing the two
-  destroys the labels on the Archive and silently breaks filtering over it.
-  Hiding a 0 is a **display** decision the sidebar makes (and reverses the moment
-  a task reopens); deleting is the data layer's, and only for a true orphan.
-* **GC never touches a tag that is on tasks, so it is not a substitute for
-  `delete`.** When an agent tags eight tasks `#urgnet`, cleaning that up is a
-  bulk detach — that is what "Delete Tag…" in the sidebar's right-click menu is
-  for, and why its confirm quotes `tags::usage_count` (every task, closed ones
-  included) rather than the sidebar's open count. There is no undo, matching
-  `deleteProject`: the undo stack is task-patch shaped and this spans a set the
-  caller never enumerated.
-* **It runs on the write paths AND as an ongoing heal in `initialize`** — both,
-  for different reasons. Startup alone would leave a collected tag in the sidebar
-  for the rest of the session, which is the staleness the feature exists to
-  remove. The write paths alone would never reach orphans made by a leftover
-  pre-GC `cxtasks-mcp` doing `tag_task` detaches. The heal sits **outside** the
-  version gates, unlike v13's `repo_path` backfill, because that one refills a
-  field a user may deliberately have blanked whereas a detached tag is something
-  nobody is able to choose in the first place — so collecting one can never
-  overrule a decision.
-
-**A tag an AGENT coins is vetted first (`tags::vet_new`, 2026-10-02).**
-Emergence alone produced 128 tags for 232 tasks, 70 used once — every session
-coined its own word because nothing showed it the existing ones. `tag_task` and
-`file_task` therefore refuse a tag that doesn't exist yet unless `new_tags:
-true`, naming the closest existing tags (`similar`: same stem, a ≥4-char
-prefix, or a typo away with the first letter matching — conservative on
-purpose, since a guard that cries wolf teaches agents to override it). A tag
-restating a project, a repo folder, or a field (`tripwire`, `blocked`, a
-status) is refused even with the override. People, `decision` and
-`agent-filed` are never vetted, and the app never calls it — Chris typing a
-tag is the vocabulary's owner. `file_task` vets **before** the row exists, or
-the agent's retry files the task twice.
+* **`tags::VISIBLE` is the only visibility rule**: listed labels, `@people` and
+  `SYSTEM_TAGS` (`decision`, `sticky`, `agent-filed`). `list_with_counts`,
+  `for_task` and `by_task` apply it, so no client filters unlisted tags itself.
+* **An unlisted tag is hidden, never stripped.** `set_for_task` replaces only the
+  visible set, because its caller was never shown the rest. Delete by anything
+  wider and every retag silently destroys old labels.
+* **The refusal for agents lives in the MCP (`vet_tags`, `tags::is_usable`), not
+  in `attach`.** Sync replays old intents through `attach`, and one refused
+  intent stops the whole push queue. The apps check before they send.
+  `file_task` vets before the row exists, or a retry files the task twice.
+* **`tags::gc` collects only an UNLISTED tag with no `task_tags` rows**, never by
+  `open_count`: a tag on three finished tasks counts 0 open while still labelling
+  the archive. It runs on the write paths and in `initialize`, for orphans an
+  older binary leaves behind.
+* "Take Off the List" hides. "Delete Tag…" strips it from every task, with no
+  undo, so its confirm quotes `usage_count`.
 
 The list renders each task's tags from `taskStore.tagsByTask`, one query for the
 whole board rather than a field on `Task` — the same shape `deps::blocked_task_ids`

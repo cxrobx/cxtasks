@@ -36,7 +36,10 @@ import {
   STATUS_HINTS,
   STATUS_LABELS,
   statusClass,
+  AGENT_FILED_TAG,
+  STICKY_TAG,
   orderTagsByKind,
+  tagKind,
   tripwireUnchecked,
 } from "@/lib/format";
 import { useTaskStore } from "@/stores/taskStore";
@@ -221,12 +224,20 @@ export function PropertyStrip({ task }: { task: Task }) {
   };
 
   const tagNames = tags.map((t) => t.name);
+  const [tagRefused, setTagRefused] = useState<string | null>(null);
   /** Same normalisation the old tag editor applied: a leading `#` is the label, not
    *  the name, and names are lowercase. An empty or repeated draft is dropped. */
   const commitTag = () => {
     const next = tagDraft.trim().replace(/^#/, "").toLowerCase();
     setTagDraft("");
+    setTagRefused(null);
     if (!next || tagNames.includes(next)) return;
+    // Labels come from the short list; a new one is added in the sidebar.
+    // Without this the server would store the word and never show it.
+    if (tagKind(next) === "label" && !allTags.some((t) => t.name === next)) {
+      setTagRefused(next);
+      return;
+    }
     void setTaskTags(task.id, [...tagNames, next]);
   };
 
@@ -555,7 +566,7 @@ export function PropertyStrip({ task }: { task: Task }) {
         </ChipPopover>
       )}
 
-      {orderTagsByKind(tags).map((t) => (
+      {orderTagsByKind(tags.filter((t) => t.name !== STICKY_TAG)).map((t) => (
         // Not a button: a tag has nothing to edit, only to remove — and the
         // remove control can't nest inside a button.
         <span
@@ -580,7 +591,11 @@ export function PropertyStrip({ task }: { task: Task }) {
           open={open === "tag"}
           onOpenChange={onOpenChange("tag")}
           title="Tag"
-          hint="↩ adds it and leaves the field open for another."
+          hint={
+            tagRefused
+              ? `#${tagRefused} isn't on your list. Add it with + next to Tags in the sidebar.`
+              : "↩ adds it and leaves the field open for another."
+          }
           chip={<Chip label="Tag" icon={TagIcon} value="Tag…" />}
         >
           {/* Commits on blur, which is also how `ChipPopover`'s close flushes
@@ -591,7 +606,9 @@ export function PropertyStrip({ task }: { task: Task }) {
             placeholder="tag or @person"
             aria-label="Tag"
             onValueChange={setTagDraft}
-            options={allTags.filter((t) => !tagNames.includes(t.name)).map((t) => ({ value: t.name }))}
+            options={orderTagsByKind(allTags)
+              .filter((t) => !tagNames.includes(t.name) && t.name !== STICKY_TAG && t.name !== AGENT_FILED_TAG)
+              .map((t) => ({ value: t.name }))}
             onBlur={commitTag}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === ",") {

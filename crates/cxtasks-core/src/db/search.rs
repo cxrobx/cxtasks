@@ -91,7 +91,7 @@ fn text_match_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<Stri
     // on the way to T117), then whatever the text lanes add.
     let mut ids = short_id_ids(conn, query, limit)?;
     let text = text_only_ids(conn, query, limit)?;
-    for id in text {
+    for id in text.into_iter().chain(tag_name_ids(conn, query, limit)?) {
         if !ids.contains(&id) {
             ids.push(id);
         }
@@ -122,6 +122,28 @@ fn short_id_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<String
     Ok(conn
         .prepare(&sql)?
         .query_map(params![format!("{n}%"), n], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Tasks carrying a tag the WHOLE query names, unlisted ones included. This is
+/// how a tag hidden from the label list stays findable. System tags are out:
+/// "decision" typed as a word is a text search.
+fn tag_name_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<String>, AppError> {
+    let name = crate::db::tags::normalize(query);
+    if name.is_empty() || crate::db::tags::SYSTEM_TAGS.contains(&name.as_str()) {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT id FROM tasks
+         WHERE {NOT_DELETED}
+           AND id IN (SELECT tt.task_id FROM task_tags tt JOIN tags g ON g.id = tt.tag_id
+                       WHERE g.name = ?1 COLLATE NOCASE)
+         ORDER BY datetime(updated_at) DESC
+         LIMIT {limit}"
+    );
+    Ok(conn
+        .prepare(&sql)?
+        .query_map([&name], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -1255,6 +1277,20 @@ mod tests {
                 vec!["bare"],
                 "exclude_{label} lost the row that has no {label} at all"
             );
+        }
+    }
+
+    /// A tag taken off the label list is hidden, not lost: typing it still
+    /// finds its tasks, whether or not their text says the word.
+    #[test]
+    fn typing_a_hidden_tags_name_finds_its_tasks() {
+        let conn = test_conn();
+        seed(&conn, "ask about the filing", None, None);
+        let id: String = conn.query_row("SELECT id FROM tasks", [], |r| r.get(0)).unwrap();
+        crate::db::tags::attach(&conn, &id, "cpa").unwrap();
+        for q in ["cpa", "#CPA"] {
+            let spec = FilterSpec { query: Some(q.into()), ..Default::default() };
+            assert_eq!(titles(&filtered(&conn, &spec).unwrap()), ["ask about the filing"], "{q}");
         }
     }
 

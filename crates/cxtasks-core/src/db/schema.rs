@@ -6,7 +6,7 @@ use crate::error::AppError;
 use rusqlite::{Connection, Result};
 
 /// Bump this and add a `create_tables_vN` when the schema changes.
-pub const CURRENT_VERSION: i32 = 31;
+pub const CURRENT_VERSION: i32 = 32;
 
 /// The version of the **wire protocol** between this build and a sync peer.
 ///
@@ -147,6 +147,10 @@ pub fn initialize(conn: &Connection) -> Result<(), AppError> {
         create_tables_v31(conn)?;
     }
 
+    if version < 32 {
+        create_tables_v32(conn)?;
+    }
+
     // Stamp FORWARD only. Three binaries share this DB and they don't upgrade
     // in lockstep — an older `cxtasks-runner` left over from a previous build
     // would otherwise re-stamp a v2 database back to v1, and the next new-binary
@@ -176,10 +180,9 @@ pub fn initialize(conn: &Connection) -> Result<(), AppError> {
     // for both of the reasons above at once.
     //
     // The v13 `repo_path` backfill is gated because a blank workspace is a
-    // *choice* — refilling it forever would be an argument with the user. A tag
-    // with no tasks left is the opposite: `tags::upsert` has one caller
-    // (`attach`), so a detached tag is not something anyone is able to choose,
-    // and collecting one can never overrule a decision.
+    // *choice* — refilling it forever would be an argument with the user. An
+    // UNLISTED tag with no tasks left is nobody's choice, so collecting one can
+    // never overrule a decision. `gc` leaves listed labels alone.
     //
     // And it has to keep running, because a leftover pre-GC `cxtasks-mcp` goes
     // on orphaning tags through `tag_task` until the ship cycle replaces it —
@@ -1634,6 +1637,18 @@ fn create_tables_v29(conn: &Connection) -> Result<()> {
 /// needs it, and no backfill is required.
 fn create_tables_v31(conn: &Connection) -> Result<()> {
     if let Err(e) = conn.execute("ALTER TABLE tasks ADD COLUMN archive_at TEXT", []) {
+        let msg = e.to_string();
+        if !msg.contains("duplicate column name") {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// v32: `tags.listed`, the short label list (`db::tags` module header). Every
+/// existing tag starts unlisted, which hides it and removes nothing.
+fn create_tables_v32(conn: &Connection) -> Result<()> {
+    if let Err(e) = conn.execute("ALTER TABLE tags ADD COLUMN listed INTEGER NOT NULL DEFAULT 0", []) {
         let msg = e.to_string();
         if !msg.contains("duplicate column name") {
             return Err(e);

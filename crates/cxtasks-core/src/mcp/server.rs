@@ -191,13 +191,9 @@ pub struct FileTaskParams {
     )]
     pub model: Option<String>,
     #[schemars(
-        description = "Tags to attach, e.g. ['billable','quick-win']. Shared across tasks, case-insensitive, reused from the existing set (list_tags) — a new one needs `new_tags`. Use these for cross-cutting labels; use `project` for where the work lives, never a tag. A PERSON is a tag spelled `@name` (`@sam`, `@dana`): put one on any task that is a follow-up with, a favour from, or a wait on someone, so `search_tasks(people: [...])` and the Waiting view can answer 'what is open with Sam'."
+        description = "Labels to attach, from the short fixed list in list_tags; any other label is refused, and most tasks need none. Use `project` for where the work lives. A PERSON is a tag spelled `@name` (`@sam`, `@dana`): put one on any task that is a follow-up with, a favour from, or a wait on someone, so `search_tasks(people: [...])` and the Waiting view can answer 'what is open with Sam'."
     )]
     pub tags: Option<Vec<String>>,
-    #[schemars(
-        description = "Set true to CREATE a tag that does not exist yet. Without it, a new tag is refused and the refusal names the closest existing tags — reuse one of those when it fits. Only pass this for a label that will apply to OTHER tasks too; a word that describes one task belongs in its title or notes. Never overrides a tag that names a project, repo or field."
-    )]
-    pub new_tags: Option<bool>,
     #[schemars(
         description = "This is a DECISION — a question only Chris can answer, not work an agent can do ('pause or continue the sequence?', 'which entity signs?'). Tags it `decision`: it appears on Today's Decide strip, next_task never hands it to an agent, and the background queue refuses it. Write the body as the question, the options, and what each unblocks — Chris reads it cold. Different from `why: decision`, which says why YOU filed rather than acted."
     )]
@@ -672,14 +668,10 @@ pub struct RelateTaskParams {
 pub struct TagTaskParams {
     #[schemars(description = "Task reference: either the UUID or the short T-number as printed by list_tasks / file_task (e.g. 'T42' — case-insensitive).")]
     pub task_id: String,
-    #[schemars(description = "Tag names to attach or remove (case-insensitive). Reuse existing tags — list_tags shows them; a new one needs new_tags")]
+    #[schemars(description = "Tag names to attach or remove (case-insensitive): a label from list_tags, a person as `@name`, or `decision`")]
     pub tags: Vec<String>,
     #[schemars(description = "Set true to REMOVE these tags from the task instead of adding")]
     pub remove: Option<bool>,
-    #[schemars(
-        description = "Set true to CREATE a tag that does not exist yet. Without it, a new tag is refused and the refusal names the closest existing tags — reuse one of those when it fits. Only pass this for a label that will apply to OTHER tasks too; a word that describes one task belongs in its title or notes. Never overrides a tag that names a project, repo or field."
-    )]
-    pub new_tags: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -923,55 +915,32 @@ pub const FILING_REASONS: &[&str] = &[WHY_CHRIS_ASKED, "wont-fit", "decision", "
 /// `search_tasks(tags: ["agent-filed"])` needed no new code.
 pub const AGENT_FILED_TAG: &str = "agent-filed";
 
-/// Refuse tags an agent is about to coin when the vocabulary already has a
-/// word for it (`db::tags::vet_new`). Every problem is reported in one reply,
-/// so a retry fixes them all at once rather than one per round trip.
-fn vet_tags(conn: &rusqlite::Connection, names: &[String], allow_new: bool) -> Result<(), McpError> {
-    use db::tags::NewTagIssue;
-    let mut problems = Vec::new();
-    let mut unknown = false;
+/// Refuse a label that is not on the user's list (`db::tags::is_usable`).
+/// Every refused name is in one reply, so one retry fixes them all.
+fn vet_tags(conn: &rusqlite::Connection, names: &[String]) -> Result<(), McpError> {
+    let internal = |e| McpError::internal_error(format!("{e}"), None);
+    let mut refused = Vec::new();
     for name in names {
-        let issue = db::tags::vet_new(conn, name)
-            .map_err(|e| McpError::internal_error(format!("{e}"), None))?;
-        let Some(issue) = issue else { continue };
-        if allow_new && issue.overridable() {
-            continue;
+        if !db::tags::is_usable(conn, name).map_err(internal)? {
+            refused.push(format!("#{}", db::tags::normalize(name)));
         }
-        problems.push(match issue {
-            NewTagIssue::ShadowsProject { tag, project } => format!(
-                "#{tag} names the project/repo '{project}' — set `project` instead; a tag restating it can't be filtered any better and drifts when the task moves"
-            ),
-            NewTagIssue::IsAField { tag } => format!(
-                "#{tag} restates a status, priority or Waiting facet the task already has — set that field instead"
-            ),
-            NewTagIssue::NearDuplicate { tag, existing } => format!(
-                "#{tag} is new, and close to existing {} — use that",
-                existing.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" / ")
-            ),
-            NewTagIssue::Unknown { tag } => {
-                unknown = true;
-                format!("#{tag} doesn't exist yet")
-            }
-        });
     }
-    if problems.is_empty() {
+    if refused.is_empty() {
         return Ok(());
     }
-    let mut msg = format!("Tags refused, nothing was written:\n- {}", problems.join("\n- "));
-    if unknown {
-        let common = db::tags::list_with_counts(conn)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t.open_count > 0 && !db::tags::is_person(&t.name))
-            .take(12)
-            .map(|t| format!("#{}", t.name))
-            .collect::<Vec<_>>()
-            .join(" ");
-        msg.push_str(&format!(
-            "\nReuse an existing tag if one fits (most used: {common}). If this label will apply to other tasks too, retry with new_tags: true; if it only describes this task, drop it."
-        ));
-    }
-    Err(McpError::invalid_params(msg, None))
+    let list = db::tags::listed(conn).map_err(internal)?;
+    let list = if list.is_empty() {
+        "(empty)".to_string()
+    } else {
+        list.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ")
+    };
+    Err(McpError::invalid_params(
+        format!(
+            "Tags refused, nothing was written: {}. The label list is fixed: {list}. Only Chris adds to it, in the app. Use one of those if it fits, set `project` for where the work lives, or leave the tag off.",
+            refused.join(" ")
+        ),
+        None,
+    ))
 }
 
 /// The longest comment this server will write.
@@ -2235,7 +2204,7 @@ impl CxTasksMcp {
             // BEFORE the row exists: a refused tag must not leave an untagged
             // task behind for the agent's retry to duplicate.
             if let Some(tags) = params.tags.as_ref() {
-                vet_tags(&conn, tags, params.new_tags.unwrap_or(false))?;
+                vet_tags(&conn, tags)?;
             }
             db::tasks::create(&conn, &new)
                 .map_err(|e| McpError::invalid_params(format!("{e}"), None))?
@@ -3381,7 +3350,7 @@ impl CxTasksMcp {
 
     #[tool(
         name = "tag_task",
-        description = "Add or remove tags on a task. Tags are shared across tasks and case-insensitive — use them for cross-cutting labels (billable, quick-win), and REUSE existing ones: a tag that doesn't exist yet is refused unless `new_tags` is true, and the refusal names the closest existing tags. Two tags carry behaviour: `@name` marks a PERSON the task involves (`@sam`) and feeds search_tasks(people) and the Waiting view; `decision` marks a question only Chris can answer — it goes on Today's Decide strip and is refused by next_task and the background queue. Use `project` for where the work lives instead."
+        description = "Add or remove tags on a task. Labels come from a short fixed list (list_tags) that only Chris adds to; any other label is refused. Two tags carry behaviour: `@name` marks a PERSON the task involves (`@sam`) and feeds search_tasks(people) and the Waiting view; `decision` marks a question only Chris can answer — it goes on Today's Decide strip and is refused by next_task and the background queue. Use `project` for where the work lives instead."
     )]
     async fn tag_task(
         &self,
@@ -3416,7 +3385,7 @@ impl CxTasksMcp {
                 .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
             }
         } else {
-            vet_tags(&conn, &params.tags, params.new_tags.unwrap_or(false))?;
+            vet_tags(&conn, &params.tags)?;
             for name in &params.tags {
                 db::tags::attach(&conn, &task_id, name)
                     .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
@@ -3758,7 +3727,7 @@ impl CxTasksMcp {
 
     #[tool(
         name = "list_tags",
-        description = "Every tag with how many open tasks carry it."
+        description = "The fixed label list, plus people and system tags, with how many open tasks carry each."
     )]
     async fn list_tags(&self) -> Result<CallToolResult, McpError> {
         let conn = self.open_db()?;
@@ -4141,6 +4110,9 @@ mod tests {
             db::relations::add(&conn, &a.id, &b.id, db::relations::RelationKind::RelatesTo).unwrap();
             db::tags::attach(&conn, &a.id, "billable").unwrap();
             db::tags::attach(&conn, &a.id, "quick-win").unwrap();
+            for t in ["billable", "quick-win"] {
+                db::tags::set_listed(&conn, t, true).unwrap();
+            }
             (a, b)
         };
         let server = CxTasksMcp::with_mode(db.to_string_lossy().to_string(), McpMode::Interactive);
@@ -4167,7 +4139,6 @@ mod tests {
                 task_id: a.id.clone(),
                 tags: vec!["#Billable".into()],
                 remove: Some(true),
-                new_tags: None,
             }))
             .await
             .expect("tag_task remove");
@@ -4200,7 +4171,6 @@ mod tests {
                 task_id: a.id.clone(),
                 tags: vec!["billable".into()],
                 remove: Some(true),
-                new_tags: None,
             }))
             .await
             .unwrap();
@@ -5162,7 +5132,6 @@ mod tests {
                 status: Some("queued".into()),
                 model: None,
                 tags: None,
-                new_tags: None,
                 blocked_by: None,
                 section: None,
                 bg_timeout_minutes: None,
@@ -5210,7 +5179,6 @@ mod tests {
             status: None,
             model: None,
             tags: None,
-            new_tags: None,
             blocked_by: None,
             section: None,
             bg_timeout_minutes: None,
@@ -5277,51 +5245,34 @@ mod tests {
     /// The persisted half of invariant 28: a self-initiated filing carries the
     /// `agent-filed` tag and says so in its reply; Chris asking carries nothing,
     /// because that path has no bar to leave a trace of.
-    /// The tag vocabulary guard, end to end through both tools. A refused
-    /// `file_task` must create NO row — otherwise the agent's retry files the
-    /// task twice — and the refusal must name the existing tag to reuse.
+    /// The label list, end to end through both tools. A refused `file_task`
+    /// must create NO row — otherwise the agent's retry files the task twice.
     #[tokio::test]
-    async fn new_tags_are_vetted_before_anything_is_written() {
+    async fn an_unlisted_label_is_refused_before_anything_is_written() {
         let (dir, db) = test_db("mcp-tag-vet");
         let server = CxTasksMcp::with_mode(db.to_string_lossy().to_string(), McpMode::Interactive);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            db::tags::set_listed(&conn, "legal", true).unwrap();
+        }
 
-        // Seed the vocabulary deliberately.
-        let mut first = plain_filing("seed", Some(WHY_CHRIS_ASKED));
-        first.tags = Some(vec!["certification".into()]);
-        first.new_tags = Some(true);
-        server.file_task(Parameters(first)).await.unwrap();
+        let mut bad = plain_filing("bad", Some(WHY_CHRIS_ASKED));
+        bad.tags = Some(vec!["legal".into(), "roth".into()]);
+        let err = format!("{:?}", server.file_task(Parameters(bad)).await.unwrap_err());
+        assert!(err.contains("#roth") && err.contains("fixed: #legal"), "{err}");
+        assert_eq!(task_count(&db), 0, "a refused filing must create nothing");
 
-        // A near-duplicate is refused, names the existing tag, and files nothing.
-        let mut dup = plain_filing("dup", Some(WHY_CHRIS_ASKED));
-        dup.tags = Some(vec!["certs".into()]);
-        let err = format!("{:?}", server.file_task(Parameters(dup)).await.unwrap_err());
-        assert!(err.contains("#certification"), "{err}");
-        assert_eq!(task_count(&db), 1, "a refused filing must create nothing");
+        let mut good = plain_filing("good", Some(WHY_CHRIS_ASKED));
+        good.tags = Some(vec!["Legal".into()]);
+        server.file_task(Parameters(good)).await.unwrap();
 
-        // An unknown tag is refused on tag_task, and allowed with new_tags.
-        let tag = |tags: &[&str], new_tags: Option<bool>| TagTaskParams {
+        let tag = |tags: &[&str]| TagTaskParams {
             task_id: "T1".into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
             remove: None,
-            new_tags,
         };
-        let err = format!("{:?}", server.tag_task(Parameters(tag(&["roth"], None))).await.unwrap_err());
-        assert!(err.contains("new_tags: true"), "{err}");
-        assert!(err.contains("#certification"), "the reply lists tags in use: {err}");
-        server.tag_task(Parameters(tag(&["roth"], Some(true)))).await.unwrap();
-
-        // Existing, person and decision tags pass with no flag.
-        server
-            .tag_task(Parameters(tag(&["certification", "@sam", "decision"], None)))
-            .await
-            .unwrap();
-
-        // A field name is refused even with the override.
-        let err = format!(
-            "{:?}",
-            server.tag_task(Parameters(tag(&["tripwire"], Some(true)))).await.unwrap_err()
-        );
-        assert!(err.contains("restates"), "{err}");
+        server.tag_task(Parameters(tag(&["roth"]))).await.unwrap_err();
+        server.tag_task(Parameters(tag(&["@sam", "decision", "sticky"]))).await.unwrap();
 
         std::fs::remove_dir_all(&dir).ok();
     }

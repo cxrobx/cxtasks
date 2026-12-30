@@ -144,6 +144,7 @@ pub fn run() {
             commands::tasks::rename_project,
             commands::tasks::set_project_appearance,
             commands::tasks::set_tag_appearance,
+            commands::tasks::set_tag_listed,
             commands::icons::repo_icon_candidates,
             commands::icons::icon_from_file,
             commands::tasks::archive_project,

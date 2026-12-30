@@ -723,11 +723,8 @@ pub fn assess(conn: &Connection, text: &str) -> Result<Assessed, AppError> {
         .chain(bare_repos(conn)?.into_iter().map(|r| Dest::Repo { label: r.label, path: r.path }))
         .collect();
     let described: Vec<String> = dests.iter().map(|d| describe(conn, d)).collect();
-    let tags: Vec<String> = db::tags::list_with_counts(conn)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| t.name)
-        .collect();
+    // Labels only: a model guessing `decision` or a person changes who acts.
+    let tags = db::tags::listed(conn).unwrap_or_default();
     let assessment = match crate::jev::assess_capture(
         conn,
         &crate::jev::CaptureRequest {

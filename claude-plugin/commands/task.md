@@ -81,8 +81,9 @@ vague prompt that pretends to be specific is worse than no prompt.
    webhook is broken" — and, only if Chris needs more than the title, a `body`
    within the limits above.
 3. Write the `prompt` per above.
-4. Add `tags` for cross-cutting labels if any apply (`billable`,
-   `waiting-on-someone`, `quick-win`). Use `project` for where the work lives.
+4. Add a label in `tags` only if one from `mcp__cxtasks__list_tags` clearly
+   applies. The list is short and fixed, so most tasks get none, and any other
+   label is refused. Use `project` for where the work lives.
 5. Set `blocked_by` if the user named something this waits on — pass those task
    ids. Check with `mcp__cxtasks__list_tasks` if you need to find them.
 6. Dates: **two different fields, and when the user gives a date you must decide

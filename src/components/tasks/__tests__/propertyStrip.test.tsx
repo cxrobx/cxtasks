@@ -88,7 +88,7 @@ function mount(
     },
     select: vi.fn(async () => {}),
     tags: tags.map((name, i) => ({ id: `g${i}`, name, color: null })),
-    allTags: [],
+    allTags: ["billable", "seo"].map((name) => ({ id: name, name, color: null, icon: null, open_count: 0 })),
     setTaskTags,
   } as never);
   return render(<PropertyStrip task={t} />);
@@ -333,6 +333,20 @@ describe("tags", () => {
     // Toggle the pending chip: the popover closes with the input still focused.
     fireEvent.click(chip(/^Tag: Tag…$/));
     expect(setTaskTags).toHaveBeenCalledWith("t1", ["seo"]);
+  });
+
+  it("a label that is not on the list is refused in words, a person is not", async () => {
+    mount(task());
+    openMenu(screen.getByRole("button", { name: "Add a property" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Tag" }));
+    const input = await screen.findByRole("combobox", { name: "Tag" });
+    fireEvent.change(input, { target: { value: "roth" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(setTaskTags).not.toHaveBeenCalled();
+    expect(screen.getByText(/#roth isn't on your list/)).toBeTruthy();
+    fireEvent.change(input, { target: { value: "@dana" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(setTaskTags).toHaveBeenCalledWith("t1", ["@dana"]);
   });
 
   it("a tag it already has is not added twice", async () => {

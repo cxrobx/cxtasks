@@ -1,6 +1,6 @@
 {
   "name": "cxtasks",
-  "version": "0.16.1",
+  "version": "0.16.2",
   "description": "Slash commands for the CXTasks agentic todo app",
   "author": { "name": "Chris Robinson" }
 }

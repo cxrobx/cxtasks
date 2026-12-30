@@ -190,9 +190,9 @@ export function isPersonTag(name: string): boolean {
   return name.startsWith("@") && name.length > 1;
 }
 
-/** How a tag reads on a row or in a chip: `#billable`, but `@sam`. */
+/** How a tag reads in a chip or a menu: `#billable`, `@sam`, `Decision`. */
 export function tagLabel(name: string): string {
-  return isPersonTag(name) ? name : `#${name}`;
+  return SYSTEM_LABELS[name.toLowerCase()] ?? (isPersonTag(name) ? name : `#${name}`);
 }
 
 /**
@@ -201,6 +201,10 @@ export function tagLabel(name: string): string {
  */
 export const AGENT_FILED_TAG = "agent-filed";
 
+/** A fired monitor stays fired until completed. Mirrors `db::tasks::STICKY_TAG`;
+ * set by the checkbox in `TripwireField`, never shown as a tag. */
+export const STICKY_TAG = "sticky";
+
 /**
  * The tags code attaches for their BEHAVIOUR, not as labels. Mirrors
  * `db::tags::SYSTEM_TAGS`. They render as marks rather than `#words`, and sort
@@ -208,13 +212,33 @@ export const AGENT_FILED_TAG = "agent-filed";
  * filed this" are facts about the task, not kinds of work. Reading them as one
  * list with `#billable` is what made the tag list look like noise.
  */
-export const SYSTEM_TAGS: readonly string[] = [DECISION_TAG, AGENT_FILED_TAG];
+export const SYSTEM_TAGS: readonly string[] = [DECISION_TAG, AGENT_FILED_TAG, STICKY_TAG];
+
+const SYSTEM_LABELS: Record<string, string> = {
+  [DECISION_TAG]: "Decision",
+  [AGENT_FILED_TAG]: "Filed by an agent",
+  [STICKY_TAG]: "Stays until cleared",
+};
 
 export type TagKind = "label" | "person" | "system";
 
 export function tagKind(name: string): TagKind {
   if (isPersonTag(name)) return "person";
   return SYSTEM_TAGS.includes(name.toLowerCase()) ? "system" : "label";
+}
+
+/**
+ * The tags a filter offers: every label (the server sends only listed ones),
+ * people with open work, and the system marks. `keep` holds names already
+ * filtering, so closing the last task doesn't strand the filter.
+ */
+export function offeredTags<T extends { name: string; open_count: number }>(
+  tags: readonly T[],
+  keep: readonly string[] = []
+): T[] {
+  return orderTagsByKind(
+    tags.filter((t) => tagKind(t.name) === "label" || t.open_count > 0 || keep.includes(t.name))
+  );
 }
 
 const KIND_ORDER: Record<TagKind, number> = { label: 0, person: 1, system: 2 };

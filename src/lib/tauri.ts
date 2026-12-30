@@ -196,6 +196,9 @@ export const api = {
     setForTask: (taskId: string, tags: string[]) =>
       invoke<Tag[]>("set_task_tags", { taskId, tags }),
     rename: (from: string, to: string) => invoke<Tag>("rename_tag", { from, to }),
+    /** Put a label on the short list (creating it if new), or take it off. */
+    setListed: (name: string, listed: boolean) =>
+      invoke<void>("set_tag_listed", { name, listed }),
     setAppearance: (name: string, color: string | null, icon: string | null) =>
       invoke<void>("set_tag_appearance", { name, color, icon }),
     remove: (name: string) => invoke<void>("delete_tag", { name }),

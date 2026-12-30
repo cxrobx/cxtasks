@@ -9,35 +9,28 @@
 //! `Billable` and `billable` are the same tag. Without that you end up with
 //! three spellings of the same label and filtering silently misses rows.
 //!
-//! # A tag is emergent; a project is curated
+//! # A label is curated; the list is short
 //!
-//! This is the asymmetry that governs everything below, and it is already in the
-//! schema: `projects` became its own table in v4 *specifically* so a project
-//! could exist with no tasks in it, because otherwise a "+ New project" button
-//! is impossible. **Tags never got that argument and must not be given it.**
-//! [`upsert`] has exactly one caller — [`attach`] — so a tag comes into
-//! existence only by being put on a task, and there is deliberately no
-//! "+ New tag" anywhere in the app or the MCP surface.
+//! Until v32 a tag existed because someone put it on a task, and the result was
+//! 128 tags for about 500 tasks, 59 of them on exactly one. Guards against
+//! near-duplicates slowed that down and never made the list worth reading. So a
+//! label now has to be LISTED (`tags.listed`, set only by `set_tag_listed`,
+//! which only the Mac app calls) before anything shows or offers it.
 //!
-//! So a tag carrying no tasks is not an empty vocabulary entry waiting to be
-//! used again, it is **garbage** — and [`gc`] deletes it rather than leaving it
-//! to accumulate. Agents file tags ad hoc and schemes get abandoned, so without
-//! this the sidebar fills up with labels nobody will use again and the list
-//! stops being worth reading. `color` is the corroborating detail: nothing
-//! outside this module has ever set it, so a tag holds no state that
-//! re-creating it by typing the name again would lose.
+//! * [`VISIBLE`] is the one rule for what a caller sees: listed labels, people
+//!   (`@sam`) and [`SYSTEM_TAGS`]. [`list_with_counts`], [`for_task`] and
+//!   [`by_task`] all apply it, so no client needs a copy.
+//! * An unlisted tag is hidden, never stripped. It stays on its tasks, text
+//!   search still finds them by it, and listing the name again brings it all
+//!   back. [`set_for_task`] therefore replaces only the VISIBLE set: its caller
+//!   was never shown the rest and cannot mean to remove it.
+//! * [`attach`] stays permissive, because sync replays old intents through it
+//!   and one refusal stops the whole queue. The refusal for agents is in the
+//!   MCP, through [`is_usable`].
 //!
-//! Two boundaries on that, both load-bearing:
-//!
-//! * **GC keys on having no `task_tags` rows, NEVER on
-//!   [`TagWithCount::open_count`].** They are different numbers — a tag sitting
-//!   on three finished tasks counts 0 open while being very much still in use.
-//!   Collapsing the two destroys the labels on your archive and silently breaks
-//!   filtering over it. Hiding such a tag from the sidebar is a *display*
-//!   decision the frontend makes and reverses the moment a task reopens.
-//! * **GC never touches a tag that is on tasks**, so it is not a substitute for
-//!   [`delete`]. When an agent tags eight tasks `#urgnet`, cleaning that up is a
-//!   bulk detach, which is a different operation and stays explicit.
+//! [`gc`] deletes an UNLISTED tag that no task carries. It keys on having no
+//! `task_tags` rows, never on [`TagWithCount::open_count`]: a tag on three
+//! finished tasks counts 0 open while still labelling your archive.
 
 use crate::error::AppError;
 use rusqlite::{params, params_from_iter, Connection};
@@ -98,272 +91,52 @@ pub fn person_tag(raw: &str) -> String {
     }
 }
 
-// ── Vetting a NEW tag ──────────────────────────────────────────────────────
-//
-// Emergence is the design (module header), and on its own it produced 128 tags
-// for 232 tasks, 70 of them used exactly once: every agent session coins its
-// own word because nothing shows it the words that already exist. So a tag an
-// AGENT is about to create is vetted first. Chris typing a tag in the app is
-// not — he is the vocabulary's owner, and the app never calls this.
-
-/// Tags code attaches for their behaviour. Never vetted: the code that puts
-/// them on must not be refused by the guard that protects the vocabulary.
-pub const SYSTEM_TAGS: &[&str] = &[crate::db::tasks::DECISION_TAG, "agent-filed"];
-
-/// Names that are already a FIELD or a facet. Tagging them duplicates state the
-/// task already carries, and the copy drifts: `#tripwire` stayed on tasks whose
-/// tripwire had been cleared.
-const FIELD_NAMES: &[&str] = &[
-    "inbox", "todo", "in-progress", "queued", "done", "blocked", "waiting",
-    "deferred", "tripwire", "tripwires", "p0", "p1", "p2", "p3", "urgent",
+/// Tags code attaches for their behaviour, not as labels.
+pub const SYSTEM_TAGS: &[&str] = &[
+    crate::db::tasks::DECISION_TAG,
+    crate::db::tasks::STICKY_TAG,
+    "agent-filed",
 ];
 
-/// Why a new tag was not created.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NewTagIssue {
-    /// The name is a project, a project's repo folder, or a repo a task runs in
-    /// — `project` already answers "where does this live".
-    ShadowsProject { tag: String, project: String },
-    /// The name restates a status, priority, or Waiting facet.
-    IsAField { tag: String },
-    /// Close to tags that already exist (plural, prefix, a typo away).
-    NearDuplicate { tag: String, existing: Vec<String> },
-    /// Nothing like it exists. Fine — when it is deliberate.
-    Unknown { tag: String },
-}
+/// Row-side predicate over `tags g`: what any caller is shown. The system names
+/// are [`SYSTEM_TAGS`]; `visible_covers_every_system_tag` keeps them in step.
+const VISIBLE: &str =
+    "(g.listed = 1 OR g.name LIKE '@_%' OR g.name IN ('decision', 'sticky', 'agent-filed'))";
 
-impl NewTagIssue {
-    /// Can the caller override this by saying the tag is deliberate? A
-    /// near-duplicate or brand-new label can be; restating a project or a
-    /// field cannot, because the right home for that information exists.
-    pub fn overridable(&self) -> bool {
-        matches!(self, Self::NearDuplicate { .. } | Self::Unknown { .. })
+/// May an agent put this tag on a task? Listed labels, people and system tags.
+pub fn is_usable(conn: &Connection, raw_name: &str) -> Result<bool, AppError> {
+    let name = normalize(raw_name);
+    if name.is_empty() || is_person(&name) || SYSTEM_TAGS.contains(&name.as_str()) {
+        return Ok(true);
     }
+    Ok(listed(conn)?.contains(&name))
 }
 
-/// Lowercase letters and digits only — `zen-mcp`, `Zen MCP` and `zenmcp` are
-/// one key.
-fn key(name: &str) -> String {
-    name.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+/// The label list, alphabetical.
+pub fn listed(conn: &Connection) -> Result<Vec<String>, AppError> {
+    let mut stmt = conn.prepare("SELECT name FROM tags WHERE listed = 1 ORDER BY name ASC")?;
+    let names = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(names)
 }
 
-/// The key minus a trailing version number and a plural `s`: `release-2` →
-/// `release`, `tripwires` → `tripwire`.
-fn stem(name: &str) -> String {
-    let k = key(name);
-    let k = k.trim_end_matches(|c: char| c.is_ascii_digit());
-    let k = if k.len() > 3 { k.strip_suffix('s').unwrap_or(k) } else { k };
-    k.to_string()
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut cur = vec![i + 1; b.len() + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let sub = prev[j] + usize::from(ca != cb);
-            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        prev = cur;
+/// Put a label on the list, creating it if needed, or take it off. Taking it
+/// off touches no task: the tag is hidden and can be listed again.
+pub fn set_listed(conn: &Connection, raw_name: &str, listed: bool) -> Result<(), AppError> {
+    let name = normalize(raw_name);
+    if is_person(&name) || SYSTEM_TAGS.contains(&name.as_str()) {
+        return Err(AppError::Validation(format!("'{name}' is not a label, so it has no place on the list")));
     }
-    prev[b.len()]
-}
-
-/// Would someone scanning the sidebar read these two as the same label?
-///
-/// Deliberately conservative — a false "did you mean" costs an agent one
-/// retry, but a rule loose enough to pair `seo` with `pseo` teaches agents to
-/// override reflexively, and then the guard protects nothing.
-pub fn similar(a: &str, b: &str) -> bool {
-    let (sa, sb) = (stem(a), stem(b));
-    if sa.is_empty() || sb.is_empty() {
-        return false;
+    if listed {
+        upsert(conn, &name, None)?;
     }
-    if sa == sb {
-        return true;
-    }
-    let (short, long) = if sa.len() <= sb.len() { (&sa, &sb) } else { (&sb, &sa) };
-    // `cert` / `certification`, `draft` / `drafting`, `decision` / `decision-gate`.
-    if short.len() >= 4 && long.starts_with(short.as_str()) {
-        return true;
-    }
-    // A typo away. Tighter on short words, where one letter is a different
-    // word, and never across a different first letter: `certification` and
-    // `verification` are two edits apart and two different things.
-    let limit = match short.len() {
-        0..=4 => 0,
-        5..=7 => 1,
-        _ => 2,
-    };
-    limit > 0 && sa.chars().next() == sb.chars().next() && edit_distance(&sa, &sb) <= limit
-}
-
-fn basename(path: &str) -> Option<&str> {
-    path.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty())
-}
-
-/// Every name that means "where the work lives": project names, the folders
-/// of their repos, and the folder of every repo a task runs in (a repo with no
-/// project row is still a place, not a kind).
-fn place_names(conn: &Connection) -> Result<Vec<String>, AppError> {
-    let mut out = Vec::new();
-    let mut stmt = conn.prepare(
-        "SELECT name FROM projects
-         UNION SELECT project FROM tasks WHERE project IS NOT NULL
-         UNION SELECT repo_path FROM project_repos
-         UNION SELECT repo_path FROM tasks WHERE repo_path IS NOT NULL",
+    let n = conn.execute(
+        "UPDATE tags SET listed = ?1 WHERE name = ?2 COLLATE NOCASE",
+        params![listed, name],
     )?;
-    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        let s = row?;
-        if s.contains('/') {
-            if let Some(b) = basename(&s) {
-                out.push(b.to_string());
-            }
-        } else {
-            out.push(s);
-        }
+    if n == 0 {
+        return Err(AppError::NotFound(format!("tag '{name}' not found")));
     }
-    Ok(out)
-}
-
-/// What is wrong with creating `raw_name`, or `None` when nothing is: the tag
-/// already exists, is a person, or is a system tag. Read-only.
-pub fn vet_new(conn: &Connection, raw_name: &str) -> Result<Option<NewTagIssue>, AppError> {
-    let tag = normalize(raw_name);
-    if tag.is_empty() || is_person(&tag) || SYSTEM_TAGS.contains(&tag.as_str()) {
-        return Ok(None);
-    }
-    if get_by_name(conn, &tag)?.is_some() {
-        return Ok(None);
-    }
-    let k = key(&tag);
-    if FIELD_NAMES.iter().any(|f| key(f) == k) {
-        return Ok(Some(NewTagIssue::IsAField { tag }));
-    }
-    if let Some(project) = place_names(conn)?.into_iter().find(|p| key(p) == k) {
-        return Ok(Some(NewTagIssue::ShadowsProject { tag, project }));
-    }
-    // Most-used first, so the suggestion an agent takes is the established one.
-    let existing: Vec<String> = list_with_counts(conn)?
-        .into_iter()
-        .filter(|t| !is_person(&t.name) && similar(&t.name, &tag))
-        .map(|t| t.name)
-        .take(3)
-        .collect();
-    if existing.is_empty() {
-        Ok(Some(NewTagIssue::Unknown { tag }))
-    } else {
-        Ok(Some(NewTagIssue::NearDuplicate { tag, existing }))
-    }
-}
-
-/// What the weekly `script:tag-audit` tripwire reports (`cxtasks-runner
-/// --tag-audit`). The guard in [`vet_new`] stops an agent coining a duplicate
-/// through the MCP; this catches what got past it anyway — an older
-/// `cxtasks-mcp` still running from a session that predates the guard, a
-/// `new_tags: true` used reflexively, or an app-typed near-miss.
-#[derive(Debug, Default)]
-pub struct TagAudit {
-    /// Pairs of existing tags that [`similar`] reads as one label.
-    pub near_duplicates: Vec<(String, String)>,
-    /// Tags created in the window that restate a project, repo or field.
-    pub misplaced: Vec<(String, String)>,
-    /// Tags created in the window that are still on exactly one task.
-    pub new_singletons: Vec<String>,
-}
-
-/// Five new one-off tags in a week is the drift rate the cleanup of
-/// 2026-10-02 found (70 singletons in about ten weeks). Below that, a new
-/// label is somebody using the vocabulary, not eroding it.
-pub const AUDIT_SINGLETON_LIMIT: usize = 5;
-
-impl TagAudit {
-    pub fn tripped(&self) -> bool {
-        !self.near_duplicates.is_empty()
-            || !self.misplaced.is_empty()
-            || self.new_singletons.len() >= AUDIT_SINGLETON_LIMIT
-    }
-
-    pub fn evidence(&self) -> String {
-        let mut out = Vec::new();
-        if !self.near_duplicates.is_empty() {
-            out.push(format!(
-                "Near-duplicate tags (merge with Rename Tag in the sidebar): {}",
-                self.near_duplicates
-                    .iter()
-                    .map(|(a, b)| format!("#{a} ~ #{b}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        if !self.misplaced.is_empty() {
-            out.push(format!(
-                "New tags restating a project or field: {}",
-                self.misplaced
-                    .iter()
-                    .map(|(t, why)| format!("#{t} ({why})"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        out.push(format!(
-            "{} new one-off tag(s) this week (trips at {AUDIT_SINGLETON_LIMIT}){}",
-            self.new_singletons.len(),
-            if self.new_singletons.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", self.new_singletons.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "))
-            }
-        ));
-        out.join("\n")
-    }
-}
-
-/// Score the vocabulary. Read-only. Near-duplicates are judged over EVERY tag
-/// (a pair is a problem whenever it was made); the other two only over tags
-/// created in the last `days`, because the ones the cleanup deliberately kept
-/// (`#globex` on unfiled work) would otherwise trip it every week forever.
-pub fn audit(conn: &Connection, days: i64) -> Result<TagAudit, AppError> {
-    let all = list_with_counts(conn)?;
-    let mut report = TagAudit::default();
-    let labels: Vec<&TagWithCount> = all.iter().filter(|t| !is_person(&t.name)).collect();
-    for (i, a) in labels.iter().enumerate() {
-        for b in &labels[i + 1..] {
-            if similar(&a.name, &b.name) {
-                report.near_duplicates.push((a.name.clone(), b.name.clone()));
-            }
-        }
-    }
-
-    let mut stmt = conn.prepare(
-        "SELECT g.id, g.name, COUNT(tt.task_id)
-           FROM tags g LEFT JOIN task_tags tt ON tt.tag_id = g.id
-          WHERE datetime(g.created_at) >= datetime('now', ?1)
-          GROUP BY g.id",
-    )?;
-    let recent: Vec<(String, String, i64)> = stmt
-        .query_map(params![format!("-{days} days")], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    let places = place_names(conn)?;
-    for (_, name, uses) in recent {
-        if is_person(&name) || SYSTEM_TAGS.contains(&name.as_str()) {
-            continue;
-        }
-        let k = key(&name);
-        if FIELD_NAMES.iter().any(|f| key(f) == k) {
-            report.misplaced.push((name, "a field".into()));
-        } else if let Some(p) = places.iter().find(|p| key(p) == k) {
-            report.misplaced.push((name, format!("project/repo {p}")));
-        } else if uses == 1 {
-            report.new_singletons.push(name);
-        }
-    }
-    Ok(report)
+    Ok(())
 }
 
 /// Find or create a tag by name. Returns the tag.
@@ -420,7 +193,7 @@ pub fn get_by_name(conn: &Connection, raw_name: &str) -> Result<Option<Tag>, App
     }
 }
 
-/// Every tag with its open-task count, for the sidebar.
+/// Every [`VISIBLE`] tag with its open-task count, for the sidebar.
 pub fn list_with_counts(conn: &Connection) -> Result<Vec<TagWithCount>, AppError> {
     let closed = crate::db::tasks::CLOSED_STATUSES
         .iter()
@@ -437,6 +210,7 @@ pub fn list_with_counts(conn: &Connection) -> Result<Vec<TagWithCount>, AppError
            FROM tags g
            LEFT JOIN task_tags tt ON tt.tag_id = g.id
            LEFT JOIN tasks t      ON t.id = tt.task_id
+          WHERE {VISIBLE}
           GROUP BY g.id
           ORDER BY 4 DESC, g.name ASC"
     );
@@ -456,12 +230,12 @@ pub fn list_with_counts(conn: &Connection) -> Result<Vec<TagWithCount>, AppError
 }
 
 pub fn for_task(conn: &Connection, task_id: &str) -> Result<Vec<Tag>, AppError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT g.id, g.name, g.color
            FROM task_tags tt JOIN tags g ON g.id = tt.tag_id
-          WHERE tt.task_id = ?1
-          ORDER BY g.name ASC",
-    )?;
+          WHERE tt.task_id = ?1 AND {VISIBLE}
+          ORDER BY g.name ASC"
+    ))?;
     let rows = stmt
         .query_map(params![task_id], |r| {
             Ok(Tag {
@@ -500,9 +274,15 @@ pub fn detach(conn: &Connection, task_id: &str, raw_name: &str) -> Result<(), Ap
     Ok(())
 }
 
-/// Replace a task's tags wholesale with `names`.
+/// Replace a task's [`VISIBLE`] tags with `names`. Hidden ones stay on it.
 pub fn set_for_task(conn: &Connection, task_id: &str, names: &[String]) -> Result<(), AppError> {
-    conn.execute("DELETE FROM task_tags WHERE task_id = ?1", params![task_id])?;
+    conn.execute(
+        &format!(
+            "DELETE FROM task_tags WHERE task_id = ?1
+                AND tag_id IN (SELECT g.id FROM tags g WHERE {VISIBLE})"
+        ),
+        params![task_id],
+    )?;
     for name in names {
         if !normalize(name).is_empty() {
             attach(conn, task_id, name)?;
@@ -594,7 +374,7 @@ pub fn task_ids_with_any_person(
     Ok(rows)
 }
 
-/// Drop every tag that is no longer on any task. Returns how many went.
+/// Drop every unlisted tag that is no longer on any task. Returns how many went.
 ///
 /// See the module header for why this is deletion rather than hiding: a tag
 /// only ever exists because something attached it, so one with no pairings left
@@ -614,7 +394,8 @@ pub fn task_ids_with_any_person(
 pub fn gc(conn: &Connection) -> Result<usize, AppError> {
     let n = conn.execute(
         "DELETE FROM tags
-          WHERE NOT EXISTS (SELECT 1 FROM task_tags WHERE tag_id = tags.id)",
+          WHERE listed = 0
+            AND NOT EXISTS (SELECT 1 FROM task_tags WHERE tag_id = tags.id)",
         [],
     )?;
     Ok(n)
@@ -645,11 +426,12 @@ pub fn usage_count(conn: &Connection, raw_name: &str) -> Result<i64, AppError> {
 ///
 /// Not filtered to live tasks, so the Trash and the Archive keep their labels.
 pub fn by_task(conn: &Connection) -> Result<HashMap<String, Vec<String>>, AppError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT tt.task_id, g.name
            FROM task_tags tt JOIN tags g ON g.id = tt.tag_id
-          ORDER BY g.name ASC",
-    )?;
+          WHERE {VISIBLE}
+          ORDER BY g.name ASC"
+    ))?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -689,6 +471,12 @@ pub fn rename(conn: &Connection, from: &str, to: &str) -> Result<Tag, AppError> 
                 "UPDATE OR IGNORE task_tags SET tag_id = ?1 WHERE tag_id = ?2",
                 params![target.id, tag.id],
             )?;
+            // Renaming a listed label onto a hidden one must not hide the result.
+            conn.execute(
+                "UPDATE tags SET listed = 1
+                  WHERE id = ?1 AND EXISTS (SELECT 1 FROM tags WHERE id = ?2 AND listed = 1)",
+                params![target.id, tag.id],
+            )?;
             conn.execute("DELETE FROM tags WHERE id = ?1", params![tag.id])?;
             return Ok(target);
         }
@@ -715,6 +503,12 @@ mod tests {
         .id
     }
 
+    /// List every tag, for the tests about pairings rather than visibility.
+    fn reveal(conn: &Connection) -> &Connection {
+        conn.execute("UPDATE tags SET listed = 1", []).unwrap();
+        conn
+    }
+
     #[test]
     fn normalize_strips_hash_case_and_extra_space() {
         assert_eq!(normalize("  #Quick Win "), "quick win");
@@ -731,7 +525,7 @@ mod tests {
         attach(&conn, &a, "billable").unwrap();
         attach(&conn, &b, "Billable").unwrap(); // different case
 
-        let all = list_with_counts(&conn).unwrap();
+        let all = list_with_counts(reveal(&conn)).unwrap();
         assert_eq!(all.len(), 1, "case variants must be the same tag: {all:?}");
         assert_eq!(all[0].open_count, 2);
     }
@@ -742,7 +536,7 @@ mod tests {
         let a = task(&conn, "a");
         attach(&conn, &a, "x").unwrap();
         attach(&conn, &a, "x").unwrap();
-        assert_eq!(for_task(&conn, &a).unwrap().len(), 1);
+        assert_eq!(for_task(reveal(&conn), &a).unwrap().len(), 1);
     }
 
     #[test]
@@ -753,8 +547,8 @@ mod tests {
         attach(&conn, &a, "shared").unwrap();
         attach(&conn, &b, "shared").unwrap();
         detach(&conn, &a, "shared").unwrap();
-        assert!(for_task(&conn, &a).unwrap().is_empty());
-        assert_eq!(for_task(&conn, &b).unwrap().len(), 1, "the tag itself survives");
+        assert!(for_task(reveal(&conn), &a).unwrap().is_empty());
+        assert_eq!(for_task(reveal(&conn), &b).unwrap().len(), 1, "the tag itself survives");
     }
 
     #[test]
@@ -762,8 +556,8 @@ mod tests {
         let conn = test_conn();
         let a = task(&conn, "a");
         attach(&conn, &a, "old").unwrap();
-        set_for_task(&conn, &a, &["new".into(), "newer".into()]).unwrap();
-        let names: Vec<_> = for_task(&conn, &a).unwrap().into_iter().map(|t| t.name).collect();
+        set_for_task(reveal(&conn), &a, &["new".into(), "newer".into()]).unwrap();
+        let names: Vec<_> = for_task(reveal(&conn), &a).unwrap().into_iter().map(|t| t.name).collect();
         assert_eq!(names, vec!["new", "newer"]);
     }
 
@@ -791,7 +585,7 @@ mod tests {
         attach(&conn, &a, "x").unwrap();
         attach(&conn, &b, "x").unwrap();
         tasks::complete(&conn, &b).unwrap();
-        assert_eq!(list_with_counts(&conn).unwrap()[0].open_count, 1);
+        assert_eq!(list_with_counts(reveal(&conn)).unwrap()[0].open_count, 1);
     }
 
     /// The inverse of the old `a_tag_with_no_tasks_still_lists_at_zero`. A tag
@@ -805,7 +599,7 @@ mod tests {
         attach(&conn, &a, "spent").unwrap();
         detach(&conn, &a, "spent").unwrap();
         assert!(
-            list_with_counts(&conn).unwrap().is_empty(),
+            list_with_counts(reveal(&conn)).unwrap().is_empty(),
             "an unreferenced tag must not survive its last task"
         );
     }
@@ -821,7 +615,7 @@ mod tests {
         tasks::complete(&conn, &a).unwrap();
         // Force a collection pass; the tag still has a pairing, so it stays.
         gc(&conn).unwrap();
-        let all = list_with_counts(&conn).unwrap();
+        let all = list_with_counts(reveal(&conn)).unwrap();
         assert_eq!(all.len(), 1, "still in use — only its OPEN count is 0: {all:?}");
         assert_eq!(all[0].open_count, 0);
         assert_eq!(usage_count(&conn, "shipped").unwrap(), 1);
@@ -837,7 +631,7 @@ mod tests {
         attach(&conn, &b, "shared").unwrap();
 
         tasks::delete(&conn, &a).unwrap();
-        let names: Vec<_> = list_with_counts(&conn)
+        let names: Vec<_> = list_with_counts(reveal(&conn))
             .unwrap()
             .into_iter()
             .map(|t| t.name)
@@ -854,12 +648,12 @@ mod tests {
         attach(&conn, &a, "later").unwrap();
         tasks::trash(&conn, &a).unwrap();
 
-        let all = list_with_counts(&conn).unwrap();
+        let all = list_with_counts(reveal(&conn)).unwrap();
         assert_eq!(all.len(), 1, "a soft delete must not destroy the label");
         assert_eq!(all[0].open_count, 0, "but it is not open work either");
 
         tasks::restore(&conn, &a).unwrap();
-        assert_eq!(for_task(&conn, &a).unwrap().len(), 1, "restore brings it back");
+        assert_eq!(for_task(reveal(&conn), &a).unwrap().len(), 1, "restore brings it back");
     }
 
     /// Re-tagging clears a task's tags before re-attaching them. Collecting
@@ -871,15 +665,8 @@ mod tests {
         set_for_task(&conn, &a, &["keep".into(), "drop".into()]).unwrap();
         let kept_id = get_by_name(&conn, "keep").unwrap().unwrap().id;
 
-        set_for_task(&conn, &a, &["keep".into(), "added".into()]).unwrap();
-        let names: Vec<_> = list_with_counts(&conn)
-            .unwrap()
-            .into_iter()
-            .map(|t| t.name)
-            .collect();
-        assert_eq!(names.len(), 2, "the dropped tag goes, the others stay: {names:?}");
-        assert!(names.contains(&"keep".to_string()));
-        assert!(names.contains(&"added".to_string()));
+        set_for_task(reveal(&conn), &a, &["keep".into(), "added".into()]).unwrap();
+        assert_eq!(names(for_task(reveal(&conn), &a).unwrap()), ["added", "keep"]);
         assert_eq!(
             get_by_name(&conn, "keep").unwrap().unwrap().id,
             kept_id,
@@ -898,9 +685,9 @@ mod tests {
         assert_eq!(usage_count(&conn, "urgnet").unwrap(), 2);
 
         delete(&conn, "urgnet").unwrap();
-        assert!(list_with_counts(&conn).unwrap().is_empty());
-        assert!(for_task(&conn, &a).unwrap().is_empty(), "and it leaves the tasks");
-        assert!(for_task(&conn, &b).unwrap().is_empty());
+        assert!(list_with_counts(reveal(&conn)).unwrap().is_empty());
+        assert!(for_task(reveal(&conn), &a).unwrap().is_empty(), "and it leaves the tasks");
+        assert!(for_task(reveal(&conn), &b).unwrap().is_empty());
     }
 
     #[test]
@@ -912,7 +699,7 @@ mod tests {
         attach(&conn, &a, "two").unwrap();
         attach(&conn, &b, "two").unwrap();
 
-        let map = by_task(&conn).unwrap();
+        let map = by_task(reveal(&conn)).unwrap();
         assert_eq!(map[&a], vec!["one", "two"]);
         assert_eq!(map[&b], vec!["two"]);
         assert_eq!(map.len(), 2, "a task with no tags has no entry");
@@ -927,7 +714,7 @@ mod tests {
         attach(&conn, &b, "in-progress").unwrap();
 
         rename(&conn, "wip", "in-progress").unwrap();
-        let all = list_with_counts(&conn).unwrap();
+        let all = list_with_counts(reveal(&conn)).unwrap();
         assert_eq!(all.len(), 1, "should have merged: {all:?}");
         assert_eq!(all[0].name, "in-progress");
         assert_eq!(all[0].open_count, 2);
@@ -939,141 +726,67 @@ mod tests {
         let a = task(&conn, "a");
         assert!(upsert(&conn, "  #  ", None).is_err());
         set_for_task(&conn, &a, &["".into(), "real".into()]).unwrap();
-        assert_eq!(for_task(&conn, &a).unwrap().len(), 1);
+        assert_eq!(for_task(reveal(&conn), &a).unwrap().len(), 1);
     }
 
-    /// Every pair here was a real duplicate in the live database on 2026-10-02.
     #[test]
-    fn similar_catches_the_duplicates_that_actually_happened() {
-        for (a, b) in [
-            ("certification", "certs"),
-            ("tripwire", "tripwires"),
-            ("drafting", "drafts"),
-            ("decision", "decision-gate"),
-            ("release", "release-2"),
-            ("deployment", "deploy"),
-            ("schema", "scheme"),
-            ("Quick Win", "quick-win"),
-        ] {
-            assert!(similar(a, b), "{a} ~ {b}");
-            assert!(similar(b, a), "{b} ~ {a} (symmetric)");
+    fn visible_covers_every_system_tag() {
+        for name in SYSTEM_TAGS {
+            assert!(VISIBLE.contains(&format!("'{name}'")), "{name} is missing from VISIBLE");
         }
     }
 
-    /// The other half of the contract: distinct labels must stay distinct, or
-    /// agents learn to override every refusal and the guard protects nothing.
-    #[test]
-    fn similar_leaves_distinct_short_labels_alone() {
-        for (a, b) in [
-            ("seo", "pseo"),
-            ("risk", "disk"),
-            ("tax", "taxes-2"),
-            ("billing", "billable"),
-            ("ledger", "legal"),
-            ("cost", "content"),
-            ("ios", "ops"),
-            ("finance", "money"),
-            ("certification", "verification"),
-        ] {
-            assert!(!similar(a, b), "{a} !~ {b}");
-        }
+    fn names(tags: Vec<Tag>) -> Vec<String> {
+        tags.into_iter().map(|t| t.name).collect()
     }
 
+    /// The data-loss case: a client sends back the tags it was SHOWN, and the
+    /// ones it was not shown must survive that.
     #[test]
-    fn vet_new_passes_existing_people_and_system_tags() {
+    fn an_unlisted_tag_is_hidden_everywhere_and_survives_a_retag() {
         let conn = test_conn();
         let a = task(&conn, "a");
-        attach(&conn, &a, "billable").unwrap();
-        for name in ["billable", "#Billable", "@sam", "decision", "agent-filed"] {
-            assert_eq!(vet_new(&conn, name).unwrap(), None, "{name}");
-        }
-    }
-
-    #[test]
-    fn vet_new_names_the_near_duplicate() {
-        let conn = test_conn();
-        let a = task(&conn, "a");
-        attach(&conn, &a, "certification").unwrap();
-        assert_eq!(
-            vet_new(&conn, "certs").unwrap(),
-            Some(NewTagIssue::NearDuplicate {
-                tag: "certs".into(),
-                existing: vec!["certification".into()],
-            })
-        );
-        assert_eq!(
-            vet_new(&conn, "roth").unwrap(),
-            Some(NewTagIssue::Unknown { tag: "roth".into() })
-        );
-    }
-
-    #[test]
-    fn vet_new_refuses_a_project_or_repo_folder_and_fields() {
-        let conn = test_conn();
-        tasks::create(
-            &conn,
-            &NewTask {
-                title: "x".into(),
-                project: Some("Artist Advisory".into()),
-                repo_path: Some("/Users/c/Projects/zen-mcp".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        for (name, project) in [("artist-advisory", "Artist Advisory"), ("ZenMCP", "zen-mcp")] {
-            match vet_new(&conn, name).unwrap() {
-                Some(NewTagIssue::ShadowsProject { project: p, .. }) => assert_eq!(p, project),
-                other => panic!("{name}: {other:?}"),
-            }
-        }
-        let issue = vet_new(&conn, "tripwire").unwrap().unwrap();
-        assert_eq!(issue, NewTagIssue::IsAField { tag: "tripwire".into() });
-        assert!(!issue.overridable());
-    }
-
-    #[test]
-    fn audit_trips_on_a_near_duplicate_and_on_a_burst_of_one_offs() {
-        let conn = test_conn();
-        let a = task(&conn, "a");
-        let shared = task(&conn, "shared");
-        // On two tasks, so it is vocabulary, not a one-off.
-        attach(&conn, &a, "billable").unwrap();
-        attach(&conn, &shared, "billable").unwrap();
-        attach(&conn, &a, "@sam").unwrap();
-        let clean = audit(&conn, 7).unwrap();
-        assert!(!clean.tripped(), "{}", clean.evidence());
-
-        for t in ["one", "two", "three", "four"] {
+        for t in ["legal", "cpa", "@sam", "decision", "sticky", "agent-filed"] {
             attach(&conn, &a, t).unwrap();
         }
-        assert!(!audit(&conn, 7).unwrap().tripped(), "four is under the limit");
-        attach(&conn, &a, "five").unwrap();
-        let burst = audit(&conn, 7).unwrap();
-        assert!(burst.tripped());
-        assert!(burst.evidence().contains("#five"), "{}", burst.evidence());
+        set_listed(&conn, "legal", true).unwrap();
 
-        let conn = test_conn();
-        let b = task(&conn, "b");
-        attach(&conn, &b, "invoice").unwrap();
-        attach(&conn, &b, "invoices").unwrap();
-        let dup = audit(&conn, 7).unwrap();
-        assert_eq!(dup.near_duplicates, vec![("invoice".to_string(), "invoices".to_string())]);
+        let shown = ["@sam", "agent-filed", "decision", "legal", "sticky"];
+        assert_eq!(names(for_task(&conn, &a).unwrap()), shown);
+        assert_eq!(by_task(&conn).unwrap()[&a], shown);
+        assert!(list_with_counts(&conn).unwrap().iter().all(|t| t.name != "cpa"));
+
+        set_for_task(&conn, &a, &["legal".into()]).unwrap();
+        assert_eq!(names(for_task(&conn, &a).unwrap()), ["legal"]);
+        assert!(has(&conn, &a, "cpa").unwrap(), "a tag the client never saw must stay");
+
+        set_listed(&conn, "cpa", true).unwrap();
+        assert_eq!(names(for_task(&conn, &a).unwrap()), ["cpa", "legal"], "listing it brings it back");
     }
 
-    /// Old tags the cleanup deliberately kept must not trip it every week —
-    /// only tags made inside the window are judged for being misplaced.
     #[test]
-    fn audit_judges_misplaced_tags_only_inside_the_window() {
+    fn a_listed_label_outlives_its_last_task_and_an_unlisted_one_does_not() {
         let conn = test_conn();
-        let a = tasks::create(
-            &conn,
-            &NewTask { title: "x".into(), project: Some("CXMail".into()), ..Default::default() },
-        )
-        .unwrap()
-        .id;
-        attach(&conn, &a, "cxmail").unwrap();
-        assert_eq!(audit(&conn, 7).unwrap().misplaced.len(), 1);
-        conn.execute("UPDATE tags SET created_at = datetime('now', '-30 days')", []).unwrap();
-        assert!(!audit(&conn, 7).unwrap().tripped());
+        set_listed(&conn, "Billable", true).unwrap();
+        gc(&conn).unwrap();
+        assert_eq!(listed(&conn).unwrap(), ["billable"]);
+        assert!(is_usable(&conn, "#Billable").unwrap());
+        assert!(is_usable(&conn, "@sam").unwrap() && is_usable(&conn, "sticky").unwrap());
+        assert!(!is_usable(&conn, "roth").unwrap());
+
+        set_listed(&conn, "billable", false).unwrap();
+        gc(&conn).unwrap();
+        assert!(get_by_name(&conn, "billable").unwrap().is_none());
+        assert!(set_listed(&conn, "@sam", true).is_err());
+    }
+
+    #[test]
+    fn renaming_a_listed_label_onto_a_hidden_tag_keeps_it_listed() {
+        let conn = test_conn();
+        let a = task(&conn, "a");
+        attach(&conn, &a, "taxes").unwrap();
+        set_listed(&conn, "tax", true).unwrap();
+        rename(&conn, "tax", "taxes").unwrap();
+        assert_eq!(listed(&conn).unwrap(), ["taxes"]);
     }
 }

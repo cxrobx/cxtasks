@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Folder, Plus, Sparkles } from "lucide-react";
+import { tagKind } from "@/lib/format";
 import { api } from "@/lib/tauri";
 import { useTaskStore } from "@/stores/taskStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -73,7 +74,7 @@ export const QuickAdd = forwardRef<HTMLTextAreaElement>(function QuickAdd(_props
           api.jev.assessCapture({
             text: input,
             projects: projects.map((p) => p.project),
-            tags: allTags.map((t) => t.name),
+            tags: allTags.map((t) => t.name).filter((n) => tagKind(n) === "label"),
           }),
           new Promise<null>((resolve) => {
             timer = setTimeout(() => resolve(null), CAPTURE_ENRICHMENT_BUDGET_MS);

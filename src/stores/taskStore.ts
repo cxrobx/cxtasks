@@ -252,6 +252,7 @@ interface TaskState {
   toggleTagFilter: (name: string) => Promise<void>;
   selectOnlyTag: (name: string) => Promise<void>;
   setTaskTags: (id: string, tags: string[]) => Promise<void>;
+  setTagListed: (name: string, listed: boolean) => Promise<string | null>;
   addDependency: (id: string, blockedById: string) => Promise<string | null>;
   removeDependency: (id: string, blockedById: string) => Promise<void>;
   addRelation: (
@@ -1066,6 +1067,22 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       await get().refresh();
     } catch (e) {
       set({ error: String(e) });
+    }
+  },
+
+  /** Add a label to the list, or take one off. Off hides it and leaves it on
+   * its tasks. Returns an error message on failure, else null. */
+  async setTagListed(name, listed) {
+    try {
+      await api.tags.setListed(name, listed);
+      if (!listed) {
+        // A chip for a label nothing shows would narrow the board invisibly.
+        set({ filters: get().filters.filter((f) => !(f.facet === "tag" && f.value === name)) });
+      }
+      await get().refresh();
+      return null;
+    } catch (e) {
+      return String(e).replace(/^Invalid input: /, "");
     }
   },
 

@@ -1,11 +1,11 @@
 import { Bot, Scale } from "lucide-react";
-import { AGENT_FILED_TAG, DECISION_TAG, tagLabel } from "@/lib/format";
+import { AGENT_FILED_TAG, DECISION_TAG, STICKY_TAG, tagLabel } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 /**
  * One tag as it reads inline — on a row and in the detail pane's chips.
  *
- * A label is `#billable` and a person is `@sam`, as before. The two SYSTEM
+ * A label is `#billable` and a person is `@sam`, as before. Two SYSTEM
  * tags render as marks instead (`SYSTEM_TAGS` in `lib/format.ts`): `decision`
  * is a warning-tinted "Decision", because it changes who may act on the task
  * (no agent will take it); `agent-filed` is a bot glyph with the meaning in its
@@ -28,6 +28,8 @@ export function TagMark({ name, className }: { name: string; className?: string 
       </span>
     );
   }
+  // A monitor's own setting (`TripwireField`), not something to read on a row.
+  if (lower === STICKY_TAG) return null;
   if (lower === AGENT_FILED_TAG) {
     return (
       <span
