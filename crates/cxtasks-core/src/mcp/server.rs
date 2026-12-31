@@ -1282,10 +1282,8 @@ fn format_line(t: &db::tasks::Task) -> String {
     if let Some(d) = t.due_at.as_deref() {
         bits.push(format!("due {d}"));
     }
-    // A STILL-PENDING defer is called out per row: without it a deferred task
-    // in an `all` listing is indistinguishable from an actionable one, and an
-    // agent reads it as workable now. A defer that has already passed is
-    // spent — printing it would label actionable work as waiting.
+    // Call out a STILL-PENDING defer per row, or a deferred task reads as actionable. A passed
+    // defer isn't printed.
     if let Some(d) = t.defer_until.as_deref() {
         if crate::recurrence::parse_iso(d).is_some_and(|dt| dt > chrono::Utc::now()) {
             bits.push(format!("deferred until {d}"));
@@ -1532,17 +1530,9 @@ fn format_detail(
     if let Some(p) = t.project.as_deref() {
         s.push_str(&format!("  project:    {p}\n"));
     }
-    // These two print the WRITABLE field name, not a prettier label, and that
-    // is the whole point of them. This output is read by agents (it is the MCP
-    // surface, never the app), and an agent that has just read a task writes
-    // back using the words the task showed it. Printing `due:` / `deferred:`
-    // for fields you set as `due_at` / `defer_until` taught every reader the
-    // wrong name at exactly the moment it was about to need the right one —
-    // and `deferred:` landing in the same aligned column as `status:` also
-    // made "deferred" read as a status value, which it has never been. Cost a
-    // real silent no-op write on T93, 2026-09-19. Keep the names exact; if a
-    // label here ever stops matching its `UpdateTaskParams` field, that is a
-    // bug, not a cosmetic choice.
+    // These print the WRITABLE field names (`due_at`, `defer_until`), because agents write back
+    // with the words they read; `deferred:` also read as a status and caused a silent no-op write.
+    // A label that stops matching its `UpdateTaskParams` field is a bug.
     if let Some(d) = t.due_at.as_deref() {
         s.push_str(&format!("  due_at:     {d}\n"));
     }
@@ -1612,10 +1602,8 @@ fn format_detail(
     if let Some(c) = t.completed_at.as_deref() {
         s.push_str(&format!("  completed:  {c}\n"));
     }
-    // Same rule as due_at/defer_until above: name the field you write it back
-    // with. "Notes" is the friendlier word and is what the app calls it, but
-    // nothing human reads this string, and an agent that sees "Notes:" reaches
-    // for `notes` — which update_task does not have.
+    // Name the field you write back: an agent that sees "Notes:" reaches for `notes`, which
+    // `update_task` does not have.
     if let Some(body) = t.body.as_deref().filter(|b| !b.trim().is_empty()) {
         s.push_str(&format!("\nNotes (write as `body`):\n{body}\n"));
     }
@@ -1753,10 +1741,7 @@ fn format_board_line(conn: &rusqlite::Connection, row: &db::projects::BoardRow) 
             m.total_count
         ));
     }
-    // A written update is garnish now, not the headline: it is reported when it
-    // exists and its absence is silent. The old line shouted NO UPDATE EVER
-    // POSTED, which described a reporting habit rather than the project, and
-    // read as an accusation on a board where nothing was actually wrong.
+    // A written update is reported when it exists; its absence is silent.
     if let Some(u) = &row.last_update {
         bits.push(format!(
             "last update {}: {}",
@@ -1879,12 +1864,8 @@ fn format_project_detail(
             (None, None) => String::new(),
         }
     ));
-    // `target_date:`, not `target:` — same rule as `format_detail`'s labels:
-    // this output is read by agents, and the label is the name they will write
-    // back with. `update_project` takes `target_date`, so `target:` sent a
-    // reader to a field that does not exist. Missed when `format_detail` was
-    // swept, and found by an adversarial review rather than by the test, which
-    // only ever looked at `format_detail`.
+    // `target_date:`, not `target:`: agents write back with the printed label, and
+    // `update_project` takes `target_date`.
     if let Some(d) = row.target_date.as_deref() {
         s.push_str(&format!("  target_date: {d}\n"));
     }
@@ -2079,15 +2060,9 @@ impl CxTasksMcp {
             None => None,
         };
 
-        // Guard the combination that would otherwise sit in the queue forever.
-        //
-        // A DETACHED task is the deliberate exception, and it is an explicit
-        // branch rather than a relaxed check: invariant 12 still refuses a
-        // background run outside a declared workspace, and a container mount
-        // set is one where `$HOME` is not. So no repo is legal only when
-        // somebody has said `detached` out loud — never as a consequence of
-        // leaving `repo_path` off, which is what filing from the wrong
-        // directory looks like.
+        // Guard the combination that would queue forever. No repo is legal only with an explicit
+        // `detached` (invariant 12), never by leaving `repo_path` off, which is what filing from
+        // the wrong directory looks like.
         if params.bg_allowed.unwrap_or(false) && repo_path.is_none() && !params.detached {
             return Err(McpError::invalid_params(
                 "bg_allowed requires repo_path — a background run needs a working directory. \
@@ -2105,11 +2080,9 @@ impl CxTasksMcp {
                 None,
             ));
         }
-        // `queued` is the runner's claim key, not a filing state — entering it
-        // here would skip every check `queue_background` runs first (invariant
-        // 16). Refuse with the remedy named, the `cancelled` precedent: the
-        // two-step keeps queueing an explicit second decision, and routes it
-        // through the shared guard path (`dispatch::queue_for_background`).
+        // `queued` is the runner's claim key, and entering it here would skip every
+        // `queue_background` check (invariant 16). Refuse and name the remedy
+        // (`dispatch::queue_for_background`).
         if params.status.as_deref().and_then(db::tasks::normalize_status) == Some("queued") {
             return Err(McpError::invalid_params(
                 "'queued' can't be set at filing time — file the task, then queue it with \
@@ -2130,15 +2103,9 @@ impl CxTasksMcp {
         };
         let tripwire_every = parse_cadence(params.tripwire_check_every.as_deref())?.flatten();
 
-        // Resolve the project from the DIRECTORY, not from its name. The caller
-        // knows a cwd; only the database knows that `~/Projects/finance-app` is
-        // pocketbuddy. Guessing from the basename — which is what the parameter
-        // docs used to ask for — manufactures a project per repo whose folder
-        // doesn't match its product name, permanently split from the real one.
-        //
-        // An explicit `project` still wins: a task can legitimately be filed
-        // against a repo while belonging to another project. `owner` is kept so
-        // the reply can SAY that happened rather than silently picking a side.
+        // Resolve the project from the DIRECTORY, not its basename, or a folder named unlike its
+        // product gets a split duplicate project.
+        // An explicit `project` still wins; `owner` is kept so the reply can say so.
         let given = params.project.as_deref().map(str::trim).filter(|s| !s.is_empty());
         // Whether the CALLER named a workspace, captured before `repo_path` moves
         // into `NewTask` — `create` fills a blank one from the project's primary
@@ -2223,28 +2190,21 @@ impl CxTasksMcp {
                     .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
             }
             if self_initiated {
-                // The persisted trace of the reason (invariant 28). `attach` is
-                // an upsert plus INSERT OR IGNORE, so a caller who also passed
-                // the tag by hand is harmless; `tags`/`task_tags` are synced
-                // tables, so the mark travels with the row.
+                // Persisted trace of the reason (invariant 28). `attach` is idempotent, and the
+                // tag tables sync with the row.
                 db::tags::attach(&conn, &task.id, AGENT_FILED_TAG)
                     .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
             }
             if let Some(blockers) = params.blocked_by.as_ref() {
                 for b in blockers {
-                    // T-numbers accepted here too, which is what makes
-                    // `/breakdown` workable: it files tasks in topological order
-                    // and names each new task's blockers by the T-numbers the
-                    // previous `file_task` calls just printed.
+                    // T-numbers are accepted, so `/breakdown` can name blockers by the numbers
+                    // earlier `file_task` calls printed.
                     let blocker_id = self.resolve_task_id(b)?;
                     db::deps::add(&conn, &task.id, &blocker_id)
                         .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
                 }
             }
-            // Two steps rather than passing a `section_id` into the INSERT: the
-            // caller names a section by NAME, and resolving that name to an id
-            // means creating it when it doesn't exist. `NewTask.section_id`
-            // stays None and this moves the task afterwards.
+            // Two steps because the section is given by NAME and may need creating first.
             if let Some(section) = params
                 .section
                 .as_deref()
@@ -2616,14 +2576,9 @@ impl CxTasksMcp {
             model: params.model.map(Some),
             section_id: None,
             blocked_reason: params.blocked_reason.map(Some),
-            // Deliberately NOT a parameter on `update_task`, and not on
-            // `file_task` either. Nothing is reviewable at filing time, so the
-            // only value an agent could set is one `queue_background` refuses —
-            // and a background run able to arm a review on its own task closes
-            // exactly the loop invariant 18 exists to prevent. `update_task`
-            // isn't in `BACKGROUND_TOOLS` today, so keeping the parameter off
-            // leaves that two changes away rather than one. Every parameter
-            // description is also paid on every interactive session, forever.
+            // Deliberately not a parameter on `update_task` or `file_task`: a background run able
+            // to arm a review on its own task closes the loop invariant 18 prevents. Each
+            // parameter description also costs every session.
             bg_intent: None,
             // `-1` is the CLEAR sentinel — the one thing a plain `Option<i64>`
             // cannot otherwise express, since JSON `null` and an omitted key
@@ -2649,10 +2604,8 @@ impl CxTasksMcp {
         let task_id = self.resolve_task_id(&params.task_id)?;
 
         if queue_requested {
-            // Ordinary edits in the same call are applied FIRST, so a
-            // `repo_path` passed alongside the queue request is what the
-            // guards see. Skipped when the call carries nothing else — an
-            // empty patch would still bump `updated_at` for no reason.
+            // Ordinary edits apply FIRST so the guards see a `repo_path` passed with the queue
+            // request. Skip an empty patch, which would still bump `updated_at`.
             let has_field_edits = patch.title.is_some()
                 || patch.body.is_some()
                 || patch.priority.is_some()
@@ -2891,16 +2844,10 @@ impl CxTasksMcp {
             let conn = self.open_db()?;
             let internal = |e: crate::error::AppError| McpError::internal_error(format!("{e}"), None);
 
-            // **The ownership check runs BEFORE the project is created**, or a
-            // refused mapping leaves a brand-new empty project behind — the
-            // exact duplicate this tool's description warns against,
-            // manufactured by the guard meant to prevent it.
-            //
-            // It also has to be `for_repo_path`, not `add_repo`'s own check.
-            // That one keys on the UNIQUE index, so it catches only an EXACT
-            // path collision — a *subdirectory* of another project's repo
-            // sails past it and becomes a competing row that then wins every
-            // lookup beneath itself, because resolution is longest-prefix.
+            //  *The ownership check runs BEFORE the project is created**, or a refusal leaves a
+            // *new empty duplicate project.
+            // It must be `for_repo_path`, not `add_repo`'s check, which misses a *subdirectory* of
+            // another project's repo that would then win every lookup beneath it.
             let claimed = match repo.as_deref() {
                 Some(path) => db::projects::for_repo_path(&conn, path).map_err(internal)?,
                 None => None,
@@ -2938,10 +2885,8 @@ impl CxTasksMcp {
                 }
             };
 
-            // `claimed` being Some here means the path already resolves to this
-            // same project — either as its own row or through a parent repo.
-            // Adding it again would at best duplicate a row and at worst pin
-            // every lookup to a subdirectory, so the work is already done.
+            // `claimed` being Some means the path already resolves to this project; adding it
+            // again would duplicate a row or pin lookups to a subdirectory.
             let mapping = match (repo.as_deref(), claimed.is_some()) {
                 (Some(path), false) => Some(
                     db::projects::add_repo(&conn, &project.name, path, false)
@@ -3025,19 +2970,14 @@ impl CxTasksMcp {
                 ));
             };
 
-            // Kind FIRST, deliberately. Promoting to an area clears the parent,
-            // target date and closure, so running it after those in the same
-            // call would silently discard what the caller just asked for —
-            // whereas this order lets one call demote a node and date it.
+            // Kind FIRST: promoting to an area clears parent, target date and closure, which would
+            // discard values set earlier in the same call.
             if let Some(raw) = params.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
                 let kind = db::projects::ProjectKind::parse(raw).map_err(bad)?;
                 db::projects::set_kind(&conn, &name, kind).map_err(bad)?;
             }
-            // An empty string is the clear sentinel, for `clear_or_set`'s reason
-            // one type over: JSON `null` and an omitted key both deserialize to
-            // `None`, so without it "no area" would be unsayable from a session.
-            // Empty is safe as the sentinel because `projects::normalize` refuses
-            // an empty name, so it can never collide with a real one.
+            // An empty string means clear, since JSON `null` and an omitted key are both `None`.
+            // It can't collide: `projects::normalize` refuses an empty name.
             if let Some(raw) = params.parent.as_deref().map(str::trim) {
                 let parent = if raw.is_empty() { None } else { Some(raw) };
                 db::projects::set_parent(&conn, &name, parent).map_err(bad)?;
@@ -3360,11 +3300,9 @@ impl CxTasksMcp {
         let mut conn = self.open_db()?;
         let removing = params.remove.unwrap_or(false);
         if removing {
-            // A removal is `set_task_tags` with what remains — the verb the
-            // peer already replays — never `db::tags::detach`, whose delete
-            // was never queued and came back on the next pull (2026-12-01).
-            // An existing verb rather than a new one, so a hub on an older
-            // build can still apply it.
+            // A removal is `set_task_tags` with what remains, never `db::tags::detach`, whose
+            // delete was never queued and came back on the next pull. An existing verb, so an
+            // older hub can apply it.
             let drop: Vec<String> = params.tags.iter().map(|t| db::tags::normalize(t)).collect();
             let current: Vec<String> = db::tags::for_task(&conn, &task_id)
                 .map_err(|e| McpError::internal_error(format!("{e}"), None))?
@@ -3416,14 +3354,9 @@ impl CxTasksMcp {
         let handoff = params.handoff.unwrap_or(false);
         let len = body.chars().count();
 
-        // **A background run cannot reroute its handoff through here**, and the
-        // reason is ordering rather than tidiness. Its handoff is captured from
-        // the CLI's final message and written by `runner::finish_run` when the
-        // run ends; a note filed mid-run would land on a row with a LATER
-        // `started_at` than the background run's own, so `history_block` — which
-        // replays `finished.first()` — would hand the next agent this note and
-        // call it the handoff, permanently. Gated here rather than by the
-        // router because a router removes tools, not parameters.
+        //  *A background run cannot reroute its handoff through here**: its note would have a
+        //  LATER `started_at`, so `history_block` would replay it as the handoff. Gated here
+        // *because a router removes tools, not parameters.
         if handoff && self.mode.is_unattended() {
             return Err(McpError::invalid_params(
                 "`handoff: true` is for foreground sessions only, and nothing was written. \
@@ -3564,10 +3497,8 @@ impl CxTasksMcp {
                 repo_path: parent.repo_path.clone(),
                 // Out-of-scope work stays visible when the source is archived.
                 parent_id: None,
-                // **Forced, not defaulted.** A follow-up that could itself run
-                // unattended closes the loop: the runner drains it, that run files
-                // more, and nothing in the system stops it. A human opens the gate
-                // or it stays shut.
+                //  *Forced, not defaulted.** A follow-up that could run unattended lets runs file
+                // *more runs with nothing to stop it; a human opens the gate.
                 bg_allowed: Some(false),
                 bg_writes_allowed: Some(false),
                 bg_shell_allowed: Some(false),
@@ -3906,12 +3837,9 @@ mod tests {
                 "{forbidden} must not exist in a background run: {bg:?}"
             );
         }
-        // **A parameter is not a tool, and this test must not grow to cover
-        // one.** `comment_task` gained `handoff`, which a background run is
-        // refused — but a router removes routes, never fields, so that gate
-        // lives in the handler and is pinned by
-        // `a_background_run_cannot_reroute_its_handoff_through_comment_task`.
-        // The count above stays 3.
+        //  *This test must not grow to cover parameters**: the `handoff` refusal lives in the
+        //  handler, pinned by `a_background_run_cannot_reroute_its_handoff_through_comment_task`.
+        // *The count above stays 3.
     }
 
     /// **Instructions are served to an interactive session and withheld from a
@@ -5575,11 +5503,8 @@ mod tests {
         surface: &str,
     ) {
         for label in header_labels(out) {
-            // Checked FIRST, and kept out of `read_only`: a label listed as
-            // read-only is ACCEPTED by the check below, so filing the old
-            // broken labels there would have made the guard permit exactly
-            // what it exists to forbid. They are their own list for that
-            // reason.
+            // Checked FIRST and kept out of `read_only`, because a label listed there is ACCEPTED
+            // by the check below; filing the broken labels there would permit what this forbids.
             assert!(
                 !forbidden.contains(&label.as_str()),
                 "{surface} prints `{label}:` — that is a label this fix \

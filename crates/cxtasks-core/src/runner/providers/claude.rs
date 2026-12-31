@@ -1,9 +1,4 @@
-//! The Claude Code provider — `claude -p`, unchanged from the pre-Codex runner.
-//!
-//! Everything here was already load-bearing before there was a second provider;
-//! the move into this module is a relocation, not a rewrite. The comments that
-//! explain *why* each flag is present travel with the code, because that is the
-//! only place they mean anything.
+//! The Claude Code provider, `claude -p`. The flag comments explain why each flag is there.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -13,34 +8,21 @@ use crate::runner::providers::{
     bounded, command_label, RunRequest, RunSummary, StopReason, TraceEvent,
 };
 
-/// Write the one-server `--mcp-config` into the run's scratch dir.
-///
-/// A file rather than inline JSON: the flag accepts both, but a path is what
-/// shows up legibly in `ps` and in the run's own scratch dir when something has
-/// gone wrong, and it sidesteps quoting a JSON blob through the argv.
-///
-/// `env` is set **explicitly** rather than relying on the child inheriting the
-/// var this same `Command` sets. Inheritance is how it works today, but the
-/// reduced tool surface is a safety property and it must not rest on how the
-/// CLI happens to spawn its servers.
+/// Writes the one-server `--mcp-config` to the run's scratch dir, a file so it is legible when
+/// debugging.
+/// `env` is set **explicitly**: the reduced tool surface is a safety property and must not rest on
+/// env inheritance.
 fn mcp_config_path(req: &RunRequest) -> Option<std::path::PathBuf> {
-    // An interpretation gets NO server, which under `--strict-mcp-config` means
-    // no MCP tools at all. It does not need one: the runner writes its final
-    // message onto the task itself, exactly as it records a check's verdict, so
-    // handing it `comment_task` would add a way to write without adding a way
-    // to say anything new. Returning `None` here is also what makes
-    // `denied_for_interpret`'s claim complete — otherwise "zero tools" would
-    // mean "zero tools plus whatever the router serves".
+    // An interpretation gets NO server (so no MCP tools under `--strict-mcp-config`): the runner
+    // records its final message itself. Required for `denied_for_interpret`'s "zero tools" to be
+    // true.
     if matches!(req.kind, super::RunKind::Interpret | super::RunKind::Brief) {
         return None;
     }
     let bin = super::writeback_binary()?;
     let mut servers = serde_json::Map::new();
-    // The name here is what `mcp__cxtasks__*` in the tool grant refers to —
-    // see `mcp::server::BACKGROUND_TOOLS_CSV`. The env var picks the router:
-    // a check gets `CHECK_ENV` and therefore ONE tool (`get_task`) — no way
-    // to comment, no way to file — because a verdict is not a handoff and a
-    // check must not be able to write anything but its final message.
+    // The name is what `mcp__cxtasks__*` refers to (`mcp::server::BACKGROUND_TOOLS_CSV`). A check
+    // gets `CHECK_ENV`, so only `get_task`: it must write nothing but its final message.
     let mode_env = match req.kind {
         super::RunKind::Work => crate::mcp::server::BACKGROUND_ENV,
         super::RunKind::Check => crate::mcp::server::CHECK_ENV,
@@ -58,12 +40,9 @@ fn mcp_config_path(req: &RunRequest) -> Option<std::path::PathBuf> {
         }),
     );
 
-    // Whatever this task was explicitly granted, and nothing else. Combined
-    // with `--strict-mcp-config` below, this file is the COMPLETE set of MCP
-    // servers the run can see — the user's own ~/.claude.json is ignored
-    // entirely, which is what stops an unattended run discovering that cxmail
-    // can send email. For a detached run it is also the whole answer to "what
-    // can this reach", since there is no repo doing that job.
+    // Only what the task was granted. With `--strict-mcp-config`, this file is the COMPLETE MCP
+    // set; ~/.claude.json is ignored, so an unattended run can't discover that cxmail can send
+    // email.
     for extra in &req.extra_mcp {
         servers.insert(
             extra.name.to_string(),
@@ -80,10 +59,8 @@ fn mcp_config_path(req: &RunRequest) -> Option<std::path::PathBuf> {
 /// One `claude -p` invocation.
 pub fn command(cli: &Path, req: &RunRequest) -> Command {
     let tier = req.tier;
-    // A check's grant is pinned by its KIND, not by the task's tier: the tier
-    // is what the task's work asked for, and a check evaluating a write-enabled
-    // task must not inherit `Edit`. `allowed_for_check` names only the read
-    // tools plus `get_task`; `denied_for_check` is the whole dangerous list.
+    // A check's grant is pinned by its KIND, not the task's tier, so checking a write-enabled task
+    // never inherits `Edit`.
     let (allowed, denied) = match req.kind {
         super::RunKind::Work => (tier.allowed_with_writeback(), tier.denied()),
         super::RunKind::Check => (
@@ -112,63 +89,34 @@ pub fn command(cli: &Path, req: &RunRequest) -> Command {
     if !allowed.is_empty() {
         cmd.arg("--allowedTools").arg(&allowed);
     }
-    // The half that actually enforces. `--allowedTools` is additive over
-    // the user's `~/.claude/settings.json`, so without this an unattended
-    // "read-only" run inherits every `Bash(...)` rule Chris ever approved
-    // in an interactive session — measured: it ran `echo` and wrote a file.
-    // See `ToolTier`.
+    // The half that enforces. `--allowedTools` is additive over `~/.claude/settings.json`, so
+    // without this a "read-only" run inherits approved `Bash(...)` rules and can write files. See
+    // `ToolTier`.
     cmd.arg("--disallowedTools").arg(denied);
 
-    // Explicit model: unattended runs default to Sonnet rather than
-    // inheriting the session default (often Opus), which drains the
-    // subscription limit far faster for the same mechanical work. Always
-    // populated on this path — unlike Codex, where a missing model means "let
-    // the CLI decide".
+    // Explicit model: unattended runs default to Sonnet, not the session default, to spare the
+    // subscription limit. Always set here, unlike Codex.
     if let Some(model) = req.model.as_deref().filter(|m| !m.trim().is_empty()) {
         cmd.arg("--model").arg(model);
     }
 
-    // Don't load the user's ~20 global MCP servers. Three reasons, in
-    // order of importance:
-    //  1. Blast radius. `--allowedTools` blocks EXECUTION (verified: the
-    //     agent answers "NONE" when asked for email/finance tools), but the
-    //     definitions are still in context — the agent can see that cxmail
-    //     can send email and that browser control exists. An unattended run
-    //     should not be told those capabilities are nearby.
-    //  2. CPU. meeting-copilot measured ~6.7s → ~0.66s per spawn from this
-    //     flag alone, and concurrent spawns thrash without it.
-    //  3. Tokens. Worth ~6k of cache-write per run; real but the smallest
-    //     of the three.
-    // Foreground dispatch deliberately does NOT use this: those sessions need
-    // the full cxtasks MCP so they can call complete_task.
-    //
-    // **`--strict-mcp-config` means "only what --mcp-config names", not "no
-    // MCP at all"** — which is what lets an unattended run keep every reason
-    // above while still being able to write back. The config below names one
-    // server, and that server hands out three tools (see
-    // `mcp::server::BACKGROUND_TOOLS`); the ~5.3k of definitions the full
-    // 15-tool surface would cost drops to ~550 tokens, and `complete_task` is
-    // absent from the router rather than deny-listed, so the self-completion
-    // race that was observed live cannot be re-entered by prompt.
-    //
-    // If the binary isn't beside us the flag stays on with no config, which is
-    // exactly the old behaviour: no tools, run still works, handoff travels in
-    // the final message. `prompt_tail` is told which case it's in so it never
-    // instructs an agent to call a tool it doesn't have.
+    // Don't load the user's global MCP servers: blast radius (definitions alone tell the agent
+    // capabilities like cxmail are nearby), spawn CPU and tokens. Foreground dispatch doesn't use
+    // this; it needs `complete_task`.
+    //  *`--strict-mcp-config` means "only what --mcp-config names"**, so the run can still write
+    //  back through one server (`mcp::server::BACKGROUND_TOOLS`). `complete_task` is absent from
+    // *the router, not deny-listed, closing the self-completion race.
+    // Without the binary the flag stays on with no config, and `prompt_tail` is told so.
     if let Some(config) = mcp_config_path(req) {
         cmd.arg("--mcp-config").arg(config);
     }
     cmd.arg("--strict-mcp-config")
-        // Bound runaway multi-turn burn. Each turn re-sends the reloaded
-        // CLAUDE.md, so cost scales with turns: a measured single-turn call was
-        // ~89k tokens while a few-turn tool-using run hit ~234k. Without a
-        // ceiling one confused task can spend the whole daily budget.
+        // Bound runaway multi-turn burn: cost scales with turns, and one confused task could spend
+        // the daily budget.
         .arg("--max-turns")
         .arg(req.max_turns.to_string())
-        // Belt-and-braces marker for a `PreToolUse` hook (see
-        // `~/.claude/hooks/`), not the primary gate — the tool grant above
-        // is. Hook scripts inherit this process's env, so a hook keyed on
-        // this var is a no-op for the user's own interactive sessions.
+        // Marker for a `PreToolUse` hook (`~/.claude/hooks/`), a backstop; the tool grant is the
+        // primary gate.
         .env("CXTASKS_BACKGROUND_RUN", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -182,14 +130,8 @@ pub fn command(cli: &Path, req: &RunRequest) -> Command {
     cmd
 }
 
-/// The background-Claude tail of the seed prompt.
-///
-/// Deliberately the OPPOSITE instruction from the foreground path. The runner
-/// captures the final message from the stream and marks the task
-/// `needs_review`; a human decides whether it's actually done. If the agent
-/// called `complete_task` itself it would (a) race the runner's status write
-/// and (b) skip that review entirely — observed live, a background task marked
-/// itself `done` and left the run row dangling.
+/// Background tail of the seed prompt, the OPPOSITE of foreground: don't call `complete_task`. It
+/// would race the runner's status write and skip human review.
 pub fn prompt_tail(task: &Task) -> String {
     let mut s = String::new();
     if !task.bg_writes_allowed && !task.bg_shell_allowed {
@@ -215,31 +157,18 @@ pub fn prompt_tail(task: &Task) -> String {
     s
 }
 
-/// What to leave behind — the half of the tail that isn't about permissions.
-///
-/// **The old version asked for "a short summary", and that was the bug.** A
-/// background run ends with the task in `in_review` and its result filed on the
-/// run row, and the next agent dispatched against that task gets the original
-/// seed prompt back. So "short" optimised the one artifact that has to carry
-/// everything the run learned, and a second delegate re-derived it all from
-/// scratch. What is wanted is a handoff: enough that someone with none of this
-/// context can act without repeating the investigation.
-///
-/// Split out and taking `has_tools` explicitly so it can be tested both ways
-/// without a filesystem: a prompt that tells an agent to call
-/// `mcp__cxtasks__file_followup` when the MCP binary isn't beside the runner is
-/// worse than one that never mentions it — the agent burns turns on a tool that
-/// isn't there and then reports failure for a reason unrelated to the task.
+/// What to leave behind: a full handoff, not "a short summary", or the next agent re-derives
+/// everything.
+/// `has_tools` is explicit so it is testable: naming `mcp__cxtasks__file_followup` when the binary
+/// is missing wastes turns and reports a false failure.
 pub fn handoff_tail(task: &Task, has_tools: bool) -> String {
     let mut s = String::new();
     // Permissions constrain what can be done, not what the task requested.
     // A read-only run must distinguish completed research from unfinished action.
     let investigating = !task.bg_writes_allowed && !task.bg_shell_allowed;
     let reviewing = task.bg_intent.is_review();
-    // The opening-line ask stays ONE paragraph and swaps its noun — outcome
-    // becomes verdict. `runner::handoff_summary` lifts that line verbatim into
-    // the comment log, so a second competing "START WITH…" bolted on below
-    // would make every review's comment-log line a preamble.
+    // ONE opening-line ask, swapping outcome for verdict: `runner::handoff_summary` lifts that
+    // line into the comment log.
     let opener = if reviewing {
         "START WITH ONE SENTENCE giving your VERDICT. That opening line is lifted verbatim \
          into the task's history and is the only thing shown before someone opens the full \
@@ -253,14 +182,8 @@ pub fn handoff_tail(task: &Task, has_tools: bool) -> String {
          lib/webhook.ts:88\"), not a restatement of the title. Do not open with a \
          heading.\n\n"
     };
-    // **Two readers, so two parts** (2026-11-04). This used to ask for one
-    // handoff "for a fresh agent with none of your context" — complete, cited,
-    // every assumption listed — and that is what a person then read on a
-    // phone: a multi-section report with the one decision buried halfway down.
-    // The person needs a chat-length reply; the next run needs the record. The
-    // reply comes first and short; the record goes under `## Details`, which
-    // both apps fold away and `history_block` replays in full, so invariant
-    // 18's handoff loses nothing.
+    //  *Two readers, two parts**: a short reply first for the person, then the record under `##
+    // *Details`, which apps fold away and `history_block` replays in full (invariant 18).
     s.push_str(
         "Your FINAL MESSAGE is the result. It is captured automatically, shown to the \
          person who asked (often on a phone), and replayed in full to the next run on this \
@@ -291,13 +214,9 @@ pub fn handoff_tail(task: &Task, has_tools: bool) -> String {
          code, paths and commands go in backticks (outside them `Vec<String>` shows as \
          \"Vec\").\n",
     );
-    // **The deliverable is where this would have shipped broken.** `investigating`
-    // is true for every DEFAULT review — read-only is what arming one preselects
-    // — so without the review arm first, a reviewer is told "the plan IS the
-    // deliverable", i.e. to redo the planning work it was dispatched to audit.
-    // Matched on the PAIR so the review arm covers every tier: a write-capable
-    // review still holds `Edit`, and being told to write a critique while
-    // holding it pulls straight into fixing.
+    // The review arm must come first: a default review is read-only, so `investigating` would tell
+    // the reviewer "the plan IS the deliverable" and it would redo the work. Covers every tier, or
+    // a write-capable review starts fixing.
     match (reviewing, investigating) {
         (true, _) => s.push_str(
             "\nThe VERDICT is the deliverable — not a better plan, and not the work. In the \
@@ -344,16 +263,9 @@ pub fn handoff_tail(task: &Task, has_tools: bool) -> String {
     s
 }
 
-/// Every tool this runner knows about, for the salvage's `--disallowedTools`.
-///
-/// The salvage has exactly ONE turn. Any tool call consumes it and the salvage
-/// then produces nothing at all, so "no tools" is **correctness** here rather
-/// than caution — the same reasoning as `--max-turns 1` itself, one level down.
-///
-/// Derived from the union of the runner's dangerous list and the widest tier's
-/// grant, so a new entry in either is denied here without a second edit. Naming
-/// them is what enforces: omission is not denial (invariant 7), and the read
-/// tools in particular are in nobody's deny list otherwise.
+/// Every known tool, for the salvage's `--disallowedTools`. It has exactly ONE turn, so any tool
+/// call would waste it.
+/// Derived from the dangerous list and widest grant; omission is not denial (invariant 7).
 fn salvage_denied() -> String {
     let mut names: Vec<&str> = crate::runner::DANGEROUS_TOOLS.to_vec();
     for tool in crate::runner::ToolTier::Write.allowed().split(',') {
@@ -364,19 +276,10 @@ fn salvage_denied() -> String {
     names.join(",")
 }
 
-/// One extra turn, resuming a cut-off session purely to get the handoff out.
-///
-/// **Why this is safe only after a turn cutoff.** `error_max_turns` means the
-/// loop ended cleanly *between* turns, so the transcript is well-formed and
-/// `--resume` picks it up. A wall-clock kill can leave a `tool_use` with no
-/// matching `tool_result`, which makes resume 400 — not a thing to discover at
-/// the end of a twenty-minute run. And a run stopped by the *token* ceiling
-/// never salvages at all: spending another turn immediately after a spend guard
-/// fires is incoherent.
-///
-/// No `--mcp-config` (so `--strict-mcp-config` leaves the run with no MCP at
-/// all), because the write-back tools are tools like any other and there is one
-/// turn to spend.
+/// One extra turn resuming a cut-off session for its handoff.
+/// Safe only after a turn cutoff: a wall-clock kill can leave a `tool_use` with no `tool_result`
+/// (resume gets a 400), and after a token ceiling more spend is incoherent.
+/// No `--mcp-config`, so no MCP at all.
 pub fn salvage_command(cli: &Path, req: &RunRequest, task: &Task, session_id: &str) -> Command {
     let mut cmd = Command::new(cli);
     cmd.current_dir(&req.repo)
@@ -404,14 +307,8 @@ pub fn salvage_command(cli: &Path, req: &RunRequest, task: &Task, session_id: &s
     cmd
 }
 
-/// The salvage's prompt: the cutoff notice, then [`handoff_tail`] **verbatim**.
-///
-/// Reusing the whole tail rather than restating a shorter version of it is the
-/// point — invariant 18 turns on there being exactly one definition of what a
-/// handoff is, and a second, terser copy here would be the one that drifted.
-/// `has_tools: false` is not a degradation either: it is literally true of this
-/// invocation, and it is already the branch that says the final message is the
-/// only channel.
+/// The cutoff notice, then [`handoff_tail`] **verbatim**, so there is one definition of a handoff
+/// (invariant 18). `has_tools: false` is literally true here.
 pub fn salvage_prompt(task: &Task) -> String {
     format!(
         "Your run was stopped at its turn ceiling before you finished. This is ONE extra \
@@ -422,11 +319,8 @@ pub fn salvage_prompt(task: &Task) -> String {
     )
 }
 
-/// Fold one line of `--output-format stream-json` into the summary.
-///
-/// The stream is one JSON object per line. Every field is optional because the
-/// exact shape has changed across CLI versions — an unrecognized line is
-/// skipped, never fatal.
+/// Folds one `stream-json` line into the summary. The shape has changed across CLI versions, so
+/// unrecognized lines are skipped, never fatal.
 pub fn absorb_line(summary: &mut RunSummary, line: &str) -> Vec<TraceEvent> {
     let mut events = Vec::new();
     let line = line.trim();
@@ -478,19 +372,9 @@ pub fn absorb_line(summary: &mut RunSummary, line: &str) -> Vec<TraceEvent> {
             if let Some(r) = v.get("result").and_then(|r| r.as_str()) {
                 summary.result_text = Some(r.to_string());
             }
-            // **The terminating event's `subtype` is where a stopped run says
-            // why**, and reading only `result` threw that away. An
-            // `error_max_turns` result carries NO `result` field at all — it
-            // announces itself through `subtype`/`is_error` — and stderr on
-            // that path is empty, so the run was recorded as a bare `failed`
-            // with five lines of narration and nothing that named the ceiling.
-            // Diagnosing one took a dig through
-            // `~/.claude/projects/…/<session>.jsonl` for a `max_turns_reached`
-            // line that never reaches this stream.
-            //
-            // Handled generally rather than for this one subtype: every other
-            // `error_*` is invisible today for exactly the same reason, so an
-            // unrecognized one at least names itself.
+            //  *The terminating `subtype` says why a run stopped.** `error_max_turns` has NO
+            //  `result` field and empty stderr. Handle every `error_*`, so an unknown one at least
+            // *names itself.
             match v.get("subtype").and_then(|s| s.as_str()) {
                 Some("error_max_turns") => {
                     let n = |keys: [&str; 2]| {
@@ -631,13 +515,8 @@ mod tests {
             .collect()
     }
 
-    /// **What replaces the repo gate is the tool surface.**
-    ///
-    /// `--strict-mcp-config` means "only what `--mcp-config` names", so this
-    /// file is the COMPLETE set of MCP servers a run can see — the user's own
-    /// ~/.claude.json is ignored. A detached run has no repo doing the bounding,
-    /// so this file IS the bound, and the default of nothing-but-write-back is
-    /// the reason an ungranted detached run can read nothing at all.
+    ///  *The tool surface replaces the repo gate**: with `--strict-mcp-config` this file is the
+    /// *COMPLETE MCP set, so an ungranted detached run can read nothing.
     #[test]
     fn the_mcp_config_names_exactly_what_was_granted_and_nothing_else() {
         let scratch = std::env::temp_dir().join(format!("cxtasks-mcpcfg-{}", uuid::Uuid::new_v4()));
@@ -704,11 +583,8 @@ mod tests {
         assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert!(args.contains(&"--max-turns".to_string()));
 
-        // The write-back tools ride in `--allowedTools` at EVERY tier. An MCP
-        // tool named in neither `--allowedTools` nor the user's settings is a
-        // permission prompt, and an unattended run has nobody to answer it — so
-        // the tool would simply never fire, silently. Leaving a handoff must
-        // not depend on whether the run was allowed to edit files.
+        // Write-back tools are in `--allowedTools` at EVERY tier: an unlisted MCP tool is a prompt
+        // nobody answers.
         let allowed = args
             .iter()
             .position(|a| a == "--allowedTools")
@@ -819,11 +695,8 @@ mod tests {
         assert_eq!(s.error_text, None);
     }
 
-    /// The salvage's whole value is that it can only WRITE. One turn is
-    /// available, so any tool call spends it and the salvage produces nothing —
-    /// which means an un-denied tool doesn't degrade the feature, it silently
-    /// removes it. `--disallowedTools` is the half that enforces (invariant 7),
-    /// and the read tools are in nobody else's deny list.
+    /// The salvage can only WRITE: one turn, so an un-denied tool silently removes the feature.
+    /// `--disallowedTools` enforces (invariant 7), read tools included.
     #[test]
     fn the_salvage_resumes_with_one_turn_and_no_tools_at_all() {
         let task = task_with(true, true);
@@ -978,10 +851,8 @@ mod tests {
         assert!(p.contains("FINAL MESSAGE is the result"));
     }
 
-    /// The tail has to match what the run can actually reach. A prompt that
-    /// names `file_followup` in a tree where the MCP binary was never built
-    /// (or never copied into the bundle — gotcha #5) burns turns on a tool
-    /// that isn't there, then reports a failure unrelated to the task.
+    /// The tail must match what the run can reach: the MCP binary may be unbuilt or not copied into
+    /// the bundle (gotcha #5).
     #[test]
     fn the_tail_only_names_the_write_back_tools_when_they_exist() {
         let t = task_with(false, false);
@@ -1002,15 +873,9 @@ mod tests {
         );
     }
 
-    /// **The ship-blocking one.** `investigating` is `!writes && !shell`, which
-    /// is true for every DEFAULT review — read-only is exactly what arming one
-    /// preselects. So without the review branch the reviewer is handed "the plan
-    /// IS the deliverable", i.e. told to redo the planning work it was
-    /// dispatched to audit: the failure this whole feature exists to prevent,
-    /// one level down.
-    ///
-    /// Paired with the work-tier assertion so the "fix" cannot be deleting the
-    /// read-only branch instead of branching it.
+    ///  *Ship-blocking**: a default review is read-only, so without the review branch it is told
+    ///  "the plan IS the deliverable". The work-tier assertion stops a fix that deletes the
+    /// *read-only branch.
     #[test]
     fn a_review_is_asked_for_a_verdict_rather_than_a_plan() {
         let mut reviewing = task_with(false, false);
@@ -1048,10 +913,8 @@ mod tests {
         assert!(!write_tail.contains(super::super::super::completion::MARKER));
     }
 
-    /// `runner::handoff_summary` lifts the opening line verbatim into the
-    /// comment log. Bolting on a SECOND "START WITH ONE SENTENCE" instead of
-    /// parameterising the one that exists makes every review's comment-log line
-    /// a preamble about how to write, rather than the verdict.
+    /// `runner::handoff_summary` lifts the opening line, so a SECOND "START WITH ONE SENTENCE"
+    /// would make review log lines preamble instead of verdict.
     #[test]
     fn a_review_opens_with_the_verdict_because_that_is_what_the_comment_log_shows() {
         let mut reviewing = task_with(false, false);

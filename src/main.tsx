@@ -4,22 +4,15 @@ import App from "./App";
 import { applyDensity, applyTheme, readDensity, readTheme, startGlass } from "@/stores/uiStore";
 import "./styles/globals.css";
 
-// Apply the saved theme BEFORE the first render, not from an effect. An effect
-// runs after the initial paint, so a user on light would see one dark frame at
-// every launch. This also makes the one native `set_native_appearance` call that
-// corrects the window's dark boot default (see `lib.rs`'s setup comment).
-// `applyTheme` also applies the saved transparency — the pane alphas depend on
-// which theme is active, so the two are set together and there is no separate
-// call to forget here.
+// Apply theme and transparency BEFORE first render, or light users see a dark frame; also corrects
+// the
+// dark boot default (see `lib.rs`).
 applyTheme(readTheme());
 // Before the first paint for the same reason: the attribute drives row
 // padding, so applying it later makes the list re-flow on every launch.
 applyDensity(readDensity());
 
-// WKWebView's default context menu is the developer one ("Reload", "Inspect
-// Element") — useless in a shipped app and jarring on right-click. Suppress it
-// globally, but leave it alone over editable fields so the native
-// cut/copy/paste/spelling menu still works there.
+// Suppress WKWebView's developer context menu, except over editable fields.
 document.addEventListener("contextmenu", (e) => {
   const el = e.target as HTMLElement | null;
   const editable =
@@ -27,21 +20,10 @@ document.addEventListener("contextmenu", (e) => {
   if (!editable) e.preventDefault();
 });
 
-// The window sets `dragDropEnabled: false` so that HTML5 drag-and-drop works at
-// all inside the page: Tauri's native file-drop handler returns `true` for every
-// drag, and wry then never forwards `draggingEntered`/`performDragOperation` to
-// WKWebView — so with it on, no `dragover`/`drop` event ever reaches the DOM and
-// every in-app drag is silently inert.
-//
-// Turning it off hands the OS drag back to WebKit, whose default for a file
-// dragged in from Finder is to NAVIGATE to it — the app blanks and only comes
-// back on relaunch. So the guard Tauri was providing moves here, scoped to file
-// drags only: an internal drag (a task row, a project row) or text dropped into
-// a field carries no "Files" type and is left completely alone.
-//
-// `document`-level and non-capturing on purpose — our own handlers sit on inner
-// elements and have already run by the time this fires, and `preventDefault`
-// cancels only the browser's default action, never a handler.
+// `dragDropEnabled: false` is needed for HTML5 drag-and-drop, but then WebKit would NAVIGATE to a
+// file dropped from Finder,
+// so block that here for "Files" drags only.
+// Document-level and non-capturing, so inner handlers run first.
 const isFileDrag = (e: DragEvent) =>
   Array.from(e.dataTransfer?.types ?? []).includes("Files");
 document.addEventListener("dragover", (e) => {
@@ -84,12 +66,8 @@ const MockPage =
               ? BelowNotesMock
               : RedesignMock;
 
-// The window boots OPAQUE (see `lib.rs`) and only becomes glass once there is
-// something painted inside it — a transparent window wrapped around an empty
-// webview is bare wallpaper with three traffic lights floating on it. Two
-// frames: the first gets the render scheduled, the second lands after it has
-// been composited. One frame fires early often enough to show the flash this
-// exists to prevent.
+// Window boots opaque; enable glass after two frames, since one often fires before the first
+// composite.
 requestAnimationFrame(() => requestAnimationFrame(startGlass));
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(

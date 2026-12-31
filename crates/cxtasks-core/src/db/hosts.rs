@@ -1,32 +1,8 @@
-//! The host registry — who is out there and what may they do.
-//!
-//! A row per machine, written by that machine and read by all of them (the
-//! table is `Synced`, see [`crate::sync::tables`]). Every host writes only its
-//! OWN row, which is what makes whole-row merge safe here with no merge policy
-//! at all: two hosts cannot produce two versions of one row, so there is never
-//! anything to resolve.
-//!
-//! # The declared half is never overwritten by a restart
-//!
-//! [`register_self`] inserts a row if there is none and otherwise touches only
-//! the *observed* columns. That asymmetry is the whole design. Policy —
-//! `max_tier`, `enabled`, `headroom_pct` — is a decision Chris made in the app;
-//! a container that restarts twice a day must not quietly reset it to whatever
-//! its environment happens to say. What a restart legitimately refreshes is
-//! what it just learned by looking: is Claude installed, is the switch on, when
-//! did I last breathe.
-//!
-//! The one exception is [`adopt_env_policy`], which exists so a *new* host can
-//! be declared entirely from its deployment rather than needing a hand edit
-//! before it is useful — and it runs only on insert, never on update.
-//!
-//! # Lists are comma-separated TEXT
-//!
-//! `executors`, `workspaces`, `executors_ready` and `mirrors` hold at most a
-//! handful of short tokens each. A join table would be four more tables to
-//! classify for sync, sweep and purge, in exchange for a normalization nobody
-//! queries across. A comma string is also readable from the `sqlite3` CLI,
-//! which is where this table gets inspected when a host is behaving oddly.
+//! Host registry: each machine writes only its OWN row (`Synced`), so whole-row merge needs no
+//! policy.
+//! Declared policy (`max_tier`, `enabled`, `headroom_pct`) is never overwritten by restarts;
+//! [`register_self`] only refreshes observed columns, and [`adopt_env_policy`] runs on insert only.
+//! Lists (`executors`, `workspaces`, `executors_ready`, `mirrors`) are comma-separated TEXT.
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -35,12 +11,8 @@ use crate::executor::BackgroundExecutor;
 use crate::routing::{HostCapability, WorkspaceKind};
 use crate::runner::ToolTier;
 
-/// A host that has not reported in this long is not worth waiting for.
-///
-/// Ten minutes rather than one: a host is *deferred to* while it is alive, so a
-/// cutoff that is too tight makes work bounce to a worse host during an
-/// ordinary network hiccup, and a cutoff that is too loose only delays it. The
-/// asymmetry says be generous.
+/// Generous: too tight a cutoff bounces work to a worse host during network hiccups; too loose only
+/// delays.
 pub const HOST_STALE_MINUTES: i64 = 10;
 
 fn csv(values: &[String]) -> String {
@@ -55,13 +27,8 @@ fn split(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse a list of executors, dropping anything unrecognized.
-///
-/// Lenient in the same direction and for the same reason as
-/// [`BackgroundExecutor::from_db`]: a host row written by a newer binary that
-/// declares `gemini` must not make `list` return an error and blank the whole
-/// hosts pane. Dropping the unknown entry leaves that host *less* capable than
-/// it claims, which is the safe way to be wrong.
+/// Drop unrecognized executors (a newer binary's `gemini`) rather than error and blank the hosts
+/// pane; less capable is the safe direction.
 fn executors(raw: &str) -> Vec<BackgroundExecutor> {
     split(raw)
         .iter()
@@ -84,10 +51,7 @@ fn row_to_host(row: &Row) -> rusqlite::Result<HostCapability> {
     Ok(HostCapability {
         id: row.get(0)?,
         label: row.get(1)?,
-        // Lenient for the same reason as the executor list: an unknown tier
-        // must not blank the pane. It falls to the LEAST capable value, so a
-        // host running some future tier this binary cannot read is treated as
-        // read-only rather than as unrestricted.
+        // Unknown tiers fall to the LEAST capable (read-only), so the pane isn't blanked.
         max_tier: ToolTier::parse(&row.get::<_, String>(2)?).unwrap_or(ToolTier::ReadOnly),
         executors: executors(&row.get::<_, String>(3)?),
         workspaces: workspaces(&row.get::<_, String>(4)?),
@@ -151,14 +115,8 @@ pub fn mirrors(conn: &Connection, id: &str) -> Result<Vec<String>, AppError> {
     Ok(raw.map(|r| split(&r)).unwrap_or_default())
 }
 
-/// This machine's row, creating it from `default_cap` if it has never
-/// registered.
-///
-/// **On conflict this updates NOTHING.** See the module docs: a restart may
-/// refresh what it observed, never what Chris declared. [`heartbeat`] is the
-/// call that writes the observed half, and it is a separate statement so that
-/// the distinction is visible at the call site rather than buried in an
-/// `ON CONFLICT` clause nobody reads.
+/// This machine's row, created if new. On conflict updates NOTHING: a restart may refresh
+/// observations, never declarations; [`heartbeat`] writes the observed half.
 pub fn register_self(conn: &Connection, default_cap: &HostCapability) -> Result<(), AppError> {
     conn.execute(
         "INSERT INTO hosts (id, label, max_tier, executors, workspaces, can_checkpoint,
@@ -193,11 +151,8 @@ pub fn register_self(conn: &Connection, default_cap: &HostCapability) -> Result<
     Ok(())
 }
 
-/// Make this host the one that takes unassigned work, and no other.
-///
-/// One transaction, because the invariant is "exactly one" and a moment with two
-/// is the double claim it exists to prevent. Each changed row moves `updated_at`
-/// so the change travels; rows already right don't, so a repeat writes nothing.
+/// Exactly one default host, in one transaction (two risks a double claim). Only changed rows move
+/// `updated_at`.
 pub fn set_default(conn: &Connection, id: &str) -> Result<(), AppError> {
     let Some(host) = get(conn, id)? else {
         return Err(AppError::NotFound(format!("no host {id}")));
@@ -249,16 +204,9 @@ pub fn resolve(conn: &Connection, name: &str) -> Result<HostCapability, AppError
     )))
 }
 
-/// The observed half: what this host just learned by looking at itself.
-///
-/// `updated_at` moves, which is what puts the row on the wire (the sweep
-/// watermarks this table on `updated_at`). That is also why the caller beats
-/// once a minute rather than on its 3-second control loop — see
-/// [`crate::sync::sweep::SWEEP`].
-///
-/// Note `mirrors` is NOT here. A host cannot observe its own mirror set in any
-/// useful form — see [`mirrors`] — so writing it from a heartbeat would blank
-/// what the pusher recorded, every minute, forever.
+/// Observed state; `updated_at` moves so the row syncs, hence once a minute (see
+/// [`crate::sync::sweep::SWEEP`]).
+/// `mirrors` is excluded: writing it here would blank what the pusher recorded.
 pub fn heartbeat(
     conn: &Connection,
     id: &str,
@@ -333,12 +281,8 @@ pub fn set_mirror_remote(
     Ok(())
 }
 
-/// What a person may change about a host from the app.
-///
-/// Only the declared half is here on purpose. There is no way to hand-edit
-/// `last_seen_at` or `executors_ready`, because they are not opinions — a
-/// settable "Claude is installed" checkbox would be a lie waiting to be
-/// believed by [`crate::routing::satisfies`].
+/// Only declared fields are editable; observed ones like `executors_ready` would be lies
+/// [`crate::routing::satisfies`] believes.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HostPolicy {
     pub label: Option<String>,
@@ -408,31 +352,16 @@ pub fn set_policy(conn: &Connection, id: &str, policy: &HostPolicy) -> Result<()
     Ok(())
 }
 
-/// Forget a host.
-///
-/// Not a soft delete: a host that is gone should stop being offered work
-/// immediately, and there is nothing on the row worth keeping — every fact it
-/// held is either policy (re-declarable) or observation (re-observed on the
-/// next start). Runs it executed keep their `task_runs.host` string, which is
-/// what preserves the history this row is not carrying.
+/// Hard delete so a gone host stops getting work; its facts are re-declarable or re-observed, and
+/// `task_runs.host` keeps history.
 pub fn remove(conn: &Connection, id: &str) -> Result<bool, AppError> {
     let n = conn.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
     Ok(n > 0)
 }
 
-/// Is this host's `paused` flag a pause REQUESTED from the registry, rather
-/// than an echo of its own last heartbeat?
-///
-/// [`heartbeat`] copies the kill-switch file's state into `paused` and stamps
-/// `last_seen_at` and `updated_at` with the same instant. The control loop
-/// used to raise the file whenever the row said paused and the file was
-/// absent, which also fires right after the file is deleted by hand or by the
-/// app's resume: the row still holds the last beat's `paused = 1`, the file
-/// comes straight back, and the next beat reports paused again — a pause that
-/// can never be lifted (2026-11-19, the laptop, after a ship held the switch
-/// across one heartbeat). A row written after the last beat (`updated_at`
-/// newer), or by a host that has never beaten, is a genuine request; an echo
-/// is not.
+/// Is `paused` a registry pause request or an echo of its own heartbeat? Treating echoes as
+/// requests recreated the deleted kill-switch file, a pause that could never be lifted. A request
+/// has `updated_at` newer than the last beat, or a host that never beat.
 pub fn pause_requested_since_last_beat(conn: &Connection, id: &str) -> Result<bool, AppError> {
     let requested: Option<bool> = conn
         .query_row(
@@ -446,11 +375,7 @@ pub fn pause_requested_since_last_beat(conn: &Connection, id: &str) -> Result<bo
     Ok(requested.unwrap_or(false))
 }
 
-/// This host's capability, registering the local default first if it is new.
-///
-/// The runner and the app both call this on every start, so a machine appears
-/// in the registry by virtue of running the software rather than by anybody
-/// remembering to add it.
+/// This host's capability, registering first if new, so running the software registers the machine.
 pub fn local(conn: &Connection, default_cap: &HostCapability) -> Result<HostCapability, AppError> {
     register_self(conn, default_cap)?;
     get(conn, &default_cap.id)?.ok_or_else(|| {
@@ -560,10 +485,7 @@ mod tests {
         assert_eq!(mirrors(&conn, "mac-1").unwrap(), vec!["/repo/a".to_string()]);
     }
 
-    /// Effective capability is declared ∩ observed. A host that declares Codex
-    /// but reports it missing must not be offered Codex work — and the
-    /// registry has to be able to REPRESENT that gap, which is the thing a
-    /// single `executors` column could not.
+    /// Effective capability is declared ∩ observed: declared-but-missing Codex gets no Codex work.
     #[test]
     fn declared_and_observed_executors_are_stored_separately() {
         let conn = test_conn();

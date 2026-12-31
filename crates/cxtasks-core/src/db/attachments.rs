@@ -1,9 +1,5 @@
-//! Metadata for image attachments.
-//!
-//! The file-copy boundary lives in the Tauri command layer, where the app-data
-//! path is available. This module owns the relational invariant: an attachment
-//! belongs to a task, and when it targets a comment that comment must belong to
-//! the same task.
+//! Attachment metadata; file copying is in the command layer. Invariant: an attachment belongs to a
+//! task, and a targeted comment must belong to the same task.
 
 use crate::error::AppError;
 use rusqlite::{params, Connection};
@@ -159,11 +155,7 @@ pub fn all(conn: &Connection) -> Result<Vec<AttachmentRecord>, AppError> {
     Ok(rows)
 }
 
-/// The row that owns a managed filename, if any.
-///
-/// `stored_name` is UNIQUE (v10), which is what makes this a lookup rather than
-/// a scan — and what lets an upload route answer "there is no row for that" as
-/// a fact rather than a guess.
+/// `stored_name` is UNIQUE (v10), so this is a lookup an upload route can trust for "no such row".
 pub fn by_stored_name(
     conn: &Connection,
     stored_name: &str,

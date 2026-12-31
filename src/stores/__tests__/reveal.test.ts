@@ -1,17 +1,7 @@
 /**
- * `reveal` — showing a task that arrived from outside the list.
- *
- * The bug this exists to stop coming back: the detail pane resolves its task
- * out of `tasks`, the rows the CURRENT view loaded, so `select`ing a task that
- * view doesn't hold sets `selectedId` to an id nothing renders and leaves the
- * pane blank. A notification click for a finished background run — which lands
- * in `in_review` — did exactly that whenever you happened to be sitting on
- * Today, and the click read as completely inert.
- *
- * What's pinned here is therefore mostly about NAVIGATION: that a hidden task
- * drags the view to somewhere it can actually be seen, that the filters which
- * would re-hide it are dropped, and — the other half, easy to lose in a
- * refactor — that a task already on screen moves nothing at all.
+ * The detail pane resolves from the current view's `tasks`, so `select` of an unloaded task left
+ * it blank.
+ * Pins that `reveal` navigates and drops hiding filters, and moves nothing if the task is visible.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -36,10 +26,8 @@ vi.mock("@/lib/tauri", () => ({
         listCalls.push(filters);
         return BY_VIEW[filters.view ?? "all"] ?? [];
       }),
-      // The app runs ONE query now (invariant 21), so this is the mock that
-      // matters. Chips are applied crudely — enough to model "a filter is
-      // hiding the row we promised to reveal", which is what `landOn` exists
-      // for.
+      // The one query (invariant 21); chips applied crudely, enough to hide the row `landOn` must
+      // reveal.
       filter: vi.fn(async (spec: FilterSpec) => {
         listCalls.push({ view: spec.view, project: spec.project ?? null });
         const rows = BY_VIEW[spec.view ?? "all"] ?? [];
@@ -214,11 +202,10 @@ describe("reveal", () => {
     expect(s.tasks.map((t) => t.id)).toContain("t1");
   });
 
-  /** The sharper version, and the reason `landOn` exists: the scope's SAVED
-   * default is the thing hiding the row. Entering the scope applies it (it is
-   * what that view means), the task is still missing, so the filters fall back
-   * to the baseline rather than leaving the user staring at a list that was
-   * supposed to contain the task they clicked. */
+  /**
+   * When the scope's SAVED default hides the revealed task, filters fall back to the baseline (why
+   * `landOn` exists).
+   */
   it("falls back to the baseline when a saved default hides the revealed task", async () => {
     const t = exists(task("hidden-by-default"), "all");
     TAGS[t.id] = ["someday"];

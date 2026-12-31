@@ -1,55 +1,11 @@
-//! Tripwires — a task that waits for a CONDITION rather than a date.
-//!
-//! `defer_until` hides a task until a moment on the clock. A tripwire hides it
-//! until a check comes back true. While armed the task is hidden exactly where
-//! a deferred one is hidden — Open, Inbox, Today, `next_task`, the background
-//! queue — and shows in Upcoming with a badge. When the check trips, the task
-//! surfaces with the evidence, a banner is posted, and (opt-in, per task) it
-//! completes itself so `blocked_by` releases whatever waits on it.
-//!
-//! # What lives here
-//!
-//! The VOCABULARY, and nothing that touches a database or a process:
-//!
-//! * the spec grammar (`script:<name> [arg]`, `jev:<condition>`,
-//!   `agent:<condition>`) and its round-tripping [`Tripwire`];
-//! * the three stable states and the two on-trip policies;
-//! * the cadence grammar (`manual | 5m | 6h | 7d | <minutes>`) and its floors;
-//! * the pure scheduling arithmetic — [`is_due`], [`backoff_minutes`],
-//!   [`failure_threshold`];
-//! * the ONE filesystem question, [`script_path`], which turns a name into an
-//!   executable this machine is willing to run unattended.
-//!
-//! The storage half is `db::tripwires` (the leased attempt), and the process
-//! half is `runner::tripwire` (spawning the script). Keeping the arithmetic
-//! here means it is tested as arithmetic — a backoff table, not a runner
-//! harness.
-//!
-//! # Scripts are NAMES plus one hostile argument
-//!
-//! A task row never carries an executable or a shell command. It carries the
-//! name of a file under [`crate::paths::tripwires_dir`] and, optionally, one
-//! argv value passed as `$1` through `Command::arg`, never through a shell.
-//! The directory is trusted because the user put things in it; the argument is
-//! not, because it is a column on a synced row and could be written by any
-//! client. So the script is told, in its contract, to treat `$1` as data.
-//!
-//! # Agent checks are BOUNDED, and the bounds live here
-//!
-//! `agent:<condition>` (Release 2) is evaluated by a background run — a real
-//! `claude -p` with read-only tools — so unlike a script it costs tokens and
-//! a concurrency slot. Three constants pin what one check may spend
-//! ([`CHECK_MAX_TURNS`], [`CHECK_TOKEN_CEILING`], [`CHECK_TIMEOUT_MINUTES`])
-//! and [`min_nonzero`] is how they compose with a task's own overrides: a
-//! task's `bg_run_token_cap = 0` means "no ceiling" for its WORK and must never
-//! mean that for its CHECK. The cadence floor ([`AGENT_MIN_MINUTES`]) and the
-//! per-day sub-cap (`app_meta['bg_tripwire_daily_token_cap']`) bound the
-//! other axis — how often — and [`cadence_floor_message`] says the arithmetic
-//! out loud rather than just "too low".
-//!
-//! The DB half is unchanged: a check is the same leased, CAS-recorded attempt
-//! a script is, with the RUN ID as the lease id. The process half is
-//! `runner::tripwire::agent_pass`.
+//! Tripwires: a task hidden (like a deferred one) until a CONDITION comes back true. This holds
+//! only the vocabulary, pure scheduling and [`script_path`]; storage is `db::tripwires`, processes
+//! `runner::tripwire`.
+//! A task row carries only a script NAME under [`crate::paths::tripwires_dir`] plus one untrusted
+//! argument, passed via `Command::arg`, never a shell; scripts treat `$1` as data.
+//! `agent:` checks cost tokens, so bounded by [`CHECK_MAX_TURNS`], [`CHECK_TOKEN_CEILING`],
+//! [`CHECK_TIMEOUT_MINUTES`] (via [`min_nonzero`]), [`AGENT_MIN_MINUTES`] and
+//! `bg_tripwire_daily_token_cap`; the run id is the lease.
 
 use std::path::{Path, PathBuf};
 
@@ -185,22 +141,14 @@ pub fn cut_at_word(s: &str, max: usize) -> String {
     format!("{}…", cut[..end].trim_end())
 }
 
-/// The lease a check attempt holds: its wall clock plus the same grace the
-/// abandoned-run sweep allows, so a healthy check always records before its
-/// lease can be reclaimed — and a crashed one is reclaimed soon after the
-/// sweep would have judged its run row dead.
+/// Lease = wall clock plus the abandoned-run sweep's grace, so a healthy check records before its
+/// lease can be reclaimed.
 pub fn check_lease_minutes(timeout_minutes: i64) -> i64 {
     timeout_minutes + crate::db::runs::ABANDON_GRACE_MINUTES
 }
 
-/// The smaller of a configured bound and a constant, where `0` on the
-/// configured side means "unbounded" — and is therefore NOT the answer.
-///
-/// `bg_run_token_cap = 0` disables the per-run ceiling for a task's WORK
-/// (invariant 7's per-task override). Composed naively, that zero would also
-/// disable the ceiling on the task's CHECK, which is the one run that must
-/// always be bounded because nobody asked for it today. So a non-positive
-/// configured value yields the constant, and a positive one is capped by it.
+/// The smaller of a configured bound and a constant, where configured `0` yields the constant: a
+/// task's `bg_run_token_cap = 0` must not uncap its CHECK.
 pub fn min_nonzero(configured: i64, constant: i64) -> i64 {
     if configured <= 0 {
         constant
@@ -239,15 +187,9 @@ impl TripwireKind {
     }
 }
 
-/// Has this script gone unchecked so long that a host WITHOUT it should say so?
-///
-/// Runners skip a script they do not hold, and on its own that would break
-/// invariant 26: a mistyped or deleted script would hold nobody's attention
-/// and stay hidden forever. Non-holders watch the clock and post a health
-/// warning independently of check outcomes. Only elapsed time is evidence;
-/// a previous warning must never perpetuate an orphan diagnosis.
-///
-/// `since` is the last terminal attempt, else the moment the row began.
+/// Has a script gone unchecked so long that a host WITHOUT it should warn? Otherwise a mistyped
+/// script stays hidden forever (invariant 26). Only elapsed time counts, never a previous warning.
+/// `since` is the last terminal attempt, else when the row began.
 pub fn is_orphaned(
     every_minutes: Option<i64>,
     since: Option<DateTime<Utc>>,
@@ -259,12 +201,8 @@ pub fn is_orphaned(
     now - since >= Duration::minutes(grace)
 }
 
-/// Is `name` present on this host at all?
-///
-/// Presence and not fitness. A file that is here and refused by
-/// [`script_path_in`] (a symlink, no exec bit) is this host's problem to
-/// report, so it must still be claimed and recorded as an error. Only "not
-/// here" means "somebody else's".
+/// Presence, not fitness: a present but refused file (symlink, no exec bit) is still claimed and
+/// recorded as an error.
 pub fn script_is_held_in(dir: &Path, name: &str) -> bool {
     std::fs::symlink_metadata(dir.join(name)).is_ok()
 }
@@ -361,12 +299,8 @@ impl std::fmt::Display for Tripwire {
     }
 }
 
-/// `^[a-z0-9][a-z0-9._-]{0,63}$` — a file name with no directory in it.
-///
-/// Hand-rolled rather than a regex for the same reason `parse_short_ref` is:
-/// this IS the whole grammar. No `/`, no leading `.`, nothing that could be
-/// read as a path component, so the name can only ever address a file that
-/// sits directly in the tripwires directory.
+/// `^[a-z0-9][a-z0-9._-]{0,63}$`: no `/` or leading `.`, so it can only name a file directly in the
+/// tripwires directory.
 pub fn validate_name(name: &str) -> Result<(), String> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
@@ -419,17 +353,8 @@ pub fn validate_condition(condition: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve a script name to an executable this machine may run.
-///
-/// The name has already been checked for shape; this checks the FILE:
-/// * it must exist directly under `dir` — `symlink_metadata`, so a symlink is
-///   seen as a symlink and refused rather than followed;
-/// * it must canonicalize to a path beneath the canonicalized `dir`, so even a
-///   directory that is itself a symlink cannot be used to reach outside it;
-/// * it must be a regular file with an execute bit.
-///
-/// Every refusal names the path, because the remedy is always a file
-/// operation the user has to do by hand.
+/// Resolve a name to a runnable file: directly under `dir`, symlinks refused (`symlink_metadata`),
+/// canonicalized beneath `dir`, regular and executable. Refusals name the path.
 pub fn script_path_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
     validate_name(name)?;
     let root = dir.canonicalize().map_err(|e| {
@@ -485,11 +410,8 @@ pub fn script_path(name: &str) -> Result<PathBuf, String> {
     script_path_in(&crate::paths::tripwires_dir(), name)
 }
 
-/// Every runnable script name in `dir`, sorted — what a picker offers.
-///
-/// A file that fails [`script_path_in`] (no exec bit, a symlink) is simply not
-/// listed: the picker offers what will work, and the MCP names the reason when
-/// somebody types a name that will not.
+/// Runnable script names in `dir`, sorted, for a picker; files failing [`script_path_in`] are
+/// omitted.
 pub fn list_scripts_in(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -648,64 +570,21 @@ pub enum OnTrip {
     Surface,
     /// Surface AND complete it, so `blocked_by` releases its dependents.
     Complete,
-    /// A STANDING check rather than a one-time gate. It surfaces like
-    /// `Surface`, but the tripwire outlives the work: completing the task
-    /// means "handled" and re-arms it (`db::tasks::update`), the runner keeps
-    /// checking it while it is done (`db::tripwires::list_due`), and a trip
-    /// on a done monitor reopens it. Only archiving it, or removing the
-    /// tripwire, stops the check. An older build reads it as `Surface`, and
-    /// the worst it can then do is mark it done, which is now harmless.
+    /// A STANDING check: completing means "handled" and re-arms (`db::tasks::update`), it is
+    /// checked while done (`db::tripwires::list_due`), and a trip reopens it; only archiving or
+    /// removal stops it. Older builds read it as `Surface`, harmlessly.
     Monitor,
-    /// Surface it AND hand the evidence to a bounded run that says what the
-    /// evidence MEANS, as a comment on the task.
-    ///
-    /// # Why this is where a repo-less shell run lives
-    ///
-    /// A script tripwire already runs a shell command with no repo, safely:
-    /// the name is an allowlisted executable, the one argument is data, and
-    /// the RUNNER spawns it, not an agent. What it could not do is read its
-    /// own output — `io-write-report` emits ~5,300 characters and
-    /// [`NOTE_CHARS`] stores 500, so the task got the first ninth of its own
-    /// report and nothing to tell it whether 426 GB/day was alarming.
-    ///
-    /// This closes that without giving an unattended agent a shell or a
-    /// filesystem. The interpretation run is pinned by the lane to **zero
-    /// tools** (`runner::ToolTier::denied_for_interpret`) — not even `Read` —
-    /// so there is no workspace for a boundary to bound and the Mac keeps
-    /// refusing [`crate::routing::WorkspaceKind::Detached`] exactly as before.
-    /// Its whole input is the evidence in its prompt; its whole output is its
-    /// final message.
-    ///
-    /// **An older or leftover runner reads this as `Surface`** (see
-    /// [`Self::from_db`]) and does precisely what it does today: trip,
-    /// surface, post the raw evidence. That lenient read IS the skew guard,
-    /// which is why this is a fourth policy rather than a new column or a new
-    /// spec grammar.
-    ///
-    /// Exclusive with `Monitor` and `Complete`, because they are one enum. A
-    /// standing check that also interprets is a second axis and would need a
-    /// column.
+    /// Surface, then have a bounded run comment on what the evidence MEANS, since [`NOTE_CHARS`]
+    /// truncates long script output.
+    /// The run has **zero tools** (`runner::ToolTier::denied_for_interpret`), so no workspace is
+    /// needed and the Mac still refuses [`crate::routing::WorkspaceKind::Detached`].
+    /// Older runners read it as `Surface` (see [`Self::from_db`]); that is the skew guard.
     Interpret,
-    /// A STANDING check whose trip starts the work itself: the task is queued
-    /// for a background run with the evidence in its log, instead of waiting
-    /// for a person or a gate task to release a copy. One task does what a
-    /// gate plus a fresh copy of the work used to do on every event.
-    ///
-    /// Standing like [`Self::Monitor`] (done does not stop it, archiving does,
-    /// it can't recur), with three differences:
-    ///
-    /// * A trip QUEUES the task when it is background-runnable and the
-    ///   evidence is not the same as the trip the last successful run handled;
-    ///   otherwise it surfaces and says why (`db::tripwires::record`).
-    /// * A tripped watch is never re-checked, like a sticky monitor: the run
-    ///   is what clears it. A run that succeeds re-arms the check
-    ///   (`"watch":"continue"`) or retires it (`"watch":"finished"`); a run
-    ///   that fails leaves it tripped under the run's hold, so a broken run
-    ///   cannot loop. Completing the task by hand re-arms it, as for a monitor.
-    /// * The script sees `CXTASKS_SINCE`, the start of the last successful run,
-    ///   so it reports only what arrived after the work last caught up.
-    ///
-    /// An older build reads it as `Surface`: it trips and waits for a person.
+    /// A STANDING check like [`Self::Monitor`] whose trip QUEUES the task, if background-runnable
+    /// and the evidence differs from what the last successful run handled.
+    /// A tripped watch isn't re-checked: a successful run re-arms (`"watch":"continue"`) or retires
+    /// (`"watch":"finished"`); a failed one stays held, so it can't loop.
+    /// The script gets `CXTASKS_SINCE`. Older builds read it as `Surface`.
     Run,
 }
 
@@ -837,16 +716,8 @@ pub enum Verdict {
 pub const VERDICT_MARKER: &str = "VERDICT:";
 pub const EVIDENCE_MARKER: &str = "EVIDENCE:";
 
-/// Read a check's final message.
-///
-/// The LAST `VERDICT:` line wins — a model that reasons in its answer may
-/// write "if X then VERDICT: TRIPPED" on the way to its conclusion, and the
-/// conclusion is the one at the end. The evidence is everything after the
-/// last `EVIDENCE:` marker (it may run several lines), else, when there is
-/// none, the message itself — a verdict with no stated reason is still a
-/// verdict, and the note is bounded downstream anyway.
-///
-/// `None` is "no verdict line at all", which the caller records as an error.
+/// The LAST `VERDICT:` line wins, since reasoning may mention one earlier. Evidence is after the
+/// last `EVIDENCE:`, else the whole message; `None` means no verdict (an error).
 pub fn parse_verdict(text: &str) -> (Option<Verdict>, String) {
     let mut verdict: Option<Verdict> = None;
     let mut evidence_start: Option<usize> = None;
@@ -896,10 +767,8 @@ pub fn parse_verdict(text: &str) -> (Option<Verdict>, String) {
 }
 
 fn strip_marker<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
-    // `get`, not `[..]`: the marker is ASCII, but the line is model output, and
-    // a byte index can land inside a multi-byte char (`Notes X — …` puts byte 9
-    // inside the em dash). Indexing panicked the runner thread and the check's
-    // verdict was never recorded; a non-boundary simply isn't the marker.
+    // `get`, not `[..]`: model output can put the byte index inside a multi-byte char, which
+    // panicked the runner thread.
     match line.get(..marker.len()) {
         Some(head) if head.eq_ignore_ascii_case(marker) => line.get(marker.len()..),
         _ => None,
@@ -918,23 +787,15 @@ pub fn bound_note(raw: &str) -> String {
     format!("{head}…")
 }
 
-/// How long to wait after `failures` consecutive errors before re-checking.
-///
-/// `every × 2^failures`, capped at [`BACKOFF_CAP_MINUTES`] — but never SHORTER
-/// than the cadence itself. A weekly check that fails must not start checking
-/// daily because a day is the cap; the cap bounds the growth, not the floor.
+/// `every × 2^failures`, capped at [`BACKOFF_CAP_MINUTES`] but never shorter than the cadence.
 pub fn backoff_minutes(every: i64, failures: i64) -> i64 {
     let exp = failures.clamp(0, 10) as u32;
     let grown = every.saturating_mul(1i64 << exp).min(BACKOFF_CAP_MINUTES);
     grown.max(every)
 }
 
-/// Should an armed tripwire be evaluated now?
-///
-/// A pending request always wins. Otherwise a manual tripwire is never due,
-/// a never-checked cadenced one is due at once, and a checked one is due once
-/// its (backed-off) interval has elapsed. The defer gate and the lease are
-/// SQL's business — this is only the arithmetic.
+/// A pending request always wins; manual is otherwise never due; never-checked is due at once.
+/// Defer gate and lease are SQL's job.
 pub fn is_due(
     every: Option<i64>,
     failures: i64,
@@ -954,12 +815,8 @@ pub fn is_due(
     checked + Duration::minutes(backoff_minutes(every, failures)) <= now
 }
 
-/// How many consecutive errors move a tripwire to `error`.
-///
-/// A manual tripwire's first failure surfaces the task: the user asked for a
-/// check and deserves the answer now, and there is no next attempt coming. A
-/// cadenced one is allowed a transient — a NAS that is asleep, a rate limit —
-/// and surfaces after five.
+/// Manual tripwires surface on the first failure (no next attempt); cadenced ones tolerate
+/// transients and surface after five.
 pub fn failure_threshold(every: Option<i64>) -> i64 {
     if every.is_some() {
         5

@@ -1,10 +1,7 @@
 /**
- * Below Notes: CX Code, then Activity · Subtasks · Links.
- *
- * What can go wrong is what a tab HIDES: a blocker on a tab you didn't pick,
- * a default decided against lists that hadn't loaded yet, and the set-aside
- * actions moving somewhere a held-out task can't reach them. Driven through
- * the real `TaskDetail`, the way `launchConsole.test.tsx` is.
+ * What a tab can hide: a blocker, a default chosen before lists load, or unreachable set-aside
+ * actions.
+ * Driven through the real `TaskDetail`.
  */
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";

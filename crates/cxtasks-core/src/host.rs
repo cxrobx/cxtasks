@@ -1,30 +1,8 @@
-//! Which machine is this?
-//!
-//! Nothing needs this yet with one Mac. It exists because the moment there are
-//! two, several things that are currently correct become actively destructive —
-//! `sweep_abandoned` reclaiming another host's live run, the concurrency gate
-//! counting rows instead of local processes — and all of them need a stable
-//! answer to "is that row mine".
-//!
-//! # Why a file and not `app_meta`
-//!
-//! This is the whole design decision, and getting it wrong is unrecoverable.
-//!
-//! `app_meta` is per-DATABASE. The database gets copied between machines: that
-//! is what `sqlite3 .backup` before the sync cutover produces, what restoring
-//! from Time Machine produces, and what seeding a second host from the first
-//! produces. Every one of those copies would carry the original machine's
-//! identity, and the moment the copy is opened both machines claim to be the
-//! same host.
-//!
-//! What follows from that is not a cosmetic mix-up. Two hosts sharing an id
-//! means each one's sweep treats the other's live runs as its own to reclaim,
-//! and the concurrency gate double-counts. A file beside the database, created
-//! once per machine, cannot be copied by any of those operations, because none
-//! of them copy anything but the database.
-//!
-//! [`ENV_HOST_ID`] overrides it, for the container — whose data dir may be a
-//! fresh volume on every start, and which should keep its identity across that.
+//! This machine's identity, needed so a second host can't reclaim another's live runs or
+//! double-count concurrency.
+//! A file, not `app_meta`: the database gets copied between machines (backup, Time Machine,
+//! seeding), and a copied id makes two machines one host.
+//! [`ENV_HOST_ID`] overrides it for the container, whose data dir may be fresh on every start.
 
 use std::io::Write;
 use std::path::Path;
@@ -93,17 +71,12 @@ fn create(path: &Path) -> String {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    // Same directory as the target, so the link is within one filesystem — and
-    // unique per CALL, not per process. Keyed on the pid, eight threads of one
-    // process share a staging path and clobber each other's, which the racing
-    // test caught immediately: one thread removes the file another is about to
-    // link. Reusing the id being published costs nothing and cannot collide.
+    // Staging sits in the target's directory (same filesystem for the link) and is unique per
+    // CALL: keyed on the pid, threads of one process clobber each other.
     let staging = path.with_extension(format!("tmp-{fresh}"));
     if let Err(e) = std::fs::write(&staging, fresh.as_bytes()) {
-        // A read-only data dir, most likely. Staying up with a per-process id
-        // is worse than useless — every run would look like it came from a
-        // different host — but refusing to start is worse still, so log loudly
-        // and carry on unstably.
+        // Probably a read-only data dir. A per-process id is bad, but refusing to start is worse,
+        // so log loudly and carry on.
         log::warn!(
             "could not stage a host id at {} ({e}); this process's host id is not persistent",
             staging.display()

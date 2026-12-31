@@ -1,17 +1,9 @@
 #!/usr/bin/env bash
-# Prove the platform-neutral crates still build for Linux.
-#
-# This is the only check that verifies the thing the crate split exists for.
-# Everything else — `cargo test`, the bundle, the app — runs on macOS and would
-# stay green through a macOS-only call sneaking back into core. The crate
-# boundary makes that a compile error; this script is what runs the compiler.
-#
-# Cross-compiling from the host is not enough: rusqlite's `bundled` feature
-# builds SQLite from C in a build script, so a real Linux toolchain has to be
-# present. Hence a container rather than `rustup target add`.
-#
-# Caches the registry and target dir in named volumes, so the first run is slow
-# (~900 crates) and later ones are seconds.
+# Prove the platform-neutral crates still build for Linux; nothing else would catch a macOS-only
+# call in core.
+# A container, not `rustup target add`, because rusqlite's `bundled` SQLite needs a real Linux
+# toolchain.
+# First run is slow; registry and target are cached in volumes.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

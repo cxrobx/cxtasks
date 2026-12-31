@@ -35,12 +35,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The background agent a task is dispatched to.
-///
-/// Deliberately an enum rather than a free string: it is written into the DB,
-/// accepted over MCP, and selects a process to spawn, so "codx" must be a
-/// rejected value at every one of those boundaries rather than a task that
-/// quietly never runs.
+/// An enum rather than a string because it is stored, accepted over MCP and selects a process to
+/// spawn, so a typo like "codx" must be rejected at every boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundExecutor {
@@ -99,15 +95,10 @@ impl BackgroundExecutor {
         }
     }
 
-    /// Lenient parse, for a value already in the database.
-    ///
-    /// Falls back to `Claude` on anything unrecognized instead of failing the
-    /// read, because the alternative is one bad row making `list_tasks` return
-    /// an error and the whole board render empty. That fallback is safe here
-    /// **only** because the enabled flag is stored per-executor: a future
-    /// `bg_executor = 'gemini'` row read by this binary comes back as Claude
-    /// *with `bg_allowed = 0`*, so it is displayed slightly wrong and never
-    /// dispatched — which is the right way round.
+    /// Lenient parse of a DB value: unknown falls back to `Claude`, so one bad row can't blank the
+    /// board.
+    /// Safe **only** because the enabled flag is per-executor: a future `bg_executor = 'gemini'`
+    /// row reads with `bg_allowed = 0` and is never dispatched.
     pub fn from_db(raw: &str) -> Self {
         Self::parse(raw).unwrap_or_else(|_| {
             log::warn!("unknown bg_executor '{raw}' in the database; treating it as claude");
@@ -115,15 +106,9 @@ impl BackgroundExecutor {
         })
     }
 
-    /// SQL that is true for a task opted into unattended runs under whichever
-    /// executor it names.
-    ///
-    /// Generated from [`Self::ALL`] rather than hand-written at each call site,
-    /// so a third executor cannot be added and then forgotten in one of the two
-    /// queries that decide what an unattended agent is handed
-    /// (`list_queued_for_background` and `claim_for_background`) — a mismatch
-    /// there is a task that is listed and then never claimable, i.e. a queue
-    /// that spins forever with nothing on screen to explain it.
+    /// SQL true for a task opted into unattended runs under its executor. Generated from
+    /// [`Self::ALL`] so `list_queued_for_background` and `claim_for_background` can't disagree,
+    /// which would spin the queue forever.
     pub fn enabled_sql() -> String {
         let clauses: Vec<String> = Self::ALL
             .iter()

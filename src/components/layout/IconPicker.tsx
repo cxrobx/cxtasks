@@ -16,17 +16,10 @@ export interface IconTarget {
 }
 
 /**
- * Icon & Colour for one sidebar row.
- *
- * Every click SAVES — there is no OK button. The row it edits is on screen
- * beside the dialog (the overlay does not dim, like Settings), so the preview
- * IS the sidebar, and a pick you do not like is undone by picking again or by
- * "Reset to default".
- *
- * Three sources, in the order they are usually wanted: the app icons already
- * in this project's repos (`commands::icons` finds and trims them; a project
- * only — tags have no repos), any image file, and the built-in glyphs. Colour
- * applies to glyphs only; an app icon keeps its own colours.
+ * Icon & Colour for one sidebar row. Every click SAVES; the sidebar beside it is the preview.
+ * Sources: app icons from this project's repos (`commands::icons`, projects only), an image file,
+ * built-in glyphs.
+ * Colour applies to glyphs only.
  */
 export function IconPicker({ target, onClose }: { target: IconTarget | null; onClose: () => void }) {
   const setAppearance = useTaskStore((s) => s.setAppearance);

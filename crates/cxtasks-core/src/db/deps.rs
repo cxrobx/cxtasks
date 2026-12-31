@@ -41,11 +41,8 @@ fn closed_list() -> String {
         .join(", ")
 }
 
-/// SQL for "this blocker is still actually blocking": open **and** still on the
-/// board. Trashing or archiving a blocker has to release whatever it was
-/// holding, exactly like closing it does — otherwise deleting one task strands
-/// every task downstream of it, permanently unactionable and invisible in
-/// `next_task`, with nothing on screen to explain why (invariant 10).
+/// A blocker must be open AND on the board; trashing or archiving releases dependents, or they're
+/// stranded invisibly (invariant 10).
 const OPEN_BLOCKER: &str = "t.deleted_at IS NULL AND t.archived_at IS NULL";
 
 /// Row-side twin of [`OPEN_BLOCKER`], for rendering an edge that is kept but no
@@ -73,11 +70,7 @@ fn row_to_edge(r: &rusqlite::Row) -> rusqlite::Result<DepEdge> {
     })
 }
 
-/// Everything `task_id` is waiting on.
-///
-/// Trashed blockers are still *listed* — the edge outliving its blocker is the
-/// point, so the record of what blocked what stays readable — but they come back
-/// with `is_open: false` and no longer hold anything up.
+/// Trashed blockers are still listed as history but `is_open: false`.
 pub fn blocked_by(conn: &Connection, task_id: &str) -> Result<Vec<DepEdge>, AppError> {
     let closed = closed_list();
     let sql = format!(
@@ -151,11 +144,8 @@ fn reaches(conn: &Connection, start: &str, target: &str) -> Result<bool, AppErro
     Ok(false)
 }
 
-/// Record that `task_id` is blocked by `blocked_by_id`.
-///
-/// Rejects self-blocking, unknown ids, and any edge that would create a cycle.
-/// Idempotent: adding the same edge twice is a no-op rather than an error, so a
-/// double-click or a retried MCP call doesn't fail.
+/// Rejects self-blocking, unknown ids and cycles. Idempotent so double-clicks and retries don't
+/// fail.
 pub fn add(conn: &Connection, task_id: &str, blocked_by_id: &str) -> Result<(), AppError> {
     if task_id == blocked_by_id {
         return Err(AppError::Validation(
@@ -359,12 +349,8 @@ mod tests {
         assert!(!is_blocked(&conn, &a).unwrap());
     }
 
-    /// Invariant 10, extended to soft delete. Deleting a blocker used to be
-    /// impossible to get wrong because the row — and its edges — went with it.
-    /// Now the row survives, so a blocker that is merely *hidden* would go on
-    /// blocking forever: `next_task` would silently skip the dependent, the
-    /// runner would never pick it up, and the only visible symptom is work
-    /// quietly disappearing from the board.
+    /// Invariant 10 for soft delete: a hidden blocker would otherwise block forever and work
+    /// silently vanishes.
     #[test]
     fn trashing_a_blocker_releases_what_it_was_blocking() {
         let conn = test_conn();

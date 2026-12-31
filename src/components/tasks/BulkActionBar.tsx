@@ -6,16 +6,9 @@ import { useTaskStore } from "@/stores/taskStore";
 import { PRIORITY_LOWEST } from "@/types/task";
 
 /**
- * The bulk bar for the multi-select set.
- *
- * Renders nothing until something is ticked, so the list is unchanged for the
- * (overwhelmingly common) single-task case. It sits at the BOTTOM of the list
- * column as a `shrink-0` sibling of the scroller rather than floating over it:
- * a bar that covers rows hides exactly the thing you're deciding about, and one
- * that scrolls is gone the moment you scroll up to tick a seventh row.
- *
- * Every action here goes through the store's `bulk*` methods, which loop the
- * same per-task commands the single-task paths use — see `runOnMany`.
+ * Multi-select bar, a `shrink-0` sibling at the bottom so it covers no rows. Actions use the
+ * store's `bulk*`
+ * methods, which loop the single-task commands (`runOnMany`).
  */
 export function BulkActionBar() {
   const checkedIds = useTaskStore((s) => s.checkedIds);
@@ -57,11 +50,8 @@ export function BulkActionBar() {
                 label="Delete permanently"
                 danger
                 onClick={async () => {
-                  // Same bargain as the single-task destroy: this is the one
-                  // action with no way back, so it is the one that earns an
-                  // interruption. The count is in the prompt because "delete
-                  // the selected tasks" is precisely the sentence that hides a
-                  // miscount.
+                  // The one action with no undo, so it confirms, with the count in the prompt to
+                  // expose a miscount.
                   const ok = await confirm(
                     `Permanently delete ${n} task${n === 1 ? "" : "s"}? This cannot be undone.`,
                     { title: "Delete Tasks", kind: "warning", okLabel: "Delete" }
@@ -79,10 +69,8 @@ export function BulkActionBar() {
               onClick={() => void bulkComplete()}
             />
 
-            {/* Four flat buttons rather than a dropdown: the whole scale fits
-                in the space a menu trigger would take, and showing it inline
-                keeps the colours — which ARE the scale — visible instead of
-                one click away. P0 is highest (invariant 9). */}
+            {/* Four flat buttons so the colours that are the scale stay visible. P0 is highest
+                (invariant 9). */}
             <span className="ml-1 mr-0.5 text-content-faint">Priority</span>
             {Array.from({ length: PRIORITY_LOWEST + 1 }, (_, p) => (
               <button

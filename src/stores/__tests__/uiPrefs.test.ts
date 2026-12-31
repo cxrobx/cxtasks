@@ -30,10 +30,8 @@ describe("the launch console's collapse state", () => {
   });
 
   /**
-   * It is scoped to the task you are looking at — `TaskDetail` re-collapses it
-   * on every `task.id` — so writing it to storage would persist a value that
-   * the next task open unconditionally overwrites. A stored preference nobody
-   * reads is worse than none: it looks like a setting.
+   * Not persisted: `TaskDetail` re-collapses on every `task.id`, so a stored value would never be
+   * read.
    */
   it("is not persisted, because every task open resets it", async () => {
     const store = await freshStore();
@@ -62,12 +60,8 @@ describe("the launch console's collapse state", () => {
 });
 
 /**
- * The sidebar's view order.
- *
- * Every case here is about the same property: the saved order is a SORT KEY
- * over the shipped list, never a copy of it. Store the list itself and each of
- * these turns into a sidebar that is missing rows, showing dead ones, or
- * rendering one row twice.
+ * The saved view order is a SORT KEY over the shipped list, never a copy, or rows go missing or
+ * duplicate.
  */
 describe("orderViews", () => {
   const CANONICAL = ["gsd", "inbox", "today", "all"] as const;
@@ -110,13 +104,7 @@ describe("orderViews", () => {
     ).toEqual(["today", "gsd", "inbox", "all"]);
   });
 
-  /**
-   * The concrete case of the rule above: everyone who has used this app has
-   * `"upcoming"` in their saved order, and that view is gone. It must drop out
-   * silently and leave the rows that remain in the sequence they were dragged
-   * into — not renumber them, and not render a row for a view that no longer
-   * exists.
-   */
+  /** A retired `"upcoming"` in saved order must drop out silently, keeping the others' sequence. */
   it("drops the retired Upcoming row from a real saved order", async () => {
     const { orderViews } = await import("@/stores/uiStore");
     const SHIPPED = ["gsd", "inbox", "today", "waiting", "in_review", "open", "done"] as const;
@@ -183,11 +171,8 @@ describe("the sort preference", () => {
   });
 
   /**
-   * Every unreadable state means "no opinion", and the no-opinion sort is
-   * `default` — `readGroupBy`'s rule. A key from a newer build must degrade to
-   * the view's own order rather than reaching the backend as a sort column it
-   * has never heard of, which comes back as a validation error the user cannot
-   * connect to anything they did.
+   * Anything unreadable degrades to `default` (like `readGroupBy`), so a newer build's key never
+   * reaches the backend.
    */
   it("degrades to default for anything it cannot read", async () => {
     for (const raw of ['{"key":"colour","dir":"asc"}', '{"key":"due"}', "{{", "null", "7"]) {
@@ -219,13 +204,7 @@ describe("saved view filters", () => {
     });
   });
 
-  /**
-   * A half-written chip is worse than none: it is replayed straight into a
-   * query, so it would reach the backend as a facet with an undefined value
-   * and come back as an error about something the user never typed. Dropping
-   * it lands the scope on its baseline instead — the state it had before
-   * anything was saved.
-   */
+  /** A half-written chip is dropped, not replayed into a query, leaving the scope on its baseline. */
   it("drops entries it cannot trust rather than replaying them", async () => {
     localStorage.setItem(
       "cxtasks.viewFilters",
@@ -266,11 +245,8 @@ describe("row density", () => {
   });
 
   /**
-   * The virtualizer sizes its scrollbar from the estimate until each row is
-   * measured, so an estimate that does not follow the padding makes the thumb
-   * jump on the first scroll (gotcha #33). Pinned as a pair — every mode needs
-   * a number, and denser has to mean smaller — because the failure is a
-   * scrollbar that feels broken rather than anything that errors.
+   * The row estimate must follow density, or the scrollbar thumb jumps on first scroll (gotcha
+   * #33).
    */
   it("has a row estimate for every mode, decreasing with density", async () => {
     const { DENSITY_OPTIONS, DENSITY_ROW_ESTIMATE } = await import("@/stores/uiStore");

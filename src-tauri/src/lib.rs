@@ -12,15 +12,8 @@ pub mod links;
 pub mod notify_macos;
 pub mod vibrancy_macos;
 
-// moved to cxtasks-core, re-exported under their original paths
-//
-// Re-exporting means every existing `crate::db::tasks::update(...)` and
-// `crate::runner::gate(...)` in this crate keeps resolving unchanged, so the
-// move touched no call site and no test body.
-//
-// That is the point: a refactor whose diff is almost entirely `git mv` can
-// actually be reviewed. The `use` churn can come later, on its own, when it is
-// the only thing in the diff.
+// Moved to cxtasks-core and re-exported under their original paths, so call sites keep resolving
+// unchanged.
 pub use cxtasks_core::{
     checkpoint, db, dispatch, error, executor, intent, launchd, mcp, notify, notify_helper, paths,
     platform, recurrence, runner, session,
@@ -231,44 +224,24 @@ pub fn run() {
             }
             log::info!("Database initialized at {:?}", db_path);
 
-            // Pin native chrome (NSMenu, <select> popups, sheets, scrollbars)
-            // so it matches the UI instead of the system setting. `.setup()` is
-            // the main thread, which AppKit requires.
-            //
-            // Dark is the *boot* default only, matching `tauri.conf.json`'s
-            // window `"theme": "Dark"` — the real choice lives in the frontend's
-            // localStorage, which Rust can't read from here. The frontend calls
-            // `set_native_appearance` on hydrate to correct this. That leaves at
-            // most a frame of native mismatch on a light-theme launch, and only
-            // for chrome that isn't on screen yet.
+            // Pin native chrome to match the UI, not the system setting (main thread, as AppKit
+            // requires).
+            // Dark is only the boot default; the real choice is in localStorage, and the frontend
+            // calls `set_native_appearance` on hydrate.
             #[cfg(target_os = "macos")]
             appearance_macos::set_appearance(true);
 
-            // Paint the window OPAQUE for launch, and let the frontend turn the
-            // glass on once it has something to show (`glass_macos::enable`,
-            // called from `applyGlass` on hydrate).
-            //
-            // The window is `"transparent": true` in `tauri.conf.json`, so
-            // without this it boots as a clear pane: between window creation and
-            // React's first paint there is nothing in it, and what the user sees
-            // is bare wallpaper with three traffic lights floating on it. The
-            // old `NSVisualEffectView` hid that gap by filling it with a
-            // material; a plain CGS blur has nothing to fill it with, so the
-            // launch state has to be opaque and the flip deferred.
-            //
-            // `--bg-primary` for dark, which is also `tauri.conf.json`'s window
-            // `"theme": "Dark"` boot default. A light-theme launch is corrected
-            // by the same frontend call that enables the glass, one frame later
-            // — the same deal `set_native_appearance` already makes above.
+            // Paint the window OPAQUE for launch: the window is `"transparent": true` and a CGS
+            // blur cannot fill the gap
+            // before first paint. The frontend enables glass (`applyGlass`) on hydrate;
+            // `--bg-primary` dark matches the boot default.
             #[cfg(target_os = "macos")]
             glass_macos::with_main(&app.handle().clone(), |window| {
                 glass_macos::set_launch_background(window, 24, 24, 24);
             });
 
-            // Reduce Transparency used to be free — `NSVisualEffectView` went
-            // opaque by itself. A raw CGS blur reads no such setting, so we now
-            // watch for it. Registered once; the observer lives as long as the
-            // process (see the module doc for why the block is leaked).
+            // A raw CGS blur does not honour Reduce Transparency, so watch for it. The block is
+            // leaked on purpose (see module doc).
             #[cfg(target_os = "macos")]
             glass_macos::install_accessibility_observer(&app.handle().clone());
 
@@ -288,22 +261,17 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             dock_macos::install(&app.handle().clone());
 
-            // MCP/runner → app live bridge
-            // `cxtasks-mcp` writes one JSON Envelope per connection when it
-            // mutates a task; we re-emit each as an `mcp-activity` frontend
-            // event so the app live-refreshes without polling. This is what
-            // makes `/task` in another terminal show up here within a second.
+            // MCP/runner to app live bridge: `cxtasks-mcp` writes one JSON Envelope per connection
+            // on each task change,
+            // re-emitted as an `mcp-activity` frontend event.
             {
                 let socket = paths::socket_path();
                 // Clear any stale socket from a previous (crashed) run.
                 let _ = fs::remove_file(&socket);
                 let bridge_handle = app.handle().clone();
-                // CRITICAL: `UnixListener::bind` registers the fd with the Tokio
-                // reactor, so it MUST run inside the runtime. `.setup()` runs on
-                // the main thread OUTSIDE any runtime — binding here
-                // synchronously panics ("there is no reactor running"), and
-                // because setup runs inside the ObjC did_finish_launching
-                // callback that panic can't unwind and aborts the whole app.
+                // CRITICAL: `UnixListener::bind` MUST run inside the Tokio runtime. `.setup()` is
+                // outside it, and binding there
+                // panics in a callback that cannot unwind, aborting the app.
                 tauri::async_runtime::spawn(async move {
                     let listener = match tokio::net::UnixListener::bind(&socket) {
                         Ok(l) => {
@@ -338,11 +306,8 @@ pub fn run() {
                                             if let Err(e) = conn_handle.emit("mcp-activity", &env) {
                                                 log::warn!("bridge: emit failed: {e}");
                                             }
-                                            // The runner hands a finished run
-                                            // to whoever is in front of the
-                                            // user: we post, because we are the
-                                            // side that can word it around
-                                            // what's already on screen.
+                                            // We post finished-run notices because we can word
+                                            // them around what is already on screen.
                                             if env.kind == "run-finished" {
                                                 let summary = env
                                                     .summary
@@ -354,10 +319,8 @@ pub fn run() {
                                                     summary,
                                                 );
                                             }
-                                            // A tripwire transition is the
-                                            // same hand-off: the runner
-                                            // recorded it, and whoever is in
-                                            // front of the user says so.
+                                            // The runner records a tripwire transition; the app in
+                                            // front of the user announces it.
                                             if env.kind == "tripwire-tripped"
                                                 || env.kind == "tripwire-failed"
                                             {
@@ -389,15 +352,10 @@ pub fn run() {
                 });
             }
 
-            // ── due / reminder scan ────────────────────────────────────────
-            // 30s cadence, mirroring cxmail's scheduled-send loop. Every
-            // comparison inside `list_due_for_reminder` wraps BOTH operands in
-            // datetime() — see gotcha #23. Without that a task due at 9am
-            // fires at UTC midnight instead, which on this machine is ~8pm.
-            //
-            // Like cxmail's, this only runs while the app is open and the Mac
-            // is awake; that's inherent to a local-first app with no server.
-            // A missed reminder fires on the next wake rather than being lost.
+            // Due/reminder scan. `list_due_for_reminder` must wrap BOTH operands in datetime()
+            // (gotcha #23),
+            // or a task due at 9am fires at UTC midnight. Runs only while the app is open; a
+            // missed reminder fires on wake.
             {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -443,40 +401,12 @@ pub fn run() {
                 });
             }
 
-            // ── periodic sync ──────────────────────────────────────────────
-            // A button is a fine way to say "now" and a terrible way to say
-            // "keep up". Without this loop the Mac reconciled only when someone
-            // opened Settings and clicked, so on 2026-08-25 `sync_last_pull_at`
-            // was found four days stale with nothing erroring anywhere — and
-            // the canonical node the phone reads was missing nine rows,
-            // including every tripwire value. The argument and the cadence live
-            // in `sync::auto`; this is only the clock.
-            //
-            // **A dedicated OS thread, not `async_runtime::spawn`**, and not
-            // the frontend. Three reasons, each of which was the deciding one
-            // for something:
-            //
-            //   * `HttpPeer` is BLOCKING with a 120-second timeout. On a Tokio
-            //     worker that parks an executor thread for two minutes when the
-            //     NAS is slow.
-            //   * It opens its OWN connection rather than taking
-            //     `AppState.db`. Every Tauri command locks that mutex, so
-            //     holding it across an unreachable peer's connect timeout
-            //     freezes the whole UI every five minutes — the loop's worst
-            //     day would be indistinguishable from the app hanging. A second
-            //     connection to a WAL database is the ordinary case here: the
-            //     MCP and the runner have each had one, from other processes,
-            //     since the first version.
-            //   * A frontend `setInterval` would have been the smallest diff
-            //     and is the wrong shape — WKWebView throttles timers hard in a
-            //     hidden or occluded window, and Cmd+W HIDES this app's window
-            //     rather than quitting. The state where sync stops would be
-            //     exactly the state where the app looks closed and isn't, which
-            //     is the bug wearing a new hat.
-            //
-            // Non-overlap is structural: the pass is synchronous and the sleep
-            // follows it, so there is no tick to miss and no in-flight guard to
-            // get wrong.
+            // Periodic sync on a dedicated OS thread, not `async_runtime::spawn` or a frontend
+            // `setInterval`:
+            // `HttpPeer` blocks up to 120 seconds, and WKWebView throttles timers in a hidden
+            // window (Cmd+W only hides it).
+            // It opens its OWN connection, since holding `AppState.db` across a slow peer would
+            // freeze the UI.
             {
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -486,11 +416,8 @@ pub fn run() {
                     let mut conn = match rusqlite::Connection::open(paths::db_path()) {
                         Ok(c) => c,
                         Err(e) => {
-                            // Fatal to the loop, not to the app — same posture
-                            // as the runner's control thread. Sync still works
-                            // from the button; what is lost is it being
-                            // automatic, and saying so beats a silently
-                            // half-working feature.
+                            // Fatal to the loop, not the app: manual sync still works, and the log
+                            // says automatic sync is lost.
                             log::error!(
                                 "periodic sync could not open the database ({e}); \
                                  automatic reconcile is OFF for this session"
@@ -517,20 +444,12 @@ pub fn run() {
                                     report.pulled,
                                     report.held_back
                                 );
-                                // ONLY on `changed()` — a redraw resets
-                                // in-progress edits (gotcha #24), so a quiet
-                                // reconcile that emitted anyway would discard
-                                // characters while you type, on a timer.
-                                //
-                                // Measured against the live pairing, that is
-                                // less quiet than it sounds: the NAS heartbeats
-                                // its own `hosts` row every 60s, so most passes
-                                // legitimately pull one row and do emit. It is
-                                // still safe, because the draft reset keys on
-                                // the SELECTED TASK's `updated_at` — a host row
-                                // moving refetches the board and touches no
-                                // task. Don't narrow this to "tasks only":
-                                // Mission Control is drawn from `hosts`.
+                                // Emit ONLY on `changed()`: a redraw resets in-progress edits
+                                // (gotcha #24).
+                                // The NAS `hosts` heartbeat makes most passes emit, which is safe
+                                // because drafts reset on the selected task's `updated_at`.
+                                // Don't narrow this to "tasks only": Mission Control is drawn from
+                                // `hosts`.
                                 if report.changed() {
                                     if let Err(e) = app_handle.emit("tasks-changed", ()) {
                                         log::debug!("tasks-changed emit failed: {e}");
@@ -546,17 +465,10 @@ pub fn run() {
                 });
             }
 
-            // ── trash purge ────────────────────────────────────────────────
-            // The only automatic destroyer of user data in the app, so it runs
-            // deliberately slowly: once at launch, then daily. There is nothing
-            // to gain from a tighter cadence — a task one hour past its 30-day
-            // window is not urgent — and every extra tick is another chance for
-            // a bug here to be irreversible.
-            //
-            // Same "only while the app is open" caveat as the reminder scan; a
-            // purge missed while the Mac slept simply happens at next launch,
-            // which errs toward keeping data longer than promised rather than
-            // shorter. That is the right direction to be wrong in.
+            // Trash purge, the only automatic destroyer of user data, so it runs deliberately
+            // slowly: at launch, then daily.
+            // A purge missed while the Mac slept happens at next launch, erring toward keeping
+            // data longer.
             {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -592,10 +504,8 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Cmd+W and the red close button hide the window instead of
-            // quitting — same posture as cxmail. The app stays running (dock
-            // icon, background runner, live bridge all keep going); only an
-            // explicit Quit (Cmd+Q) or the tray-less equivalent tears it down.
+            // Cmd+W and the close button hide the window so the app, runner and live bridge keep
+            // running; only Quit tears down.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();

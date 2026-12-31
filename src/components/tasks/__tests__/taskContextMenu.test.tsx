@@ -1,16 +1,7 @@
 /**
- * The rendered right-click menu (gotcha #9).
- *
- * 1. **The menu has to OPEN.** The row lives inside Radix's trigger, so the
- *    `stopPropagation()` the native version needed in the row's own
- *    `onContextMenu` — to keep the event off ancestors — stops the event
- *    reaching the trigger, and nothing appears at all. That failure is
- *    invisible in a type check and invisible in a diff; it only shows up when
- *    something actually dispatches a `contextmenu`.
- *
- * 2. **Its one session item returns before it starts.** A task that already has
- *    a CX Code thread opens that thread; starting a second one is the task
- *    page's job, where the menu says so.
+ * The right-click menu (gotcha #9) must OPEN: `stopPropagation()` in the row's `onContextMenu`
+ * silently blocks it.
+ * Its session item returns to an existing CX Code thread rather than starting a second.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";

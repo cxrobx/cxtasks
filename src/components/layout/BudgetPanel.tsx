@@ -28,35 +28,16 @@ import { useTaskStore } from "@/stores/taskStore";
 import { CancelRunButton } from "@/components/tasks/CancelRunButton";
 
 /**
- * Background consumption, always visible at the bottom of the sidebar.
- *
- * This exists because the cost of these runs is otherwise invisible: they burn
- * the Claude **subscription** rate limit rather than a metered bill, so the
- * first sign of overuse is a session saying you're out of usage. Two prior
- * agent-swarm experiments were aborted for burn — this counter is the thing
- * that makes it noticeable before that happens.
- *
- * **Collapsed by default, and deliberately so.** The panel used to render every
- * diagnostic at full volume in every state — `0 / 2` running, `0 / 20` runs,
- * `0 / 2.0M` tokens — including the state where the runner isn't even installed
- * and none of those numbers *can* move. Permanent zeros are noise, and noise is
- * what a spend guard cannot afford to become: a panel you've learned to skip
- * doesn't warn you. So at rest it's one line, and the two things that must
- * survive collapse — the token bar and the capped warning — render outside the
- * disclosure. Everything else is one click away.
+ * Background consumption, always visible: runs burn the Claude **subscription** rate limit, so
+ * overuse is
+ * otherwise invisible.
+ * Collapsed by default so permanent zeros don't train you to skip it; the token bar and capped
+ * warning stay outside the disclosure.
  */
 export function BudgetPanel() {
   const [status, setStatus] = useState<BudgetStatus | null>(null);
   const [runnerInstalled, setRunnerInstalled] = useState<boolean | null>(null);
-  /**
-   * Which runs are live, not just how many.
-   *
-   * "1 running" answers the wrong question. The count tells you the subsystem
-   * is busy; what you actually want when you read it is WHICH task — because
-   * the next thing you do is go look at it, or stop it, and a bare number gives
-   * you no way to get there. So the pill names the tasks and each name selects
-   * one.
-   */
+  /** Names WHICH tasks are live, not just how many, so each can be opened or stopped. */
   const [live, setLive] = useState<RunWithTask[]>([]);
   const [open, setOpen] = useState(false);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
@@ -85,11 +66,8 @@ export function BudgetPanel() {
   }, [load]);
 
   /**
-   * The 15s poll is fine for counters and far too slow for a list of what is
-   * running RIGHT NOW — a stopped run would sit in it for up to fifteen
-   * seconds, which reads as the Stop button not having worked. The runner
-   * already reports progress over the bridge, so follow that: any run event is
-   * a reason to re-read who is live.
+   * The 15s poll is too slow for the live list (a stopped run lingers), so re-read on any run
+   * event.
    */
   const runActivity = useTaskStore((s) => s.runActivity);
   useEffect(() => {
@@ -127,10 +105,8 @@ export function BudgetPanel() {
       ? Math.min(100, (total_tokens_today / settings.daily_token_cap) * 100)
       : 0;
 
-  // After a manual reset these counters are NOT today's spend — the day may
-  // have burned its whole budget before the reset. Saying "today" anyway would
-  // make the guard misreport its own scope, which is the one thing a spend
-  // guard can't do; so the word changes with the window.
+  // After a manual reset these counters are not today's spend, so the word changes with the
+  // window.
   const since = window_reset ? "since reset" : "today";
   const resetAt = window_reset ? parseDbTimestamp(window_started_at) : null;
   // Nothing to forgive, nothing to offer. Runs count too: the run cap can trip
@@ -168,22 +144,11 @@ export function BudgetPanel() {
       ? { label: "Paused", tone: "text-warning", dot: "bg-warning" }
       : running > 0
         ? {
-            // NO WORD, because the dot already is one. The row holds
-            // "BACKGROUND" + this + a chevron + the gear inside a 208px
-            // sidebar, and the sum overflows by a hair — which is why the
-            // label read "BACKGR…" even after this was cut to a bare count.
-            // A pulsing blue dot beside a number in a panel called
-            // Background does not also need to be told it is running, and
-            // dropping the word is ~48px, far more than tightening any gap
-            // could find. The `title` says it in full for anyone who wants it.
-            //
-            // One run names itself; past one the count goes here and the names
-            // go to the strip below, where there is room for a Stop each.
-            //
-            // `running` (from the budget query) stays the source of the COUNT.
-            // `live` is a separate read and the two can be a beat apart, so the
-            // name only shows when they agree — otherwise the pill would name
-            // one task while two were going.
+            // No word "running": the pulsing dot says it, and the row would overflow and truncate
+            // "BACKGROUND".
+            // One run names itself; more show a count. `running` is the source of the count and
+            // `live` can lag a beat,
+            // so a name shows only when they agree.
             label:
               running === 1 && liveLabels.length === 1
                 ? liveLabels[0]
@@ -211,17 +176,14 @@ export function BudgetPanel() {
           aria-controls="background-detail"
           className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded px-1 py-1 text-left hover:bg-content/8"
         >
-          {/* `tracking-wide`, not `tracking-wider`, unlike the PROJECTS and
-              TAGS headers above: this is the one section header sharing its row
-              with a status pill, a chevron and the gear, and the extra letter
-              spacing was ~4px of the handful that pushed it into an ellipsis. */}
+          {/* `tracking-wide`, not `tracking-wider`: this header shares its row with a pill, chevron
+              and gear,
+              and the extra spacing pushed it into an ellipsis. */}
           <span className="min-w-0 truncate font-semibold uppercase tracking-wide text-content-faint">
             Background
           </span>
-          {/* The state is one phrase — `2 running` wrapping onto a second line
-              makes the footer grow a row and the strip jump as runs start and
-              stop. It never wraps and never shrinks; the label truncates
-              instead, since "BACKGROU…" still reads as the section it names. */}
+          {/* The state phrase never wraps or shrinks, or the footer grows and jumps; the label
+              truncates instead. */}
           <span className="flex shrink-0 items-center gap-1 whitespace-nowrap">
             {state.dot && (
               <span
@@ -239,10 +201,7 @@ export function BudgetPanel() {
           </span>
         </button>
 
-        {/* App settings, parked in the sidebar footer rather than the header.
-            It belongs with the other things you set and forget, and the header
-            was collecting an icon per preference. It is not *about* background
-            spend — it only shares the strip. */}
+        {/* App settings live in the footer to keep the header clear; unrelated to background spend. */}
         <button
           type="button"
           aria-label="Appearance settings"
@@ -254,10 +213,9 @@ export function BudgetPanel() {
         </button>
       </div>
 
-      {/* Outside the disclosure on purpose: the bar is the at-a-glance form of
-          the only number that actually gates runs, so collapsing must not hide
-          it. Absent when there's no cap or nothing spent — an empty track is
-          just another permanent zero. */}
+      {/* Outside the disclosure: this is the only number that gates runs, so collapsing must not
+          hide it.
+          Absent when there's no cap or nothing spent. */}
       {tokenPct > 0 && (
         <div className="mx-2.5 mt-1 h-[3px] overflow-hidden rounded-full bg-content/10">
           <div
@@ -272,20 +230,9 @@ export function BudgetPanel() {
 
       {open && (
         <div id="background-detail" className="mt-1.5 flex flex-col gap-0.5 px-2.5">
-          {/* What is actually running, before the counters that describe it.
-              The pill above can only carry a number, so identity lives here —
-              with a Stop on each, since reaching one from the sidebar beats
-              hunting down the task first.
-
-              HORIZONTAL, and that is the point rather than a style. Stacking
-              these vertically makes the footer grow a row per run, so the whole
-              sidebar column shifts as runs start and finish — the same jump the
-              state pill is `shrink-0`/`whitespace-nowrap` to avoid. A strip is
-              fixed-height whether one thing is running or six, and the
-              concurrency cap is low single digits, so scrolling is the rare
-              case rather than the normal one.
-              `overscroll-contain` keeps a flick at the end of the strip from
-              scrolling the sidebar behind it. */}
+          {/* Running tasks with a Stop on each. HORIZONTAL on purpose, so the footer keeps a fixed
+              height as runs
+              start and finish. `overscroll-contain` stops a flick scrolling the sidebar. */}
           {live.length > 0 && (
             <div className="-mx-0.5 mb-1.5 flex gap-1 overflow-x-auto overscroll-contain border-b border-border-subtle px-0.5 pb-1.5">
               {live.map((r) => (
@@ -328,11 +275,9 @@ export function BudgetPanel() {
             }
             warn={tokenCapped}
           />
-          {/* The agent-tripwire slice of the token line above — a BREAKDOWN,
-              since those runs are already in the total. Shown only once a
-              check has spent something, or once a sub-cap is set: a permanent
-              `0 / 5.0M` on a board with no agent tripwires is the noise this
-              panel's collapse exists to avoid. */}
+          {/* Agent-tripwire share of the token total (a breakdown, not extra). Shown only once
+              spent or a sub-cap is set,
+              to avoid permanent zeros. */}
           {(tripwire_tokens_today > 0 || settings.tripwire_daily_token_cap > 0) && (
             <Row
               label={`  of which checks`}
@@ -349,13 +294,9 @@ export function BudgetPanel() {
           )}
           <Row label="Concurrent" value={`${running} / ${settings.max_concurrent}`} />
 
-          {/* All three editable, because the first daily cap shipped here was
-              an order of magnitude too small and there was no way to find that
-              out except by being stopped mid-day, then no way to fix it except
-              a rebuild. A guard whose threshold can only be changed by its
-              author is one that gets switched off instead of tuned — and the
-              turn cap, which had no control at all, went on to cost two whole
-              runs by being 30 when an honest run needs more. */}
+          {/* All three are editable: a cap only its author can change gets switched off instead of
+              tuned,
+              and a turn cap of 30 was too low for honest runs. */}
           <CapField
             label="Daily token cap"
             stored={settings.daily_token_cap}
@@ -381,10 +322,8 @@ export function BudgetPanel() {
             onCommit={(max_turns) => ({ ...settings, max_turns })}
             onSaved={setStatus}
           />
-          {/* A sub-cap on `agent:` tripwire checks. It bounds how much of the
-              day a set of scheduled checks may quietly eat before the one
-              real task gets a slot; each check is admitted only if its whole
-              ceiling still fits under this. */}
+          {/* A sub-cap on `agent:` tripwire checks; each check is admitted only if its whole
+              ceiling still fits under it. */}
           <CapField
             label="Tripwire check cap"
             stored={settings.tripwire_daily_token_cap}
@@ -394,17 +333,9 @@ export function BudgetPanel() {
             onSaved={setStatus}
           />
 
-          {/* The picker IS the model readout — showing a `Model: Sonnet` row
-              above it stated the same fact twice. Borderless so it reads as a
-              value in the list rather than a form field bolted to the sidebar;
-              the trigger's own hover border supplies the affordance.
-
-              Labelled "Claude default", because it IS one: it has no effect on
-              a Codex run, which uses the Codex CLI's own default unless the
-              task names a model. An unqualified "Model" here would read as the
-              setting for every background run and quietly be wrong for half of
-              them. The counters above it, by contrast, genuinely do span both
-              agents — one budget, deliberately. */}
+          {/* The picker is the model readout. Labelled "Claude default" because it has no effect on
+              a Codex run;
+              the counters above span both agents. */}
           <div className="flex items-center justify-between gap-2">
             <span className="text-content-muted">Claude default model</span>
             <Select
@@ -425,11 +356,8 @@ export function BudgetPanel() {
           </p>
 
           <div className="mt-1 flex flex-col gap-0.5">
-            {/* The escape hatch the caps are bad at: one legitimate run can
-                cost most of the day's budget, and the alternatives were waiting
-                for midnight or raising the cap — and raising the cap to get
-                past a spend you've decided is fine permanently weakens the
-                guard for every day after it. */}
+            {/* Manual reset, so one legitimate run doesn't force raising the cap, which would
+                weaken the guard every day after. */}
             {spentSomething && (
               <button
                 type="button"
@@ -464,11 +392,9 @@ export function BudgetPanel() {
               {paused ? "Resume runs" : "Pause runs"}
             </button>
 
-            {/* The runner is a LaunchAgent that drains queued tasks unattended,
-                so it stays OFF until explicitly switched on — it spends the
-                Claude subscription rate limit, and that should be a deliberate
-                choice. Two clicks from collapsed is the right amount of
-                friction for it. */}
+            {/* The runner drains queued tasks unattended and spends the Claude subscription rate
+                limit,
+                so it stays OFF until deliberately switched on. */}
             {runnerInstalled !== null && (
               <button
                 type="button"
@@ -487,11 +413,8 @@ export function BudgetPanel() {
         </div>
       )}
 
-      {/* Also outside the disclosure: being capped is the one state that should
-          interrupt rather than wait to be found — and it carries its own way
-          out, because this is exactly where you are looking when you need one.
-          Sending you into a collapsed panel to find the same button is how a
-          blocked state reads as a dead end. */}
+      {/* Also outside the disclosure: being capped should interrupt, and it carries its own reset
+          button. */}
       {capped && (
         <p className="mt-1 px-2.5 text-warning">
           {tokenCapped ? "Token budget spent" : "Daily run cap reached"} — no new runs{" "}
@@ -510,11 +433,8 @@ export function BudgetPanel() {
 }
 
 /**
- * A whole positive count, or null. The turn cap's reader.
- *
- * Deliberately not `parseInt`, which reads `"12abc"` as 12 — and rejecting
- * rather than coercing matches `parseTokens`: an unreadable value reverts, it
- * never silently becomes a number nobody typed.
+ * A whole positive count, or null (the turn cap). Not `parseInt`, which reads `"12abc"` as 12:
+ * an unreadable value reverts, as in `parseTokens`.
  */
 function parseCount(raw: string): number | null {
   const trimmed = raw.trim().replace(/,/g, "");
@@ -522,22 +442,11 @@ function parseCount(raw: string): number | null {
 }
 
 /**
- * One editable budget number, in place.
- *
- * Commit-on-blur with a draft, like the launch console's workspace field — and
- * with the same hazard, because these rows live inside a disclosure: collapsing
- * the panel **unmounts a focused input**, and an unmounted input does not
- * reliably fire blur (gotcha #24). So the commit also runs from the unmount
- * cleanup, through a ref that always holds the latest draft.
- *
- * **Generalized over label/parse/format rather than copy-pasted per field**,
- * because that unmount fix is the whole reason this component exists and a
- * second copy is the one that would be written without it.
- *
- * `parse` returning null means "unreadable" and reverts. For the token fields
- * that is load-bearing: `parseTokens` returns null instead of 0 precisely
- * because 0 is the stored value meaning *no cap*, and turning a typo into an
- * uncapped run is the one outcome worth guarding against.
+ * One editable budget number. Collapsing the panel unmounts a focused input without firing blur
+ * (gotcha #24),
+ * so the unmount cleanup also commits through a ref; keep one generalized component for that fix.
+ * `parse` returning null reverts: for tokens 0 means *no cap*, so a typo must never become
+ * uncapped.
  */
 function CapField({
   label,

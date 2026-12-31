@@ -1,11 +1,6 @@
 /**
- * Tripwires on the board and in the pane.
- *
- * Three claims, each of which fails silently if it breaks: the badge appears
- * ONLY while armed (a tripped task with a badge reads as still waiting); the
- * field sends exactly the patch it owns (a spec patch carrying a cadence would
- * undo the server's joint resolution); and the runner-not-running tell fires
- * on the three-interval rule and never for a manual tripwire.
+ * Silent failures pinned: badge only while armed, the patch carries only its own fields,
+ * and the three-interval warning never fires for manual tripwires.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";

@@ -1,14 +1,5 @@
-//! [`Peer`] over HTTP.
-//!
-//! Blocking on purpose. Every caller — the Tauri command, the runner's tick —
-//! already has a thread and a `MutexGuard<Connection>` in hand, and an async
-//! client would mean an executor in a crate that does not otherwise need one.
-//!
-//! **No TLS.** The endpoint lives on a tailnet, which is already encrypted and
-//! has no certificate to present, and it is bound to a tailnet address
-//! precisely so that it is not reachable from anywhere a certificate would
-//! matter. That is a deployment fact rather than a shortcut, and it is written
-//! down beside the dependency that assumes it.
+//! [`Peer`] over HTTP, blocking on purpose.
+//! **No TLS**: the endpoint is bound to an already encrypted tailnet address.
 
 use std::time::Duration;
 
@@ -32,10 +23,8 @@ impl HttpPeer {
         Self {
             base: base_url.trim_end_matches('/').to_string(),
             token: token.to_string(),
-            // Generous, because the snapshot is the big one and a NAS under
-            // load is slow rather than broken. The UI never waits on any of
-            // this — reconcile runs off the interaction path — so a long
-            // timeout costs patience nobody is spending.
+            // Generous: the snapshot is big, a loaded NAS is slow, and reconcile is off the UI
+            // path.
             timeout: Duration::from_secs(120),
         }
     }
@@ -47,12 +36,8 @@ impl HttpPeer {
             .build()
     }
 
-    /// Unwrap the `{ "ok": … } | { "err": … }` envelope every route uses.
-    ///
-    /// The error branch matters as much as the success one: a peer's refusal is
-    /// a sentence written for a person — "that node was already seeded from …"
-    /// — and turning it into "HTTP 409" at the transport would throw away the
-    /// only part that says what to do.
+    /// Unwraps the `{ "ok": … } | { "err": … }` envelope. Keep the peer's refusal sentence, which
+    /// says what to do, rather than "HTTP 409".
     fn unwrap_envelope<T: DeserializeOwned>(raw: Value) -> Result<T, AppError> {
         if let Some(err) = raw.get("err").and_then(Value::as_str) {
             return Err(AppError::Validation(err.to_string()));
@@ -82,12 +67,7 @@ impl HttpPeer {
         Self::finish(resp)
     }
 
-    /// A raw body, for the one route that does not answer JSON.
-    ///
-    /// Bounded by the same cap the importer enforces, so a peer cannot make
-    /// this end allocate more than an attachment could ever be. `read_to_end`
-    /// on an unbounded reader is how a hostile — or merely broken — peer turns
-    /// a sync into an OOM.
+    /// Raw body, capped like the importer, so a broken or hostile peer can't cause an OOM.
     fn get_bytes(&self, path: &str) -> Result<Vec<u8>, AppError> {
         let resp = self
             .agent()
@@ -153,11 +133,7 @@ impl HttpPeer {
 }
 
 impl HttpPeer {
-    /// The ids the hub has queued — the runner's cheap "is there new work for
-    /// anyone?" look (`auto::quick_pass`). One `list_tasks` over `/rpc`, a few
-    /// hundred bytes when the queue is empty, instead of a snapshot. Short
-    /// timeout: it runs every 20 s, and a slow hub should cost a skipped look,
-    /// not a stalled thread.
+    /// Ids queued on the hub, for `auto::quick_pass`. Short timeout: it runs every 20 s.
     pub fn queued_task_ids(&self) -> Result<Vec<String>, AppError> {
         let body = serde_json::json!({
             "cmd": "list_tasks",
@@ -222,14 +198,8 @@ impl Peer for HttpPeer {
     }
 }
 
-/// The route for one managed file.
-///
-/// Validated HERE as well as at the server, and not out of politeness: a name
-/// with a `/` in it would silently address a completely different route, so the
-/// check that keeps a traversal off the peer's disk is also the check that
-/// keeps this client from asking the wrong question. No percent-encoding is
-/// needed once the name is known to be `[A-Za-z0-9._-]`, which is the second
-/// reason to validate before building the URL rather than after.
+/// Validated HERE as well as server-side: a `/` would address another route. A valid name is
+/// `[A-Za-z0-9._-]`, so needs no percent-encoding.
 fn blob_path(stored_name: &str) -> Result<String, AppError> {
     if !crate::attachments::is_safe_stored_name(stored_name) {
         return Err(AppError::Validation(format!(
@@ -275,11 +245,7 @@ mod tests {
         assert_eq!(p.base, "http://node:8787");
     }
 
-    /// A name that could address a different route never becomes a URL.
-    ///
-    /// The server refuses this too, and both refusals are wanted: this one
-    /// stops a `..` from being asked FOR, and that one stops it from being
-    /// served. Either alone leaves the other end trusting a stranger.
+    /// A traversal name never becomes a URL. The server refuses it too; keep both.
     #[test]
     fn a_stored_name_that_is_not_a_plain_filename_never_reaches_the_wire() {
         for bad in ["../../etc/passwd", "a/b.png", "..", ".hidden.png", "a\\b.png", ""] {

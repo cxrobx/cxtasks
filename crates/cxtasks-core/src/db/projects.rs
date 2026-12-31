@@ -1,69 +1,17 @@
-//! First-class projects and sections.
-//!
-//! # Why projects needed a table
-//!
-//! `tasks.project` is still the column tasks are grouped by, but until v4 that
-//! was the *only* record of a project's existence — so a project existed only
-//! while some task referenced it. That makes "+ New project" impossible: you'd
-//! create one and it would vanish before you could file anything into it. The
-//! `projects` table gives a project independent existence; the text column stays
-//! as the join key so nothing about existing tasks had to change.
-//!
-//! # Sections
-//!
-//! Subdivisions for grouping. A section with `project = Some(name)` belongs to
-//! that project; `project = None` groups a *view* instead, so Today can be split
-//! into "morning" / "after standup" without inventing a fake project.
-//!
-//! # Repos (v11)
-//!
-//! **A project's NAME and a repo's DIRECTORY are not the same thing** and must
-//! never be derived from each other. `pocketbuddy` lives at
-//! `~/Projects/finance-app`; deriving one from the other invents a project
-//! called "finance-app" and splits the work in two. So the mapping is stored,
-//! in `project_repos`, many repos to one project — half the portfolio is a
-//! web+iOS pair — with a repo owned by at most one project so that
-//! [`for_repo_path`] is a function rather than a guess.
-//!
-//! # Areas and projects (v19)
-//!
-//! One row type was doing two jobs. `CXVentures` never finishes; a wave of
-//! government-contracting certifications filed into it does. Sharing a row type
-//! meant sharing a board row, a badge and an activity strip, so the sprint's
-//! signal was averaged into the bucket's — and an area with thirty tasks reads
-//! as permanently `Active` because *something* in it always moved.
-//!
-//! [`ProjectKind`] splits them. An **area** is a standing responsibility with no
-//! finish line; a **project** is finite, can carry a `target_date`, and can be
-//! closed. Nesting is exactly one level — area → project → section — and a
-//! section carrying a target date is still the milestone concept, unchanged.
-//!
-//! `tasks.project` is untouched: the NAME remains the join key for both kinds
-//! (invariant 17), which is why nothing about existing tasks had to move.
-//! Parenthood is the single exception to name-as-join-key — see
-//! [`crate::db::schema::create_tables_v19`] for why it is an id.
-//!
-//! **The roll-up rule lives in exactly one function**, [`expand_scope`]: an
-//! area's counts and the list clicking it opens both cover its nested projects,
-//! and they are computed from the same place so they can never disagree.
+//! `projects` gives projects independent existence; `tasks.project` NAME remains the join key
+//! (invariant 17). Project names and repo directories are never derived from each other;
+//! `project_repos` maps them, each repo owned by at most one project.
+//! Sections with `project = None` group a view.
+//! [`ProjectKind`] splits endless areas from finite projects; nesting is area, project, section,
+//! and parenthood is keyed by id (see [`crate::db::schema::create_tables_v19`]).
+//! The roll-up rule lives only in [`expand_scope`].
 
 use crate::error::AppError;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-/// Area or project — the PARA distinction, and the only thing deciding whether
-/// this node is allowed to END.
-///
-/// An **area** is a standing responsibility: CXVentures, Artist Advisory, the
-/// music. It has no finish line, so a quiet month is a lull rather than a
-/// failure and nobody should ever be asked when it will be done.
-///
-/// A **project** is finite — a certification wave, a launch, a migration. It can
-/// carry a target date, it can be closed, and a quiet month in one is a fact
-/// worth saying out loud.
-///
-/// Defaults to [`ProjectKind::Area`]; `schema::create_tables_v19` has the
-/// argument for that direction.
+/// Area (no finish line, a quiet month is a lull) or project (finite, can be dated and closed).
+/// Defaults to [`ProjectKind::Area`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectKind {
@@ -80,10 +28,7 @@ impl ProjectKind {
         }
     }
 
-    /// Read a stored value. **Anything unrecognised reads as `Area`** — an
-    /// unknown kind must not make a standing responsibility start demanding a
-    /// completion date, which is the direction an older binary writing a value
-    /// this one doesn't know would otherwise fail in.
+    /// Unrecognised reads as `Area`, so unknown kinds never demand a completion date.
     pub fn from_db(raw: Option<&str>) -> Self {
         match raw {
             Some("project") => ProjectKind::Project,
@@ -128,14 +73,8 @@ pub struct Project {
     /// The project is FINISHED. A different claim from `archived` ("hide it"),
     /// the way `sections.completed_at` is different from deleting the section.
     pub closed_at: Option<String>,
-    /// Open tasks in this project that are ROWS — the sidebar badge.
-    ///
-    /// [`crate::db::tasks::own_row_sql`] is not a detail: the badge is a claim about the list
-    /// clicking it opens, and that list is [`crate::db::tasks::list`] with
-    /// `include_subtasks` false, where subtasks render nested in the parent's
-    /// detail pane rather than as rows. Counting them made a project with one
-    /// task broken into four steps read "5" and then show a single row — the
-    /// badge describing work the board deliberately never displays.
+    /// Sidebar badge: open ROW tasks only ([`crate::db::tasks::own_row_sql`]), matching the list it
+    /// opens, which nests subtasks.
     pub open_count: i64,
     /// Last reported health. `None` = **never reported**, which is a different
     /// claim from `on_track` and renders as a gray dot. Only
@@ -150,18 +89,11 @@ pub struct Section {
     /// None = the section groups a view rather than a project.
     pub project: Option<String>,
     pub sort_order: i64,
-    /// **A section carrying a target date IS a milestone.** No separate
-    /// milestone concept: a dated phase and a grouping of tasks are the same
-    /// thing, and splitting them would mean maintaining two ways to say
-    /// "these tasks belong together".
-    ///
-    /// Full ISO-8601 UTC with a trailing `Z`, like `tasks.due_at` — a bare
-    /// `YYYY-MM-DD` renders a day off once JS parses it as local time.
+    /// A section with a target date IS a milestone. Full ISO-8601 UTC with `Z`, since a bare date
+    /// renders a day off in JS.
     pub target_date: Option<String>,
-    /// Set by hand, deliberately NOT derived from whether its tasks are all
-    /// done: a milestone is met when someone says it is. Deriving it would
-    /// silently un-complete a milestone the moment a follow-up task is filed
-    /// into the phase.
+    /// Set by hand, not derived from tasks, or a filed follow-up would silently un-complete the
+    /// milestone.
     pub completed_at: Option<String>,
 }
 
@@ -190,25 +122,10 @@ pub fn normalize(raw: &str) -> String {
 
 // projects
 
-/// SQL that is true for a task belonging to `p` **or to any live node nested
-/// under it, at any depth** — [`expand_scope`]'s rule, expressed for a
-/// correlated subquery.
-///
-/// Recursive since areas may hold areas (2026-09-27): Products → Artist
-/// Advisory → Monthly-Listener Retitle, and Products' badge has to count the
-/// grandchild's tasks too, or the badge and the list it opens disagree.
-/// `UNION` (not `UNION ALL`) so a hand-edited `parent_id` cycle terminates —
-/// the same defence `deps::reaches` and the subtree walks use.
-///
-/// Archived children are excluded on purpose, and they cut off their subtree:
-/// a closed project is archived by [`set_closed`], and letting its leftovers
-/// keep inflating the parent's badge would mean closing something made the
-/// area look busier.
-///
-/// `c.name = t.project COLLATE NOCASE` and not the reverse: `projects.name`
-/// carries the NOCASE collation, `tasks.project` does not, and SQLite takes the
-/// collation from the LEFT operand — written the other way round this silently
-/// becomes a case-sensitive join and drops half the roll-up.
+/// SQL for a task in `p` or any live nested node ([`expand_scope`]'s rule). `UNION` terminates
+/// cycles; archived children cut off their subtree.
+/// `c.name = t.project COLLATE NOCASE` must be in this order: SQLite takes collation from the LEFT
+/// operand, or the join turns case-sensitive.
 const IN_SCOPE_OF_P: &str = "(t.project = p.name COLLATE NOCASE
                              OR EXISTS (WITH RECURSIVE d(id) AS (
                                           SELECT c.id FROM projects c
@@ -261,32 +178,17 @@ pub fn list(conn: &Connection, include_archived: bool) -> Result<Vec<Project>, A
     Ok(rows)
 }
 
-/// Every project name a filter on `name` should match.
-///
-/// For a **project** — or for a name with no `projects` row at all — that is
-/// just the name itself. For an **area** it is the name plus every live project
-/// nested under it.
-///
-/// **This is the one place the roll-up rule lives.** `tasks::list`,
-/// `tasks::next_task`, `search::filtered` and [`board`] all route through it,
-/// for the same reason [`ActivityState::from_idle_days`] and
-/// `tasks::actionable_sql` are single functions: a rule re-derived per caller is
-/// a rule that eventually disagrees with itself — and here the disagreement
-/// would be a sidebar badge that counts one thing and a list that shows
-/// another, which the badge's own contract forbids (see [`Project::open_count`]).
-///
-/// Returns an empty vector for an empty name, so a caller can treat "no scope"
-/// and "nothing matches" the same way.
+/// The ONE place the roll-up lives: a project (or unknown name) is itself; an area adds all live
+/// nested projects. Used by `tasks::list`, `tasks::next_task`, `search::filtered` and [`board`] so
+/// badge and list agree. Empty name gives an empty vector.
 pub fn expand_scope(conn: &Connection, raw_name: &str) -> Result<Vec<String>, AppError> {
     let name = normalize(raw_name);
     if name.is_empty() {
         return Ok(Vec::new());
     }
     let mut names = vec![name.clone()];
-    // Every live descendant, at any depth — areas hold areas now. Ordered
-    // shallowest first, then as the sidebar orders siblings. `UNION` and the
-    // depth guard both stop a hand-edited cycle: the first on repeated rows,
-    // the second on a loop long enough to keep producing new (id, depth) pairs.
+    // All live descendants, shallowest first in sidebar order. `UNION` and the depth guard stop
+    // hand-edited cycles.
     let mut stmt = conn.prepare(
         "WITH RECURSIVE d(id, name, depth, sort_order) AS (
              SELECT id, name, 0, sort_order FROM projects WHERE name = ?1 COLLATE NOCASE
@@ -344,10 +246,8 @@ pub fn create(
         "INSERT INTO projects (id, name, sort_order, kind) VALUES (?1, ?2, ?3, ?4)",
         params![id, name, next, kind.as_str()],
     )?;
-    // After the insert, not folded into it: `set_parent` is where the depth and
-    // kind rules live, and routing the create through it means "+ New project
-    // inside CXVentures" can never nest something the reparent menu would
-    // refuse.
+    // Set the parent via `set_parent` after insert so create enforces the same depth and kind
+    // rules as reparenting.
     if let Some(parent) = parent.map(str::trim).filter(|p| !p.is_empty()) {
         set_parent(conn, &name, Some(parent))?;
     }
@@ -392,20 +292,9 @@ fn require(conn: &Connection, raw_name: &str) -> Result<Project, AppError> {
         .ok_or_else(|| AppError::NotFound(format!("project '{name}' not found")))
 }
 
-/// Nest a project under an area, or (with `None`) lift it back to the top.
-///
-/// Every rule that keeps the tree well-formed is enforced here, and nowhere
-/// else, so [`create`] and the reparent menu can't drift apart:
-///
-/// * anything — a project, or an area with everything under it — may hang off
-///   an **area**, at any depth (Products → Artist Advisory → a project). This
-///   was one level until 2026-09-27; Chris: "the whole idea is a nested
-///   structure";
-/// * nothing may hang off a **project** — projects hold SECTIONS, which is the
-///   level below them, so a project inside a project would be two words for
-///   one thing;
-/// * nothing may parent itself or anything beneath it — that is a cycle, and
-///   a cycle makes every node in it unreachable from the top of the sidebar.
+/// The only place tree rules are enforced, so [`create`] and reparent agree: anything may hang
+/// under an area at any depth; nothing under a project (it holds sections); no self or descendant
+/// parents (cycles become unreachable).
 pub fn set_parent(
     conn: &Connection,
     raw_child: &str,
@@ -445,16 +334,8 @@ pub fn set_parent(
     Ok(())
 }
 
-/// Switch a node between area and project.
-///
-/// Promoting a project to an area **clears its target date and closed stamp**
-/// rather than refusing. Both are claims only a finite thing can make, and an
-/// area that kept a target date would be asking a question it can never answer.
-/// It KEEPS its parent: areas nest now, so a project in Products that becomes
-/// an area stays in Products (it used to jump to the top level).
-///
-/// Demoting an area that holds anything is refused: a project holds sections,
-/// not projects or areas.
+/// Promoting to area clears target date and closed stamp but keeps the parent. Demoting an area
+/// holding anything is refused.
 pub fn set_kind(conn: &Connection, raw_name: &str, kind: ProjectKind) -> Result<(), AppError> {
     let p = require(conn, raw_name)?;
     if p.kind == kind {
@@ -511,14 +392,8 @@ pub fn set_target_date(
     Ok(())
 }
 
-/// Close a finished project — **and archive it in the same breath.**
-///
-/// Two stamps because they answer different questions. `closed_at` says the work
-/// ended; `archived` says stop showing it. Closing implies both, but reopening
-/// only un-archives what closing archived, so a project you had *separately*
-/// chosen to hide doesn't come back just because you reopened it. The COALESCE
-/// mirrors [`set_section_completed`]: closing twice must not quietly rewrite
-/// *when* it finished.
+/// Close and archive together (`closed_at` and `archived`); reopening only un-archives what closing
+/// archived. COALESCE keeps the original close time.
 pub fn set_closed(conn: &Connection, raw_name: &str, closed: bool) -> Result<(), AppError> {
     let p = require(conn, raw_name)?;
     if p.kind.is_area() {
@@ -544,17 +419,9 @@ pub fn set_closed(conn: &Connection, raw_name: &str, closed: bool) -> Result<(),
     Ok(())
 }
 
-/// Make sure a `projects` row exists for `name`, creating it if not.
-///
-/// Called from [`crate::db::tasks::create`] and from
-/// [`crate::db::project_updates::post`] — the two places a project name can
-/// arrive from outside the app, where nobody pressed "+ New project". The
-/// `lower(hex(randomblob(16)))` id is the same idiom the v4 backfill used, so a
-/// row created here is indistinguishable from one it produced.
-///
-/// Unlike [`create`] this is silent about an existing project: `OR IGNORE`
-/// against the `UNIQUE COLLATE NOCASE` index means filing into "CXVentures"
-/// when "cxventures" exists reuses the existing row rather than erroring.
+/// Create the row if missing, for names arriving via [`crate::db::tasks::create`] and
+/// [`crate::db::project_updates::post`]. `OR IGNORE` with NOCASE uniqueness reuses
+/// differently-cased names.
 pub fn ensure_exists(conn: &Connection, name: &str) -> Result<(), AppError> {
     let name = name.trim();
     if name.is_empty() {
@@ -576,41 +443,19 @@ pub fn get_by_name(conn: &Connection, raw_name: &str) -> Result<Option<Project>,
         .find(|p| p.name.eq_ignore_ascii_case(&name)))
 }
 
-/// Rename a project and carry every task, section, update and repo with it —
-/// **merging into the target when that name already exists.**
-///
-/// The merge is what makes the v11 cleanup possible: a phantom project named
-/// after a directory (`finance-app`) is folded into the real one (`pocketbuddy`)
-/// by renaming it, exactly as `tags::rename` already behaves. Refusing instead —
-/// which is what this did before v11 — left no way to undo the split except
-/// hand-editing the database.
-///
-/// Two details are load-bearing.
-///
-/// **Sections are absorbed BEFORE the text joins move.** `sections` is
-/// `UNIQUE(project, name)`, so merging two projects that both have a "phase 1"
-/// would fail that constraint mid-rename, having already moved the tasks. See
-/// [`absorb_sections`] for why the collision moves tasks rather than deleting
-/// the row.
-///
-/// **A merge deletes the source `projects` row; a plain rename updates it.**
-/// Renaming the row in a merge would hit the UNIQUE name index, and the target's
-/// own id, health and sort_order are the ones that should survive.
+/// Rename with all tasks, sections, updates and repos, merging into an existing target (so phantom
+/// directory-named projects can be folded in).
+/// Absorb sections BEFORE moving text joins, since `sections` is UNIQUE(project, name) (see
+/// [`absorb_sections`]).
+/// A merge deletes the source row, keeping the target's id, health and sort_order.
 pub fn rename(conn: &Connection, from: &str, to: &str) -> Result<Project, AppError> {
     let old = normalize(from);
     let new = normalize(to);
     if new.is_empty() {
         return Err(AppError::Validation("project name must not be empty".into()));
     }
-    // Rename operates on the NAME, not on the record — because `tasks.project`
-    // is the join key and the `projects` row is secondary, a name can have work
-    // filed under it and no record at all. That is not hypothetical: it is
-    // exactly the state a phantom project ends up in once someone deletes the
-    // sidebar entry (invariant 11b keeps the tasks), and it was the state of the
-    // real `finance-app` — one task, no row. Requiring the record here would
-    // make the merge unavailable for precisely the mess it exists to clean up,
-    // and the symptom is a "project not found" error about a name plainly
-    // visible on a task.
+    // Operate on the NAME: a project can have tasks and no row (deleted sidebar entry, invariant
+    // 11b), exactly the mess merging cleans up.
     let record = get_by_name(conn, &old)?;
     if record.is_none() && !name_is_referenced(conn, &old)? {
         return Err(AppError::NotFound(format!("project '{old}' not found")));
@@ -623,26 +468,15 @@ pub fn rename(conn: &Connection, from: &str, to: &str) -> Result<Project, AppErr
         _ => false,
     };
 
-    // Deliberately NOT gated on `merging`. Sections can exist under a name that
-    // has no `projects` row at all — `upsert_section` creates them for
-    // `/breakdown` before any task lands — and `sections` is UNIQUE(project,
-    // name), so a collision would fail the constraint below having already moved
-    // the tasks. The guard is the *name*, not the record.
-    //
-    // Skipped when the names differ only in case ("cxventures" → "CXVentures"):
-    // `list_sections` matches COLLATE NOCASE, so both sides would be the SAME
-    // rows and every section would collide with itself and be deleted.
+    // Not gated on `merging`: sections can exist without a `projects` row and would collide
+    // mid-rename.
+    // Skip case-only renames, or NOCASE matching deletes every section as a self-collision.
     if !old.eq_ignore_ascii_case(&new) {
         absorb_sections(conn, &old, &new)?;
     }
 
-    // Every text join keyed by project name has to move in the same breath, or
-    // the rename orphans what it was supposed to carry. Four of them now.
-    //
-    // Still four after v19: a project's PARENT is keyed by row id, not name,
-    // precisely so renaming an area doesn't need a fifth line here — the one
-    // place in this schema where the name-as-join-key convention is broken on
-    // purpose. See `schema::create_tables_v19`.
+    // All four name-keyed text joins must move together. Parents are keyed by row id on purpose
+    // (see `schema::create_tables_v19`).
     conn.execute(
         "UPDATE tasks SET project = ?1 WHERE project = ?2 COLLATE NOCASE",
         params![new, old],
@@ -651,10 +485,8 @@ pub fn rename(conn: &Connection, from: &str, to: &str) -> Result<Project, AppErr
         "UPDATE sections SET project = ?1 WHERE project = ?2 COLLATE NOCASE",
         params![new, old],
     )?;
-    // `project_updates` is keyed by name too (invariant 11a). Miss this line and
-    // a rename silently orphans the project's entire status history — the board
-    // row goes blank and reads as "never reported on", which is precisely the
-    // signal the GSD layer exists to make trustworthy.
+    // `project_updates` is keyed by name (invariant 11a); skip this and a rename orphans the
+    // status history.
     conn.execute(
         "UPDATE project_updates SET project = ?1 WHERE project = ?2 COLLATE NOCASE",
         params![new, old],
@@ -760,18 +592,14 @@ pub fn delete(conn: &Connection, raw_name: &str, clear_from_tasks: bool) -> Resu
     let name = normalize(raw_name);
     conn.execute("DELETE FROM projects WHERE name = ?1 COLLATE NOCASE", params![name])?;
     conn.execute("DELETE FROM sections WHERE project = ?1 COLLATE NOCASE", params![name])?;
-    // The update log goes with the project, unlike its tasks. Tasks are the WORK
-    // and must survive (see the doc comment); the log is a record *about* this
-    // project record, and leaving it behind means creating a new project with
-    // the same name later resurrects a stranger's status history under it.
+    // The update log goes with the project (tasks survive), or a same-named new project inherits
+    // it.
     conn.execute(
         "DELETE FROM project_updates WHERE project = ?1 COLLATE NOCASE",
         params![name],
     )?;
-    // Same reasoning as the update log, and the same asymmetry with tasks: the
-    // repo mapping is a record *about* this project record. Leaving it behind
-    // would hand a later project that reuses the name a stranger's repos — and
-    // silently point `file_task` at them.
+    // Repo mappings go too, or a later same-named project inherits repos and `file_task` uses
+    // them.
     conn.execute(
         "DELETE FROM project_repos WHERE project = ?1 COLLATE NOCASE",
         params![name],
@@ -804,13 +632,8 @@ pub fn reorder(conn: &mut Connection, names: &[String]) -> Result<(), AppError> 
 // The mapping that stops a project name and a directory name being derived from
 // each other. See the module docs and `schema::create_tables_v11`.
 
-/// Canonical spelling of a repo path, so two spellings of one directory can't
-/// become two rows and split the reverse lookup.
-///
-/// Expands a leading `~/`, trims whitespace, and drops trailing slashes —
-/// deliberately WITHOUT touching the filesystem. `canonicalize` would resolve
-/// symlinks and fail outright on a path that doesn't exist yet, and this has to
-/// stay usable on a repo that is merely typed, not mounted.
+/// Canonical repo path (expand `~/`, trim, drop trailing slashes) WITHOUT touching the filesystem,
+/// since `canonicalize` resolves symlinks and fails on unmounted paths.
 pub fn normalize_repo_path(raw: &str) -> String {
     let trimmed = raw.trim();
     let expanded = match trimmed.strip_prefix("~/") {
@@ -839,11 +662,7 @@ fn row_to_repo(r: &rusqlite::Row) -> rusqlite::Result<ProjectRepo> {
 
 const REPO_COLUMNS: &str = "id, project, repo_path, is_primary, sort_order";
 
-/// Every repo mapping, primaries first within each project.
-///
-/// The frontend loads this once rather than per project: the detail pane needs
-/// *some* project's repos on every selection change, and one small table beats
-/// an IPC round-trip per click.
+/// All repo mappings, primaries first, loaded once by the frontend instead of per selection.
 pub fn all_repos(conn: &Connection) -> Result<Vec<ProjectRepo>, AppError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {REPO_COLUMNS} FROM project_repos
@@ -866,20 +685,9 @@ pub fn list_repos(conn: &Connection, raw_project: &str) -> Result<Vec<ProjectRep
     Ok(rows)
 }
 
-/// The repo a task in this project gets by default. `None` = unmapped.
-///
-/// **A nested project with no repos of its own inherits its AREA's primary**
-/// (v19). A finite project inside an area is nearly always work in that area's
-/// repo — a certification wave inside CXVentures runs in `~/Projects/cxventures`
-/// — and without the fallback, nesting a task would silently strip its
-/// workspace, which presents as the launch console reading "Needs repo" for work
-/// whose directory the app plainly knows.
-///
-/// **Deliberately one-directional.** [`for_repo_path`] is NOT changed to match:
-/// a directory still resolves to exactly one owner (the area that registered
-/// it), because that lookup has to be a function — two projects answering for
-/// one directory is the ambiguity `project_repos` exists to prevent. Project →
-/// directory may inherit; directory → project may not.
+/// Default repo, or None. A nested project without repos inherits its area's primary (v19), or
+/// nesting strips a task's workspace.
+/// One-directional: [`for_repo_path`] doesn't inherit, so a directory keeps one owner.
 pub fn primary_repo(conn: &Connection, raw_project: &str) -> Result<Option<String>, AppError> {
     if let Some(own) = list_repos(conn, raw_project)?.into_iter().next() {
         return Ok(Some(own.repo_path));
@@ -898,17 +706,8 @@ pub fn primary_repo(conn: &Connection, raw_project: &str) -> Result<Option<Strin
     Ok(None)
 }
 
-/// **The reverse lookup: which project owns this directory?**
-///
-/// This is what replaces "take the basename and call it the project". Matching
-/// is by longest path prefix, so a path *inside* a repo
-/// (`~/Projects/finance-app/src/lib`) resolves to the same project as the repo
-/// root — an agent's cwd is often a subdirectory, and requiring an exact match
-/// would silently resolve nothing precisely when it matters.
-///
-/// Longest-wins also settles nested repos deterministically: with both
-/// `~/Projects/foo` and `~/Projects/foo/ios` mapped, a path under `ios` belongs
-/// to whoever claimed `ios`, which is the more specific and more useful answer.
+/// Reverse lookup by longest path prefix, so subdirectory cwds resolve and nested repos go to the
+/// most specific owner.
 pub fn for_repo_path(conn: &Connection, raw_path: &str) -> Result<Option<String>, AppError> {
     let needle = normalize_repo_path(raw_path).to_lowercase();
     if needle.is_empty() {
@@ -928,13 +727,8 @@ pub fn for_repo_path(conn: &Connection, raw_path: &str) -> Result<Option<String>
     Ok(best.map(|(_, project)| project))
 }
 
-/// Map a repo to a project, creating the project record if it's new.
-///
-/// **A repo already owned by a different project is an error, not a move.** The
-/// UNIQUE index would reject it anyway; catching it here is what turns
-/// "constraint failed" into a message naming the current owner, which is the
-/// difference between a fixable mistake and a mystery. Re-adding a repo the same
-/// project already owns is a no-op that can still promote it to primary.
+/// Map a repo, creating the project. A repo owned by another project is an error naming the owner;
+/// re-adding can promote to primary.
 pub fn add_repo(
     conn: &Connection,
     raw_project: &str,
@@ -1214,12 +1008,7 @@ pub fn move_task_to_section(
     Ok(())
 }
 
-// ── milestones ────────────────────────────────────────────────────────────
-//
-// A milestone is just a section with a `target_date`. There is no separate
-// table and no separate concept: the thing you group phase-1 tasks under and the
-// thing you put a date on are the same thing, and splitting them would mean two
-// ways to say "these belong together" that immediately drift apart.
+// A milestone is just a section with a `target_date`; no separate concept.
 
 /// Set or clear a section's target date, turning it into a milestone or back.
 pub fn set_section_target_date(
@@ -1237,11 +1026,8 @@ pub fn set_section_target_date(
     Ok(())
 }
 
-/// Mark a milestone met, or reopen it.
-///
-/// Millisecond format, matching the other manually-stamped bookkeeping columns.
-/// Deliberately manual: deriving "done" from the task counts would un-complete a
-/// milestone the moment somebody files a follow-up into the phase.
+/// Manual on purpose (task counts would un-complete it); millisecond format like other hand-stamped
+/// columns.
 pub fn set_section_completed(conn: &Connection, id: &str, done: bool) -> Result<(), AppError> {
     if !exists_section(conn, id)? {
         return Err(AppError::NotFound(format!("section {id} not found")));
@@ -1272,17 +1058,8 @@ fn exists_section(conn: &Connection, id: &str) -> Result<bool, AppError> {
     )?)
 }
 
-/// Get-or-create a section by name within a project, optionally dating it.
-///
-/// What `/breakdown` calls once per phase, and what makes re-running a breakdown
-/// safe: the second run finds the existing phase instead of failing the UNIQUE
-/// constraint.
-///
-/// **A `target_date` is only applied to a section that doesn't already have
-/// one.** Re-running a plan must not silently overwrite a date the user moved by
-/// hand afterwards — a milestone date that quietly snaps back to whatever an
-/// agent last guessed is worse than no date at all. Clearing or changing an
-/// existing date is [`set_section_target_date`], which says so explicitly.
+/// Get-or-create a section so re-running `/breakdown` is safe. `target_date` applies only if unset,
+/// never overwriting a hand-moved date; use [`set_section_target_date`] to change it.
 pub fn upsert_section(
     conn: &Connection,
     project: Option<&str>,
@@ -1352,15 +1129,11 @@ pub struct BoardRow {
     /// so the board answers "what do I do about it" as well as "how is it".
     pub next_task_title: Option<String>,
     pub next_task_short_id: Option<i64>,
-    /// Open and workable now — nothing is holding it back
-    /// ([`crate::db::tasks::actionable_sql`]). A future due date does NOT
-    /// disqualify a task: a deadline says when work is due, not when it may
-    /// begin.
+    /// Open and unheld ([`crate::db::tasks::actionable_sql`]); a future due date doesn't
+    /// disqualify.
     pub actionable_count: i64,
-    /// Open but HELD by a date or a condition — deferred, or on an armed
-    /// tripwire ([`crate::db::tasks::planned_sql`]). The name predates the
-    /// retirement of the Upcoming view and is kept because the iOS client
-    /// decodes this key non-optionally.
+    /// Open but held (deferred or armed tripwire, [`crate::db::tasks::planned_sql`]). Old name kept
+    /// because iOS decodes this key non-optionally.
     pub planned_count: i64,
     /// Finished background work waiting on a human. The loudest signal on the
     /// board: it is the one state where the board knows something you don't.
@@ -1379,18 +1152,8 @@ pub struct BoardRow {
     pub activity_strip: Vec<i64>,
 }
 
-/// How alive a project is, derived from the clock and nothing else.
-///
-/// **The state is resolved in Rust, not in each renderer.** The app and the MCP
-/// both print it, and a threshold duplicated in TypeScript is a threshold that
-/// eventually disagrees with this one — the same argument
-/// [`crate::db::tasks::actionable_sql`] makes for the hold predicate. Callers
-/// style it; they never re-derive it.
-///
-/// This is deliberately NOT `projects.health`. Health is a claim someone has to
-/// remember to make, and an unmaintained claim decays into decoration (invariant
-/// 14's own warning, arriving). `Idle` is simply true, needs nobody, and clears
-/// itself the moment anything moves.
+/// Activity state derived from the clock, resolved in Rust only; callers style, never re-derive.
+/// Deliberately NOT `projects.health`, a claim someone must maintain (invariant 14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityState {
@@ -1425,16 +1188,8 @@ impl ActivityState {
     }
 }
 
-/// Every timestamp that counts as "something happened in this project", as one
-/// UNION ALL over the three tables that record activity.
-///
-/// `tasks.updated_at` covers edits and completions; `created_at` covers filing
-/// (a project where you only ever file is genuinely active); comments cover
-/// human and agent notes; `task_runs.started_at` covers background work — a run
-/// that fires overnight should make the project read as moving in the morning.
-///
-/// Every branch is filtered to `LIVE` (invariant 13): a trashed task's history
-/// must not keep a dead project looking alive.
+/// Activity events: task `updated_at`/`created_at`, comments, and `task_runs.started_at`. All
+/// filtered to `LIVE` (invariant 13) so trashed tasks don't keep a project alive.
 fn activity_events_sql() -> String {
     let live = crate::db::tasks::LIVE;
     format!(
@@ -1482,19 +1237,15 @@ pub fn board(conn: &Connection) -> Result<Vec<BoardRow>, AppError> {
         format!("id IN ({})", quoted.join(", "))
     };
 
-    // Both activity queries run ONCE for every project, not once per project —
-    // same N+1 argument as `blocked_task_ids` above. They key on the project
-    // name lowercased, because `tasks.project` is a NOCASE text join and two
-    // spellings of one project must not become two rows here.
+    // Run once for all projects (no N+1), keyed by lowercased name since `tasks.project` is a
+    // NOCASE join.
     let last_activity = last_activity_by_project(conn)?;
     let strips = activity_strips(conn)?;
 
     let mut rows = Vec::with_capacity(projects.len());
     for p in projects {
-        // An area's row covers the projects nested inside it, because that is
-        // what its badge and its click-through already claim (`expand_scope`).
-        // A board where "CXVentures: 3 open" and its sidebar badge disagreed
-        // would make both untrustworthy.
+        // An area's row covers nested projects, matching its badge and click-through
+        // (`expand_scope`).
         let scope = expand_scope(conn, &p.name)?;
         let placeholders = scope_placeholders(&scope);
         let counts_sql = format!(
@@ -1545,10 +1296,8 @@ pub fn board(conn: &Connection) -> Result<Vec<BoardRow>, AppError> {
         let next_milestone = next_milestone(conn, &p.name, &closed)?;
         let next = crate::db::tasks::next_task(conn, Some(&p.name))?;
 
-        // Activity rolls up the same way: NEWEST stamp across the scope, and
-        // per-day counts SUMMED across it. Taking only the area's own tasks
-        // would let an area whose every live task sits in a nested project read
-        // as `Empty` while that project was worked on this morning.
+        // Roll up activity too (newest stamp, summed counts), or an area with work only in nested
+        // projects reads `Empty`.
         let (last_activity, idle_days) = scope
             .iter()
             .filter_map(|n| last_activity.get(&n.to_lowercase()))
@@ -1591,12 +1340,7 @@ pub fn board(conn: &Connection) -> Result<Vec<BoardRow>, AppError> {
     Ok(rows)
 }
 
-/// Newest activity per project, with whole days elapsed since.
-///
-/// The day count is computed in SQL against the same `now` that picked the max,
-/// so a row can never report a stamp and an age from two different clocks.
-/// `julianday` difference truncated toward zero: "changed 20 hours ago" is 0
-/// days idle, which is what "today" means to a reader.
+/// Newest activity per project and whole days since (truncated), computed in SQL against one `now`.
 fn last_activity_by_project(
     conn: &Connection,
 ) -> Result<std::collections::HashMap<String, (String, i64)>, AppError> {
@@ -1623,13 +1367,8 @@ fn last_activity_by_project(
     Ok(out)
 }
 
-/// Per-day event counts for the last [`ACTIVITY_WINDOW_DAYS`], oldest first.
-///
-/// **Days are LOCAL days**, so the strip lines up with the days the user
-/// actually lived; the stamps are UTC, hence `date(stamp,'localtime')` on the
-/// column side and a local `date('now')` on the other (invariant 1's shape).
-/// Every project gets a full-length vector — missing days are zeros, not gaps,
-/// so a bar chart never has to reason about holes.
+/// Per-day counts for [`ACTIVITY_WINDOW_DAYS`], oldest first, in LOCAL days (stamps are UTC,
+/// invariant 1). Missing days are zeros.
 fn activity_strips(
     conn: &Connection,
 ) -> Result<std::collections::HashMap<String, Vec<i64>>, AppError> {
@@ -1760,10 +1499,7 @@ mod tests {
         assert_eq!(p.open_count, 1);
     }
 
-    /// The badge must count the rows clicking it shows, and the project
-    /// drill-down is `tasks::list` with `include_subtasks` false. The real DB
-    /// had a project reading "5" over a list of one row — one task and its four
-    /// steps — which is the failure this pins.
+    /// The badge must count the rows clicking it shows (`include_subtasks` false).
     #[test]
     fn open_count_matches_the_list_the_badge_opens() {
         let conn = test_conn();
@@ -1979,13 +1715,8 @@ mod tests {
         assert!(list_sections(&conn, Some("finance-app")).unwrap().is_empty());
     }
 
-    /// **The real `finance-app` was in exactly this state**: one task filed
-    /// under the name, and no `projects` row (the sidebar entry had been
-    /// deleted, and invariant 11b keeps the tasks). `tasks.project` is the join
-    /// key and the record is secondary, so the merge has to work on the NAME —
-    /// gating it on the record makes the cleanup unavailable for precisely the
-    /// mess it was built for, and reports "project not found" about a name
-    /// sitting in plain view on a task.
+    /// The merge must work on the NAME: a deleted sidebar entry leaves tasks with no `projects` row
+    /// (invariant 11b), the mess it exists to clean up.
     #[test]
     fn a_name_with_tasks_but_no_record_can_still_be_merged_away() {
         let conn = test_conn();
@@ -2008,10 +1739,8 @@ mod tests {
         assert!(rename(&conn, "never-existed", "pocketbuddy").is_err());
     }
 
-    /// Re-casing a project must not eat its sections. `list_sections` matches
-    /// COLLATE NOCASE, so for a case-only rename both "sides" of the absorb are
-    /// the same rows — and without the guard every section collides with itself
-    /// and gets deleted, silently ungrouping the entire project.
+    /// Re-casing must not eat sections: NOCASE matching makes each section collide with itself and
+    /// get deleted.
     #[test]
     fn recasing_a_project_leaves_its_sections_alone() {
         let conn = test_conn();
@@ -2149,10 +1878,8 @@ mod tests {
         assert_eq!(count_primary(&conn, "p"), 1);
     }
 
-    /// Invariant 11: `project_repos` is the fourth text join keyed by project
-    /// name. Deleting the project takes it (like the update log), because a
-    /// later project reusing the name must not inherit a stranger's repos and
-    /// silently start resolving tasks into them.
+    /// Invariant 11: deleting a project removes its `project_repos`, so a later same-named project
+    /// doesn't inherit them.
     #[test]
     fn deleting_a_project_deletes_its_repo_mapping() {
         let conn = test_conn();
@@ -2464,11 +2191,7 @@ mod tests {
         assert!(r.next_task_title.is_none());
     }
 
-    /// A project with no tasks at all has never had anything happen in it, and
-    /// that is `Empty` — NOT `Dormant`. "You have left this project" and "this
-    /// project has never begun" are different sentences, and only the first is
-    /// a nudge; rendering a brand-new project as abandoned is the same
-    /// accusation-by-default that the health dot's "never reported" made.
+    /// No tasks at all is `Empty`, NOT `Dormant`: a brand-new project must not read as abandoned.
     #[test]
     fn a_project_with_no_activity_is_empty_not_dormant() {
         let conn = test_conn();
@@ -2519,11 +2242,7 @@ mod tests {
         assert_eq!(ActivityState::from_idle_days(Some(DORMANT_AFTER_DAYS)), Dormant);
     }
 
-    /// Old activity reads as idle, and the strip only covers its window.
-    ///
-    /// The fixture back-dates `updated_at` directly, which is the only way to
-    /// age a row without a sleep — and `updated_at` is one of the four event
-    /// sources, so this also proves the UNION is reading that column.
+    /// Back-dating `updated_at` ages a row without sleeping and proves the UNION reads that column.
     #[test]
     fn an_untouched_project_goes_idle_and_falls_off_the_strip() {
         let conn = test_conn();
@@ -2562,10 +2281,8 @@ mod tests {
         assert!(r.activity_strip.iter().all(|n| *n == 0));
     }
 
-    /// The board's actionable/planned counts must agree with the views, because
-    /// they are the same predicates — a task deferred into the future is
-    /// planned, not actionable, on both surfaces. A task merely DUE later is
-    /// actionable: a deadline holds nothing back.
+    /// Board counts share the views' predicates: deferred is planned; merely due later is
+    /// actionable.
     #[test]
     fn board_counts_split_actionable_from_planned_like_the_views_do() {
         let conn = test_conn();
@@ -2716,10 +2433,8 @@ mod tests {
         assert_eq!(expand_scope(&conn, "ghost").unwrap(), vec!["ghost"]);
     }
 
-    /// **The badge's contract**: `open_count` is a claim about the list clicking
-    /// it opens, so an area's count and `tasks::list` filtered to that area must
-    /// be the same number. This is the assertion that catches a roll-up added to
-    /// one side and not the other.
+    /// `open_count` must equal `tasks::list` for the area; this catches a roll-up added to only one
+    /// side.
     #[test]
     fn an_areas_badge_and_its_list_agree_after_nesting() {
         let conn = test_conn();

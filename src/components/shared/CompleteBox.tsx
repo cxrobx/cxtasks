@@ -2,15 +2,9 @@ import { Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /**
- * The SQUARE that closes a task — Things 3's convention, on the row and beside
- * the title on the task page.
- *
- * A circle in a list's leading slot is what Finder, Photos and Mail use for
- * multi-select, so a circle that completed work read as "pick a few of these"
- * and quietly closed rows instead. A square is a checkbox everywhere on this
- * platform: it reads as "tick when done" without a caption, and leaves the rest
- * of the row to the selection gestures (gotcha #29). One shape, one meaning,
- * and not hidden behind a hover, because closing a task is THE verb.
+ * The SQUARE closes a task: a circle reads as multi-select and quietly closed rows. It leaves the
+ * rest of the
+ * row to selection gestures (gotcha #29) and is never hidden behind hover.
  */
 export function CompleteBox({
   title,
@@ -43,10 +37,9 @@ export function CompleteBox({
         // one row of six you had selected would silently drop the other five.
         e.stopPropagation();
         if (disabled) return;
-        // Reopen is NOT `onComplete` again. `complete_task` is one-way — it
-        // sets `done` unconditionally — so routing both through it means a
-        // click on a closed recurring task spawns a fresh instance every
-        // time, which looks like the list breeding rows on its own.
+        // Reopen must not call `onComplete`: `complete_task` sets `done` unconditionally, so a
+        // closed recurring task
+        // would spawn a new instance on every click.
         if (closed) onReopen?.();
         else onComplete();
       }}

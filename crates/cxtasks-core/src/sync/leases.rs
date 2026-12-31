@@ -80,18 +80,8 @@ pub fn issue(conn: &mut Connection, host: &str, size: i64) -> Result<Lease, AppE
          SELECT ?1, CAST(COALESCE(MAX(short_id), 0) + 1 AS TEXT) FROM tasks",
         params![KEY_NEXT_SHORT_ID],
     )?;
-    // Above the cursor AND above every number actually in use.
-    //
-    // Those can disagree, and when they do the cursor is the one that is wrong.
-    // A canonical node that received rows before it adopted the source's cursor
-    // holds tasks numbered up to 92 while `next_short_id` still says 1 — and a
-    // lease carved from the cursor alone would hand out [1, 500], reissuing
-    // every T-number already in the database. Invariant 14 makes that
-    // unrepairable, so the allocator refuses to trust one source for a fact
-    // both of them know.
-    //
-    // Found by watching exactly that happen: a real database pushed into an
-    // empty node, then a lease requested before adoption existed.
+    // Above the cursor AND every number in use: a node that got rows before adopting the cursor
+    // has `next_short_id` still 1, and leasing from it would reissue T-numbers (invariant 14).
     let lo: i64 = tx.query_row(
         "SELECT MAX(
                   (SELECT CAST(value AS INTEGER) FROM app_meta WHERE key = ?1),
@@ -126,12 +116,8 @@ pub fn issued(conn: &Connection) -> Result<Vec<(Lease, String)>, AppError> {
 
 // local side
 
-/// Adopt a lease: point this host's cursor at `lo` and remember the ceiling.
-///
-/// Refuses to move the cursor BACKWARDS. A lease below the current cursor would
-/// reissue numbers this host has already used, which is the collision the whole
-/// mechanism exists to prevent — and it is a reachable mistake, because a
-/// retried request could deliver an older lease after a newer one.
+/// Adopt a lease. Refuses to move the cursor BACKWARDS, which would reissue numbers; a retried
+/// request can deliver an older lease late.
 pub fn adopt(conn: &Connection, lease: Lease) -> Result<(), AppError> {
     let current: Option<i64> = conn
         .query_row(
@@ -239,12 +225,8 @@ mod tests {
         assert_eq!(ledger.iter().map(|(l, _)| *l).collect::<Vec<_>>(), all);
     }
 
-    /// **A lease never overlaps numbers already in the database**, even when
-    /// the cursor disagrees with them.
-    ///
-    /// This is the shape a canonical node is in between receiving rows and
-    /// adopting the source's cursor: tasks numbered to 92, `next_short_id`
-    /// still 1. Carving from the cursor alone would reissue every one of them.
+    ///  *A lease never overlaps numbers already in the database**, even when `next_short_id`
+    /// *disagrees.
     #[test]
     fn a_lease_clears_existing_short_ids_even_when_the_cursor_is_stale() {
         let mut conn = test_conn();

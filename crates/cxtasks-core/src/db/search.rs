@@ -1,28 +1,17 @@
-//! FTS5 search over tasks.
-//!
-//! Ported wholesale from cxmail's `db/search.rs` discipline (gotcha #26):
-//!   * `tasks_fts` is written **only** by the schema triggers and [`rebuild`].
-//!   * User keywords **must** go through [`build_match_expr`]. Raw interpolation
-//!     into `MATCH` turns a query like `budget (` or `AND` into an FTS syntax
-//!     error, which surfaces as a silent "No results".
-//!   * `verify_or_rebuild` repairs count drift in either direction and never
-//!     panics — a broken index must not brick app launch.
+//! FTS5 search over tasks (gotcha #26): `tasks_fts` is written only by schema triggers and
+//! [`rebuild`]; user keywords must go through [`build_match_expr`] (raw `MATCH` errors read as "No
+//! results"); `verify_or_rebuild` never panics.
 
 use crate::db::tasks::{Task, View, NOT_DELETED};
 use crate::error::AppError;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-/// Quote every token so FTS5 operators and punctuation in user input are
-/// treated as literal text. Internal `"` is doubled per FTS5 string rules.
-/// Tokens are ANDed, and the trailing token gets a `*` so search-as-you-type
-/// matches prefixes.
+/// Quote every token so FTS5 operators are literal (`"` doubled), AND them, and prefix-match the
+/// last with `*`.
 pub fn build_match_expr(query: &str) -> Option<String> {
-    // Drop tokens with nothing indexable in them. A quoted punctuation-only
-    // token like `"("` is syntactically valid but matches zero documents, so
-    // typing `budget (` would silently return nothing instead of the budget
-    // task. Dropping them means the caller falls back to LIKE only when the
-    // *entire* query is punctuation.
+    // Drop punctuation-only tokens: a quoted `"("` matches nothing, so `budget (` would return
+    // nothing. LIKE fallback only when the whole query is punctuation.
     let tokens: Vec<&str> = query
         .split_whitespace()
         .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
@@ -75,20 +64,11 @@ pub fn search(conn: &Connection, query: &str, limit: u32) -> Result<Vec<Task>, A
     Ok(out)
 }
 
-/// Ids matching a free-text query, best first.
-///
-/// The shared text half of [`search`] and [`filtered`]: FTS-ranked when the
-/// index exists and the expression is usable, LIKE otherwise. Returning IDS is
-/// what lets `filtered` fold text into a facet query as one `id IN (…)` clause
-/// — the same shape `tags` already takes in `db::tasks::list` — instead of
-/// re-implementing the facet WHERE on this side.
+/// Ids matching free text, best first (FTS, else LIKE), shared by [`search`] and [`filtered`] so
+/// text folds in as `id IN (…)`.
 fn text_match_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<String>, AppError> {
-    // A T-number is not text. `short_id` is not in the FTS index (it is a
-    // number, and the index holds prose), so typing `T11` used to reach only
-    // the tasks whose NOTES happened to mention T117 — never T11 itself. The
-    // reference lane runs first and its hits lead the result: an exact number
-    // at the top, then the prefix band (`T11` → T110…T119, search-as-you-type
-    // on the way to T117), then whatever the text lanes add.
+    // `short_id` isn't in the FTS index, so the T-number lane runs first: exact, then prefix band,
+    // then text hits.
     let mut ids = short_id_ids(conn, query, limit)?;
     let text = text_only_ids(conn, query, limit)?;
     for id in text.into_iter().chain(tag_name_ids(conn, query, limit)?) {
@@ -100,12 +80,8 @@ fn text_match_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<Stri
     Ok(ids)
 }
 
-/// Tasks whose T-number the query names, exact first, then by number.
-///
-/// The query must be a lone `T<digits>` (case-insensitive) — `T11 embed` is a
-/// text search that happens to start with a T-number, and adding a T-number
-/// band to it would mean the id-set fold in `filtered` returns tasks that match
-/// neither word. Empty when the query is anything else.
+/// Only for a lone `T<digits>` query (case-insensitive), so `T11 embed` stays a text search. Exact
+/// first, then by number.
 fn short_id_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<String>, AppError> {
     let Some(n) = crate::db::tasks::parse_short_ref(query) else {
         return Ok(Vec::new());
@@ -151,10 +127,8 @@ fn tag_name_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<String
 fn text_only_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<String>, AppError> {
     if has_fts(conn) {
         if let Some(expr) = build_match_expr(query) {
-            // Trashed tasks are excluded here rather than by evicting them from
-            // the index: they stay indexed so a restore needs no rebuild, and so
-            // `verify_or_rebuild`'s row-count check keeps matching. Archived
-            // tasks DO match — an archive you can't search is a black hole.
+            // Trashed tasks are filtered here, not evicted from the index, so restore needs no
+            // rebuild and row counts match. Archived tasks DO match.
             let sql = format!(
                 "SELECT t.id FROM tasks_fts f
                  JOIN tasks t ON t.rowid = f.rowid
@@ -195,14 +169,9 @@ fn like_ids(conn: &Connection, query: &str, limit: u32) -> Result<Vec<String>, A
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-/// The filter bar's query: facets ANDed together, values within a facet ORed
-/// (except `tags`, which narrows), free text folded in on top.
-///
-/// **Scope is `NOT_DELETED`, exactly like text search** — trashed tasks out,
-/// archived tasks in, and no view. The filter bar replaces the sidebar as the
-/// scope while it's active (the sidebar dims to say so); making it compose with
-/// the current view instead would let a `status is done` chip return nothing
-/// inside Today with no explanation on screen.
+/// Filter bar query: facets AND, values within a facet OR (`tags` narrows), plus free text. Scope
+/// is `NOT_DELETED` with no view (archived included), replacing the sidebar scope so chips can't
+/// silently come up empty.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct FilterSpec {
     /// Free text, matched like [`search`]. Optional — chips alone are a query.
@@ -217,10 +186,7 @@ pub struct FilterSpec {
     /// and `db::tasks::list`. The one facet that ANDs its values, because
     /// that's what the existing tag semantics everywhere else already mean.
     pub tags: Option<Vec<String>>,
-    /// Local calendar days, `YYYY-MM-DD`. `before` = due earlier than that day;
-    /// `after` = due later than it. The named day itself is in neither — the
-    /// two compose into "due outside …", and making either bound inclusive
-    /// would double-count the boundary day.
+    /// Local days `YYYY-MM-DD`; both bounds are exclusive of the named day.
     pub due_before: Option<String>,
     pub due_after: Option<String>,
     pub created_before: Option<String>,
@@ -229,35 +195,16 @@ pub struct FilterSpec {
     /// the `@`. `["*"]` means "any person at all". OR within the facet,
     /// unlike `tags`: see `db::tags::task_ids_with_any_person`.
     pub people: Option<Vec<String>>,
-    /// Leave finished work out. **Defaults to TRUE**, and the default is the
-    /// interesting part.
-    ///
-    /// Chips replace the view rather than narrowing it, so before this the only
-    /// status constraint on a filtered query was none at all — and "show me
-    /// everything in CXVentures" answered with the year's completed work on
-    /// top. Every VIEW that hands out work already excludes closed
-    /// (`View::All`, which a project drill-down uses, is
-    /// `status NOT IN ('done')`), so a filter that included it was the one
-    /// surface in either app where finished tasks turned up unasked.
-    ///
-    /// It yields to an explicit status facet — see [`filtered`].
+    /// Exclude finished work. Defaults to TRUE, since views that hand out work exclude closed;
+    /// yields to an explicit status facet (see [`filtered`]).
     pub exclude_closed: Option<bool>,
 
     // the view half (invariant 21)
-    /// The sidebar view this query is scoped to, or `None` for the search
-    /// scope (every live task, archived included, no view).
-    ///
-    /// **Chips REFINE a view rather than replacing it**, which is what made
-    /// this the one query builder: `db::tasks::list` is now an adapter that
-    /// fills this field, so a facet cannot mean one thing in the sidebar and
-    /// another in the filter strip.
+    /// Sidebar view scope, or None for search (all live incl. archived). Chips REFINE a view;
+    /// `db::tasks::list` fills this.
     pub view: Option<View>,
-    /// The NODE the sidebar has selected — an area or a project — expanded
-    /// through `projects::expand_scope`.
-    ///
-    /// Deliberately separate from `projects`, which is the OR-facet a chip
-    /// builds. Folding the two would turn "in area Y" + a `project is X` chip
-    /// into "Y **or** X", widening a scope the user was narrowing.
+    /// The selected sidebar area or project (expanded via `projects::expand_scope`), separate from
+    /// the OR-facet `projects`, which would widen instead of narrow.
     pub project: Option<String>,
     /// Hide tasks with an open blocker (deps only, unlike the `blocked`
     /// waiting kind, which also covers a hand-set `blocked` status).
@@ -268,12 +215,8 @@ pub struct FilterSpec {
     /// How to order the result. `None` = each view's own order.
     pub sort: Option<Sort>,
 
-    // ── negatives ──────────────────────────────────────────────────────────
-    // Every one of these is NULL-safe, and that is not decoration: `NOT IN`
-    // over a nullable column is NULL for a NULL row, `NOT (… OR NULL)` is
-    // NULL, and NULL matches nothing — so a naive negation silently drops
-    // every unfiled task from "project is not X". Same trap `waiting_sql`'s
-    // COALESCE was written for.
+    // Negatives must be NULL-safe: `NOT IN` over a nullable column drops NULL rows, such as
+    // unfiled tasks from "project is not X".
     pub exclude_statuses: Option<Vec<String>>,
     pub exclude_priorities: Option<Vec<i64>>,
     pub exclude_projects: Option<Vec<String>>,
@@ -283,12 +226,8 @@ pub struct FilterSpec {
     pub exclude_tags: Option<Vec<String>>,
     pub exclude_people: Option<Vec<String>>,
 
-    /// Tasks held back in ANY of these ways — `deferred`, `tripwire`,
-    /// `blocked`, or `*` for the whole [`db::tasks::waiting_sql`] predicate.
-    ///
-    /// Replaces the older `waiting: bool`: the Waiting view groups by WHY, so
-    /// "hide the deferred ones but keep what is blocked" was unsayable while
-    /// this was one flag. The MCP still speaks the bool and maps it to `["*"]`.
+    /// Hold kinds to match: `deferred`, `tripwire`, `blocked`, or `*` for all of
+    /// [`db::tasks::waiting_sql`]. The MCP's `waiting` bool maps to `["*"]`.
     pub waiting: Option<Vec<String>>,
     /// The complement — tasks held back in NONE of these ways.
     pub exclude_waiting: Option<Vec<String>>,
@@ -296,12 +235,8 @@ pub struct FilterSpec {
     pub limit: Option<u32>,
 }
 
-/// Which column the list is ordered by, and which way.
-///
-/// `Default` is each view's own order (board order; Waiting oldest-first;
-/// Trash/Archive by when they were set aside), so it is a real choice rather
-/// than the absence of one — and it is the only sort under which manual
-/// drag-reorder means anything, since `sort_order` is only a tiebreaker.
+/// `Default` is each view's own order and the only sort under which manual drag-reorder means
+/// anything (`sort_order` is a tiebreaker).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SortKey {
@@ -338,11 +273,8 @@ impl Sort {
         }
     }
 
-    /// The ORDER BY keys for this sort, or `None` for the view's own order.
-    ///
-    /// Undated rows sink LAST whichever way `Due` runs: an undated task has no
-    /// place at the head of a list ordered by date, and flipping the direction
-    /// would put every one of them there.
+    /// ORDER BY keys, or None for the view's order. Undated rows sink LAST whichever direction
+    /// `Due` runs.
     fn keys(self) -> Option<String> {
         let d = self.dir_sql();
         Some(match self.key {
@@ -358,11 +290,7 @@ impl Sort {
     }
 }
 
-/// The ways a task can be held back, as a filter vocabulary.
-///
-/// One name per row badge, so "Waiting is not Tripwire" takes off exactly the
-/// rows wearing the tripwire badge. `*` is the whole predicate — what the MCP's
-/// `waiting: true` means, and what the Waiting view is.
+/// One name per row badge; `*` is the whole predicate (MCP `waiting: true`, the Waiting view).
 fn waiting_kind_sql(kind: &str) -> Result<String, AppError> {
     Ok(match kind.trim().to_ascii_lowercase().as_str() {
         "deferred" | "date" => crate::db::tasks::DEFERRED_SQL.to_string(),
@@ -408,13 +336,7 @@ impl FilterSpec {
     }
 }
 
-/// Refuse a date bound SQLite can't parse.
-///
-/// Asked of SQLite itself rather than re-implemented: `datetime(x)` is NULL for
-/// anything unparseable, and a NULL bound makes every comparison NULL — the
-/// filter would silently match nothing, which reads as "no tasks due before
-/// then" rather than as the input error it is. Same class of silence
-/// `build_match_expr` exists to prevent on the FTS side.
+/// Validate date bounds via SQLite: an unparseable bound is NULL and silently matches nothing.
 fn validate_date(conn: &Connection, label: &str, value: &str) -> Result<(), AppError> {
     let ok: bool = conn.query_row("SELECT datetime(?1) IS NOT NULL", [value], |r| r.get(0))?;
     if ok {
@@ -426,31 +348,16 @@ fn validate_date(conn: &Connection, label: &str, value: &str) -> Result<(), AppE
     }
 }
 
-/// Run a [`FilterSpec`].
-///
-/// A wholly empty spec returns nothing rather than everything: the UI only
-/// calls this once at least one chip exists, so an empty spec is a caller bug,
-/// and "every task you have ever archived" is the wrong way to surface one.
+/// An empty spec returns nothing: the UI only calls with chips, so empty is a caller bug.
 pub fn filtered(conn: &Connection, spec: &FilterSpec) -> Result<Vec<Task>, AppError> {
     let limit = spec.limit.unwrap_or(500).min(2000);
     let Some((where_parts, binds)) = where_clause(conn, spec, limit)? else {
         return Ok(Vec::new());
     };
 
-    // ── ORDER BY, in four bands ────────────────────────────────────────────
-    //
-    // 1. SECTIONS, so a hand-curated board keeps its shape. Only under the
-    //    default sort — an explicit "by due date" that still grouped by
-    //    section would be answering a question nobody asked — and never in a
-    //    hidden view, which orders by when things were set aside.
-    // 2. The SINK: deferred and armed rows fall to the bottom of whatever band
-    //    they are in. Under every sort, because "not yet" is a property of the
-    //    task rather than of the ordering. Not in Waiting (every row there is
-    //    held back, and the view already groups by WHY) and not in
-    //    Trash/Archive.
-    // 3. The SORT keys — the view's own order, or the user's choice.
-    // 4. Tiebreakers, ending in `rowid` so the order is total and a redraw
-    //    cannot reshuffle two otherwise-equal rows.
+    // ORDER BY bands: sections (default sort only, never hidden views); sink deferred/armed rows
+    // (not in Waiting, Trash, Archive); sort keys; tiebreakers ending in `rowid` for a total
+    // order.
     let sort = spec.sort.unwrap_or_default();
     let hidden_view = spec.view.is_some_and(|v| v.is_hidden_view());
     let mut order: Vec<String> = Vec::new();
@@ -494,14 +401,8 @@ pub fn filtered(conn: &Connection, spec: &FilterSpec) -> Result<Vec<Task>, AppEr
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-/// How many rows [`filtered`] would return for `spec`, ignoring its limit.
-///
-/// The sidebar's node badges. A badge is a claim about the list clicking it
-/// opens, and that list is `filtered` with the node's own saved chips — so the
-/// count has to be the SAME WHERE clause, not `projects::list`'s "open and
-/// top-level", which is what let an area read "8" over a list that said
-/// "Nothing here" once its saved filters hid the held rows. One clause,
-/// [`where_clause`], serves both, so they cannot drift.
+/// Count [`filtered`] ignoring limit, for sidebar badges. Uses the same [`where_clause`] so badge
+/// and list can't drift (an area once read "8" over an empty list).
 pub fn count(conn: &Connection, spec: &FilterSpec) -> Result<i64, AppError> {
     let limit = spec.limit.unwrap_or(500).min(2000);
     let Some((where_parts, binds)) = where_clause(conn, spec, limit)? else {
@@ -521,11 +422,8 @@ pub fn count_many(conn: &Connection, specs: &[FilterSpec]) -> Result<Vec<i64>, A
     specs.iter().map(|s| count(conn, s)).collect()
 }
 
-/// The WHERE clause a [`FilterSpec`] compiles to, with its binds — or `None`
-/// when the spec can match nothing (an empty spec, a tag nobody carries, text
-/// that hits no row), so callers return their empty value without a query.
-///
-/// `limit` only bounds the text-match id set; the row limit is the caller's.
+/// WHERE clause and binds, or None when nothing can match. `limit` bounds only the text-match id
+/// set.
 fn where_clause(
     conn: &Connection,
     spec: &FilterSpec,
@@ -561,11 +459,8 @@ fn where_clause(
     }
 
     if let Some(projects) = spec.projects.as_ref().filter(|p| !p.is_empty()) {
-        // Each facet value expands through `projects::expand_scope` (v19), so a
-        // project chip naming an AREA matches the projects nested under it. The
-        // filter bar's chips are built from the same sidebar rows whose badges
-        // already roll up; a chip that didn't would return fewer tasks than the
-        // number printed next to the name it was made from.
+        // Facet values expand through `projects::expand_scope` (v19), so an AREA chip matches
+        // nested projects, like the badges.
         let mut scoped: Vec<String> = Vec::new();
         for p in projects {
             for name in crate::db::projects::expand_scope(conn, p)? {
@@ -595,20 +490,10 @@ fn where_clause(
             binds.push(Box::new(s.clone()));
         }
     }
-    // Closed work is out unless it was ASKED for.
-    //
-    // "Asked for" means a status facet, not the flag: someone who picks
-    // `status is done` has said exactly what they want, and applying the
-    // exclusion on top would return nothing for a chip the UI offers — a filter
-    // that answers its own question with silence. So an explicit status wins,
-    // and the flag exists for a caller that wants closed work back WITHOUT
-    // naming a status.
-    //
-    // The DEFAULT flips on `view`: a view-scoped caller (the app, through
-    // `tasks::list`) states its own closure rule as `exclude_statuses`, which
-    // the filter strip renders as a removable chip — so a second implicit rule
-    // here would make that chip impossible to take off. A view-less caller
-    // (MCP `search_tasks`) keeps the old default-true.
+    // Closed work is excluded unless a status facet asks for it, else `status is done` returns
+    // nothing.
+    // The default flips on `view`: view callers state it as a removable `exclude_statuses` chip;
+    // view-less callers (MCP `search_tasks`) default true.
     let named_status = spec.statuses.as_ref().is_some_and(|s| !s.is_empty());
     if spec.exclude_closed.unwrap_or(spec.view.is_none()) && !named_status {
         let closed = crate::db::tasks::CLOSED_STATUSES
@@ -708,10 +593,8 @@ fn where_clause(
             }
         }
     }
-    // Tags and people negate as a correlated NOT EXISTS rather than
-    // `id NOT IN (<id list>)`: the subquery is never NULL, and it doesn't
-    // materialize a list that could be empty for one reason and huge for
-    // another.
+    // Negate tags and people with NOT EXISTS, not `NOT IN (<id list>)`: never NULL and nothing
+    // materialized.
     if let Some(tags) = spec.exclude_tags.as_ref().filter(|t| !t.is_empty()) {
         let names: Vec<String> = tags.iter().map(|t| crate::db::tags::normalize(t)).collect();
         let placeholders = vec!["?"; names.len()].join(", ");
@@ -748,19 +631,13 @@ fn where_clause(
         }
     }
 
-    // Subtasks render nested in the detail pane rather than as top-level rows
-    // — a VIEW rule, and `own_row_sql` is what it says: an open step whose
-    // parent is finished has no open pane to nest in, so it is a row. The
-    // view-less search scope has always returned every one of them, and in
-    // Trash/Archive `batch_roots` does this job instead: a subtask trashed on
-    // its own is its own restorable entry.
+    // A VIEW rule: subtasks nest unless open under a finished parent (`own_row_sql`). View-less
+    // search returns all; in Trash/Archive `batch_roots` does this.
     if let Some(view) = spec.view {
         if !spec.include_subtasks.unwrap_or(false) && !view.is_hidden_view() {
             if view == View::Today {
-                // A decision filed as a SUBTASK — how older agent
-                // follow-ups were filed — is still a question for Chris, and nesting
-                // it under its parent is exactly how three P1 decisions sat
-                // unseen for weeks. Today alone lets them through.
+                // Today lets SUBTASK decisions through; nesting once hid three P1 decisions for
+                // weeks.
                 where_parts.push(format!(
                     "({} OR {})",
                     crate::db::tasks::own_row_sql("tasks"),
@@ -783,12 +660,8 @@ fn where_clause(
         }
     }
 
-    // Date bounds compare LOCAL days. `due_at` is UTC ISO and `created_at` is
-    // SQLite's UTC bookkeeping format; both operands of every comparison are
-    // wrapped in `datetime()` per invariant 1, and the column side additionally
-    // shifts to 'localtime' so "before Aug 3" means the user's Aug 3, not
-    // UTC's. The bound side is a bare `YYYY-MM-DD` — midnight at that day's
-    // start — so `before` is `< day` and `after` is `>= day+1`.
+    // Date bounds compare LOCAL days: `datetime()` on both sides (invariant 1), column shifted to
+    // 'localtime'. `before` is `< day`, `after` is `>= day+1`.
     if let Some(d) = spec.due_before.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
         validate_date(conn, "due-before", d)?;
         where_parts.push("(due_at IS NOT NULL AND datetime(due_at,'localtime') < datetime(?))".into());
@@ -812,10 +685,8 @@ fn where_clause(
         binds.push(Box::new(d.to_string()));
     }
 
-    // Text folds in as an id set, exactly the shape the tags facet takes. The
-    // ranked order is discarded on purpose: with chips active this is a
-    // list-maker, not a relevance search, and the deterministic board order
-    // below keeps the same task in the same place as chips are added.
+    // Text folds in as an id set; ranking is discarded so tasks hold their board order as chips
+    // are added.
     if !query.is_empty() {
         let ids = text_match_ids(conn, query, limit)?;
         if ids.is_empty() {
@@ -881,10 +752,7 @@ mod tests {
         .unwrap();
     }
 
-    /// The asymmetry is deliberate and easy to get backwards: archiving is
-    /// "keep this, off my board", so search is the main way it comes back —
-    /// an unsearchable archive is a black hole. Trash is the opposite: a
-    /// deleted task turning up in results reads as "the delete didn't work".
+    /// Archived tasks must be searchable; trashed ones must not, or delete looks broken.
     #[test]
     fn search_finds_archived_tasks_but_never_trashed_ones() {
         let conn = test_conn();
@@ -1063,11 +931,8 @@ mod tests {
 
     // the one-builder fold (invariant 21)
 
-    /// **The parity test for the fold.** `db::tasks::list` is now an adapter
-    /// over `filtered`, so for every view the two must return the same rows in
-    /// the same order. Without this, the adapter can quietly drop a view's
-    /// predicate and every other test still passes — the failure would be a
-    /// view showing work it used to hide.
+    /// Parity test: `db::tasks::list` must return what `filtered` does for every view, or a dropped
+    /// predicate goes unnoticed.
     #[test]
     fn list_is_the_filtered_adapter_for_every_view() {
         use crate::db::tasks::{list, ListFilters, View};
@@ -1164,12 +1029,7 @@ mod tests {
         assert_eq!(titles(&filtered(&conn, &mcp).unwrap()), vec!["open one"]);
     }
 
-    /// **A node's badge counts the list clicking it opens.** The real app had
-    /// pocketbuddy reading "8" in the sidebar over a list that said "Nothing
-    /// here": the badge was `projects::list`'s "open and top-level", while the
-    /// list applied the area's saved chips (`Status is not Done`, `Waiting is
-    /// not Tripwire, Deferred, Blocked`). `count` takes the SAME spec, so the
-    /// two numbers are one query.
+    /// `count` takes the SAME spec as the list, so a badge can't read "8" over "Nothing here".
     #[test]
     fn count_is_the_length_of_the_filtered_list_under_the_nodes_own_chips() {
         use crate::db::tasks::View;
@@ -1238,11 +1098,8 @@ mod tests {
         assert_eq!(count(&conn, &FilterSpec::default()).unwrap(), 0);
     }
 
-    /// **Three-valued logic is the trap in every negative facet.** `NOT IN`
-    /// over a nullable column is NULL for a NULL row, and NULL matches
-    /// nothing — so a naive negation drops exactly the rows that have nothing
-    /// to exclude. Each assertion here fails against the obvious wrong
-    /// implementation and passes against the COALESCE/NOT EXISTS one.
+    /// Negative facets must keep NULL rows: these fail against naive `NOT IN` and pass with
+    /// COALESCE/NOT EXISTS.
     #[test]
     fn every_negative_facet_is_null_safe() {
         use crate::db::tasks::View;
@@ -1428,12 +1285,7 @@ mod tests {
         tasks.iter().map(|t| t.title.as_str()).collect()
     }
 
-    /// Finished work stays out unless it was asked for.
-    ///
-    /// Chips replace the view rather than narrowing it, so a filtered query has
-    /// no view supplying the usual `status NOT IN ('done')` — which made the
-    /// filter bar the one surface in either app that answered "show me
-    /// CXVentures" with the year's completed tasks on top.
+    /// Finished work stays out unless asked for, since filtered queries have no view to exclude it.
     #[test]
     fn a_filter_leaves_finished_work_out_by_default() {
         let conn = test_conn();
@@ -1461,11 +1313,7 @@ mod tests {
         );
     }
 
-    /// The trap this rule has to avoid.
-    ///
-    /// `status is done` is a chip the UI offers. If the default exclusion also
-    /// applied there the filter would answer its own question with silence, and
-    /// the user would conclude the app had lost their finished work.
+    /// `status is done` must not be swallowed by the default exclusion.
     #[test]
     fn naming_done_explicitly_beats_the_default_exclusion() {
         let conn = test_conn();
@@ -1529,10 +1377,8 @@ mod tests {
     fn values_within_a_facet_or_while_facets_and() {
         let conn = test_conn();
         seed_full(&conn, "acme deck", Some("acme"), Some("todo"), None, None);
-        // `in_progress`, not `done`. The status here is incidental — this test
-        // is about OR/AND — and a closed fixture now changes the row COUNT,
-        // because a filter leaves finished work out by default. Keeping `done`
-        // would make this test quietly also about that rule.
+        // `in_progress`, not `done`: closed fixtures would change counts and test the exclusion
+        // too.
         seed_full(&conn, "acme deploy", Some("acme"), Some("in_progress"), None, None);
         seed_full(&conn, "initech crm", Some("initech"), Some("todo"), None, None);
         seed_full(&conn, "globex audit", Some("globex"), Some("todo"), None, None);
@@ -1682,10 +1528,7 @@ mod tests {
         assert!(!got.contains(&"webhook trash"), "trashed tasks never surface");
     }
 
-    /// Tags stay ALL — the one facet that narrows rather than ORs, because
-    /// that is what the sidebar filter and `list_tasks` already mean by a
-    /// multi-tag filter. Changing it here would make one gesture mean two
-    /// things in two places.
+    /// Tags are ALL (narrow), matching the sidebar filter and `list_tasks`.
     #[test]
     fn tag_values_narrow_instead_of_or() {
         let conn = test_conn();

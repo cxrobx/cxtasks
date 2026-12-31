@@ -1,43 +1,8 @@
-//! Workspace checkpoints for write-enabled background runs.
-//!
-//! # The problem this replaces
-//!
-//! v1 refused a write-enabled background run unless `repo_path` had a clean git
-//! tree. The reasoning was sound — you must be able to tell the agent's changes
-//! from your own — but the policy is hostile: Chris always has work in progress
-//! somewhere, so the feature was effectively unusable in the repos where it
-//! would matter most.
-//!
-//! # The technique (from pingdotgg/t3code, `apps/server/src/vcs/GitVcsDriver.ts`)
-//!
-//! Point `GIT_INDEX_FILE` at a **throwaway index**, then:
-//!
-//! ```text
-//! git read-tree HEAD        # seed the temp index from HEAD (skipped on an empty repo)
-//! git add -A -- .           # stage the ENTIRE working tree into the temp index
-//! git write-tree            # → tree oid
-//! git commit-tree <tree>    # → commit oid
-//! git update-ref refs/cxtasks/checkpoints/<id> <commit>
-//! ```
-//!
-//! Every write lands in the temp index and the object database. The user's real
-//! `.git/index`, working tree, `HEAD`, branches, and stash are **untouched** —
-//! nothing is staged, nothing is committed to a branch, `git status` is
-//! identical before and after. The snapshot lives on a ref under
-//! `refs/cxtasks/`, which is outside `refs/heads` and `refs/tags`, so it doesn't
-//! show up in `git branch`, `git log --all` by default, or get pushed.
-//!
-//! So a write-enabled run now: checkpoint whatever state exists → let the agent
-//! work → `git diff <checkpoint>` is exactly what the agent did, and restoring
-//! the checkpoint undoes it — dirty WIP and all.
-//!
-//! # Committing what a run finished
-//!
-//! The same snapshot is what lets the runner commit a run's work without
-//! sweeping in anything else ([`commit_run`], invariant 31). The checkpoint's
-//! parent is HEAD before the run and its tree is the working tree before the
-//! run, so the checkpoint alone says which files were already dirty, and the
-//! diff from it says which ones the run changed.
+//! Workspace checkpoints let write-enabled runs work on dirty trees: a throwaway `GIT_INDEX_FILE`
+//! stages everything and commits to `refs/cxtasks/checkpoints/<id>`, leaving the user's index,
+//! tree, HEAD, branches and stash untouched.
+//! Diffing against the checkpoint shows exactly what the agent did; restoring undoes it. It also
+//! lets [`commit_run`] commit only the run's changes (invariant 31).
 
 use std::path::Path;
 use std::process::Command;
@@ -102,16 +67,8 @@ pub fn capture(repo: &Path, run_id: &str) -> Result<String, AppError> {
     Ok(ref_name)
 }
 
-/// The same snapshot, onto a ref the caller names. Returns the COMMIT sha.
-///
-/// Split out for the mirror, which needs the sha rather than the ref name and
-/// writes to a different namespace. That difference is the whole reason a
-/// mirror can transport a working tree at all: **a checkpoint commit IS the
-/// uncommitted tree, as a real commit object**, so the thing that travels is an
-/// ordinary git object rather than a rsync of dirty files. Everything git
-/// already knows about transferring commits — deltas, integrity, resumability —
-/// comes along for free, and the receiving end needs no idea that the commit
-/// represents work in progress.
+/// Snapshot onto a caller-named ref, returning the commit sha. A checkpoint commit IS the
+/// uncommitted tree as a real git object, so a mirror can transport work in progress.
 pub fn capture_to(repo: &Path, ref_name: &str) -> Result<String, AppError> {
     if !is_git_repo(repo) {
         return Err(AppError::General(format!(
@@ -122,10 +79,7 @@ pub fn capture_to(repo: &Path, ref_name: &str) -> Result<String, AppError> {
         )));
     }
 
-    // A temp index in the git dir (same filesystem as the object store). Keyed
-    // on the REF rather than on a run id, because this function no longer knows
-    // what a run is — and two concurrent captures onto different refs must not
-    // share one index file.
+    // Temp index in the git dir, keyed on the REF so concurrent captures don't share one.
     let git_dir = git(repo, &["rev-parse", "--absolute-git-dir"], &[])?;
     let token: String = ref_name
         .chars()
@@ -175,15 +129,8 @@ pub fn capture_to(repo: &Path, ref_name: &str) -> Result<String, AppError> {
 /// `git diff <checkpoint> --stat`-style summary of what changed since capture.
 /// This is the answer to "what did the agent actually do?".
 pub fn diff_stat(repo: &Path, ref_name: &str) -> Result<String, AppError> {
-    // Snapshot the CURRENT working tree into a second throwaway index, then
-    // diff tree-against-tree.
-    //
-    // The obvious `git diff <ref> --` is wrong here: the checkpoint tree
-    // contains files that were *untracked* at capture time (because `add -A`
-    // staged them), so diffing against the real index reports every one of
-    // them as a DELETION. Observed live — the user's own untracked `notes.txt`
-    // showed up as `notes.txt | 1 -`, which reads as "the agent deleted my
-    // file". Tree-to-tree has no such asymmetry.
+    // Diff tree against tree from a second temp index: `git diff <ref> --` reports files untracked
+    // at capture each as a DELETION, as if the agent deleted them.
     let now_tree = snapshot_tree(repo, "diff")?;
     let stat = git(repo, &["diff", "--stat", ref_name, &now_tree, "--"], &[])?;
     Ok(stat)
@@ -215,19 +162,13 @@ fn snapshot_tree(repo: &Path, tag: &str) -> Result<String, AppError> {
     Ok(tree)
 }
 
-/// Restore the working tree to a checkpoint, discarding everything since.
-///
-/// Destructive by definition — this is the undo button, and it throws away any
-/// edits made after the checkpoint, including the user's own. Only ever called
-/// from an explicit user action.
+/// Destructive: discards all edits since the checkpoint, including the user's. Only call from an
+/// explicit user action.
 pub fn restore(repo: &Path, ref_name: &str) -> Result<(), AppError> {
     git(repo, &["rev-parse", "--verify", ref_name], &[]).map_err(|_| {
         AppError::General(format!("checkpoint {ref_name} no longer exists"))
     })?;
-    // 1. Delete anything that exists now but wasn't in the checkpoint — files
-    //    the agent CREATED. `git checkout <ref> -- .` alone does not remove
-    //    them (verified live: the agent's new file survived a restore), so an
-    //    undo without this step leaves the agent's droppings behind.
+    // Delete files the agent CREATED first; `git checkout <ref> -- .` doesn't remove them.
     let in_checkpoint: std::collections::HashSet<String> =
         git(repo, &["ls-tree", "-r", "--name-only", ref_name], &[])?
             .lines()
@@ -251,12 +192,8 @@ pub fn restore(repo: &Path, ref_name: &str) -> Result<(), AppError> {
     //    so the branch and history are untouched.
     git(repo, &["checkout", ref_name, "--", "."], &[])?;
 
-    // 3. `checkout <ref> -- .` STAGES what it writes, so without this the repo
-    //    comes back with everything staged — `git status` reads `M  app.txt`
-    //    instead of the ` M app.txt` it had before. A mixed reset puts the
-    //    index back to HEAD, reproducing the natural modified-not-staged view.
-    //    (Caveat: changes the user had deliberately staged before the run come
-    //    back unstaged. Content is exact; only the staging split is lost.)
+    // `checkout <ref> -- .` stages what it writes, so mixed-reset to HEAD. Deliberately staged
+    // changes come back unstaged (content exact).
     git(repo, &["reset", "-q"], &[])?;
 
     log::info!("checkpoint: restored {ref_name} in {}", repo.display());
@@ -280,12 +217,8 @@ fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<String>, AppEr
     Ok(out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
 }
 
-/// Commit the files a run changed onto the current branch, and nothing else.
-///
-/// Works in a throwaway index and moves the branch by compare-and-swap, so a
-/// commit made elsewhere in the meantime fails this rather than being lost, and
-/// the working tree is never written. Not pushed, and hooks don't run: the
-/// run's own report is the verification, and the pre-push gate still stands.
+/// Commit only the run's changed files via a throwaway index and compare-and-swap on the branch;
+/// the working tree is never written. No push, no hooks (the pre-push gate stands).
 pub fn commit_run(repo: &Path, ref_name: &str, message: &str) -> Result<RunCommit, AppError> {
     let head = git(repo, &["rev-parse", "--verify", "HEAD"], &[])
         .map_err(|_| AppError::General("the repo has no commits yet".into()))?;

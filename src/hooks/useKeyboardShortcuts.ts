@@ -69,22 +69,12 @@ export function useKeyboardShortcuts(
       // ⌘Z still works: it undoes the last thing you did, wherever you are.
       if (useUiStore.getState().ask && !(e.metaKey && e.key.toLowerCase() === "z")) return;
 
-      // ⌘⌫ = Move to Trash, matching Finder.
-      //
-      // This sits BELOW the `typing` guard on purpose, and moving it back above
-      // re-introduces a genuinely destructive bug: in any macOS text field ⌘⌫
-      // means "delete to the start of the line", so editing a title, a note or
-      // a comment and clearing a line would destroy the task instead. The
-      // previous version ran before this guard and advertised the fact
-      // ("deletes the selected task even while typing elsewhere") — it cost a
-      // real task before it was caught.
-      //
-      // Recoverable now in two ways regardless: ⌘Z, and the Trash for 30 days.
+      // ⌘⌫ = Move to Trash, as in Finder. Keep it BELOW the `typing` guard: in a text field ⌘⌫
+      // means delete to
+      // line start, and above the guard it destroyed a real task. Recoverable by ⌘Z and the Trash
+      // for 30 days.
       if (e.metaKey && e.key === "Backspace") {
-        // The checked set wins over the focused row, exactly as it does for
-        // Enter below — once six rows are ticked, "delete" can only mean those
-        // six, and quietly trashing the one that happens to hold focus would be
-        // both surprising and hard to notice.
+        // The checked set wins over the focused row, as for Enter: "delete" means the ticked rows.
         if (store.checkedIds.length > 0) {
           e.preventDefault();
           void store.bulkTrash();
@@ -97,14 +87,9 @@ export function useKeyboardShortcuts(
         }
       }
 
-      // ⌘Z walks back through recent actions — completing a task, a priority
-      // change, a trash, a drag onto another project. NOT limited to the toast:
-      // the toast is how you catch a mis-click immediately, this is how you fix
-      // one you noticed a minute later.
-      //
-      // Still below the `typing` guard, so ⌘Z inside a text field stays the
-      // field's own undo. Taking that over would mean a mistyped character
-      // reverting a whole task instead of a keystroke.
+      // ⌘Z walks back through recent actions, not just the toast's. It stays below the `typing`
+      // guard,
+      // so ⌘Z in a text field remains the field's own undo.
       if (e.metaKey && e.key.toLowerCase() === "z") {
         if (store.undoStack.length === 0) return;
         e.preventDefault();
@@ -148,10 +133,8 @@ export function useKeyboardShortcuts(
         // it is the key a stray press is most likely to be, and completing is
         // the one verb here that makes a row leave the list.
         case "Enter": {
-          // A checked set wins over the focused row. Once you've ticked six
-          // things, "done" can only sensibly mean those six — completing the
-          // one row that happens to hold focus instead would be both surprising
-          // and silent.
+          // A checked set wins over the focused row; completing the focused one instead would be
+          // silent.
           if (store.checkedIds.length > 0) {
             e.preventDefault();
             void store.bulkComplete();
@@ -172,10 +155,8 @@ export function useKeyboardShortcuts(
           break;
         }
         case "Escape": {
-          // Selection first, search second. Escape means "back out of the
-          // thing I'm in the middle of", and a live selection is more recent
-          // and more consequential than a filter — clearing the query would
-          // also reshuffle the list under a set you were still building.
+          // Escape clears the selection before the search, since clearing the query would
+          // reshuffle the list under it.
           if (store.checkedIds.length > 0) {
             store.clearChecked();
             break;

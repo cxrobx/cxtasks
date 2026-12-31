@@ -1,33 +1,9 @@
-//! The reconcile nobody has to remember to press.
-//!
-//! # Why this module exists
-//!
-//! Sync worked. Nothing was erroring. The Mac simply never reconciled unless a
-//! person opened Settings and clicked — so on 2026-08-25 `sync_last_pull_at`
-//! was found sitting four days old, and the canonical node the phone reads
-//! (lid shut, over the tailnet) was missing nine rows including every tripwire
-//! value. There was nothing to fix and nothing to see: the failure mode of a
-//! manual-only sync is that it looks exactly like a working one.
-//!
-//! A button is a fine way to say "now"; it is a terrible way to say "keep up".
-//!
-//! # What is here
-//!
-//! Two entry points over the same [`reconcile::reconcile`], plus the record of
-//! what the last attempt did.
-//!
-//! * [`now`] — the caller **asked**. No peer is an error, because they are
-//!   waiting for an answer and "nothing happened" is not one.
-//! * [`pass`] — the timer's tick. No peer is `Ok(None)`, because paused and
-//!   unpaired are states a person chose, and a timer that manufactures an error
-//!   out of them every five minutes teaches you to ignore the error line.
-//!
-//! Both record the attempt, which is the part that has to be impossible to
-//! forget: the whole bug above was invisible because nothing wrote down that
-//! the last successful reconcile was days ago and nobody had tried since. The
-//! stamp goes on whether it worked or not, so "we have not even tried since
-//! Tuesday" and "we try every five minutes and the NAS refuses" are different
-//! sentences instead of the same silence.
+//! Automatic reconcile, because a manual-only sync that has stopped looks exactly like a working
+//! one.
+//! [`now`]: the caller asked, so no peer is an error. [`pass`]: the timer, so no peer is
+//! `Ok(None)`.
+//! Both record the attempt, success or not, so "not tried" and "tried and refused" are
+//! distinguishable.
 
 use rusqlite::Connection;
 
@@ -37,34 +13,16 @@ use crate::sync::http::HttpPeer;
 use crate::sync::reconcile::{self, ReconcileReport};
 use crate::sync::state;
 
-/// How long between automatic passes.
-///
-/// Five minutes, and the number is a trade rather than a preference. A pull is
-/// a **full snapshot** — the `?since` cursor was designed and deliberately not
-/// implemented, because a delta cannot see a hard delete — so every pass moves
-/// the whole synced set (~900 rows here, gzipped) across the tailnet. Tighter
-/// buys freshness nobody is waiting on; looser walks back toward the four-day
-/// hole this exists to close.
-///
-/// It is deliberately not a setting. A cadence with a slider is a cadence that
-/// gets turned down to daily during one debugging session and left there.
+/// A pull is a **full snapshot** (a delta can't see hard deletes), hence five minutes. Deliberately
+/// not a setting.
 pub const INTERVAL_SECONDS: u64 = 300;
 
-/// Wait before the first pass after launch.
-///
-/// Startup is already doing migrations, an FTS verification and an attachment
-/// prune against this same database. Joining that queue with a 120-second HTTP
-/// call in hand buys nothing — the app has just opened, so nobody is looking at
-/// four-day-old data yet.
+/// Delay the first pass, since startup is already busy with migrations, FTS verification and
+/// attachment pruning.
 pub const STARTUP_DELAY_SECONDS: u64 = 10;
 
-/// How stale the last attempt must be before the runner steps in.
-///
-/// One interval and a minute: while the app is open its timer always gets there
-/// first, so there is still exactly one thing reconciling. This exists for the
-/// app being closed. A runner writes tripwire results and run outcomes either
-/// way, and with nobody reconciling they sit on this machine, out of the hub
-/// every other device reads.
+/// When the runner steps in: one interval and a minute, so the open app's timer goes first and
+/// there is one reconciler. It covers the app being closed.
 pub const BACKSTOP_AFTER_SECONDS: i64 = INTERVAL_SECONDS as i64 + 60;
 
 /// Is nothing else keeping this host in step?
@@ -86,25 +44,9 @@ pub fn backstop_pass(conn: &mut Connection) -> Result<Option<ReconcileReport>, A
     pass(conn)
 }
 
-// ── The quick pass: sooner than five minutes when someone is waiting ────────
-//
-// The five-minute cadence is right for keeping replicas in step and wrong for
-// the one thing a person watches live: a request sent from the phone. That
-// request reaches the hub at once, but this host only SAW it at its next pull
-// (up to five minutes), and once its run started, the phone saw "Queued" until
-// the next push (up to five more) — the Ask thread read as hung while the
-// work was already going (T1120, 2026-11-04).
-//
-// So the runner's sync thread ticks every [`QUICK_TICK_SECONDS`] and
-// reconciles early for exactly four reasons, each cheap to detect:
-// * a task was filed here since the last attempt — its T-number is a link the
-//   phone can open at once, and the hub has to hold the row by then,
-// * a run on THIS host started or finished since the last attempt,
-// * a run on this host is in flight and the last attempt is a minute old (the
-//   phone streams its trace from the hub),
-// * the hub holds queued work this replica doesn't know about — one small
-//   `list_tasks` query, not a snapshot.
-// Everything else still waits for the ordinary cadence.
+// The quick pass: the runner's sync thread ticks every [`QUICK_TICK_SECONDS`] and reconciles early
+// for a newly filed task, a run on this host starting or finishing, an in-flight run a minute
+// since the last attempt, or unknown queued work on the hub.
 
 /// How often the runner's sync thread looks.
 pub const QUICK_TICK_SECONDS: u64 = 3;
@@ -169,10 +111,8 @@ pub fn local_reason(
     None
 }
 
-/// `>=`, because `created_at` has whole seconds: a task filed in the same
-/// second as the stamp may have missed that pass, and one spare pass is cheap.
-/// Rows dated after `now` came from a peer whose clock is ahead. Counting them
-/// would reconcile on every tick until this clock caught up.
+/// `>=` because `created_at` has whole seconds. Rows dated after `now` are a fast peer clock;
+/// counting them would reconcile every tick.
 fn task_filed_since(conn: &Connection, since: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks WHERE datetime(created_at) >= datetime(?1) \
@@ -277,13 +217,8 @@ pub fn quick_pass(conn: &mut Connection) -> Result<Option<(QuickReason, Reconcil
     }
 }
 
-/// When a reconcile was last **attempted**, successful or not.
-///
-/// Distinct from [`state::KEY_LAST_PULL_AT`], which only moves when a pull
-/// actually lands. Two keys because the gap between them is the diagnosis: same
-/// value means the last attempt worked, attempt far ahead of pull means we are
-/// trying and failing, and both stale means nothing is trying at all — which
-/// was the actual bug.
+/// Last reconcile **attempt**, unlike [`state::KEY_LAST_PULL_AT`]; the gap shows whether we are
+/// failing or not trying at all.
 pub const KEY_LAST_ATTEMPT_AT: &str = "sync_last_attempt_at";
 
 /// Why the last attempt failed. **Absent means the last one succeeded**, so the
@@ -304,13 +239,8 @@ pub fn now(conn: &mut Connection) -> Result<ReconcileReport, AppError> {
     result
 }
 
-/// One automatic pass, or `Ok(None)` when this host has nothing to reconcile
-/// with.
-///
-/// `None` covers three deliberate states — sync switched off, never paired, and
-/// being the canonical node — and none of them is a fault. `Err` is reserved
-/// for a pass that tried and could not, which is the only thing worth putting
-/// in front of a person.
+/// One automatic pass. `Ok(None)` (sync off, unpaired, or canonical node) isn't a fault; `Err`
+/// means a pass tried and failed.
 pub fn pass(conn: &mut Connection) -> Result<Option<ReconcileReport>, AppError> {
     if !state::enabled(conn) || state::is_canonical(conn) || state::peer_url(conn).is_none() {
         return Ok(None);
@@ -318,11 +248,8 @@ pub fn pass(conn: &mut Connection) -> Result<Option<ReconcileReport>, AppError> 
     now(conn).map(Some)
 }
 
-/// Stamp the attempt, and the reason if it failed.
-///
-/// Deliberately infallible from the caller's side. This is bookkeeping about a
-/// reconcile, and a reconcile that worked must not be reported as failed
-/// because the note about it could not be written.
+/// Record the attempt and failure reason. Infallible, so a good reconcile is never reported failed
+/// over bookkeeping.
 fn record_attempt(conn: &Connection, result: &Result<ReconcileReport, AppError>) {
     let stamp = crate::recurrence::to_iso(chrono::Utc::now());
     if let Err(e) = meta::set(conn, KEY_LAST_ATTEMPT_AT, &stamp) {
@@ -512,10 +439,8 @@ mod tests {
     #[test]
     fn a_failed_attempt_records_when_and_why() {
         let mut conn = test_conn();
-        // A peer that cannot resolve, so the attempt genuinely fails without
-        // needing a server. The token file is read first, so this asserts on
-        // whichever of the two failures comes first — the point is that SOME
-        // reason is written down, not which one.
+        // An unresolvable peer, so it fails without a server. The token file is read first; the
+        // point is that SOME reason is recorded.
         state::set_peer(&conn, "http://127.0.0.1:1/nope", "unreachable").unwrap();
         state::set_enabled(&conn, true).unwrap();
 

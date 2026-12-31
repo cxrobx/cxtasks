@@ -9,47 +9,16 @@ import { shapeProse } from "@/lib/prose";
 import { cn } from "@/lib/utils";
 
 /**
- * The one markdown surface in the app.
- *
- * Every place that renders authored prose — a note, a comment body, a run's
- * result — goes through this, so the three cannot drift into rendering the
- * same string differently. That matters more than it sounds: `finish_run`
- * writes a short comment and the full handoff onto the run, and those are read
- * side by side in the same pane.
- *
- * **Embedded HTML mounts, SANITIZED.** Since 2026-09-22 `rehype-raw` parses
- * inline HTML and `rehype-sanitize` runs an allowlist over it
- * (`lib/markdownSchema.ts`): inline SVG, styled `div`s, `details`, `mark`,
- * `figure` and the rest of what an Onyx-style diagram is made of come through;
- * `script`, `iframe`, `<style>` blocks, every `on*` handler and every
- * `javascript:` URL do not. Before this the raw pass was absent and all HTML
- * was dropped, which was the right default for text an *unattended* agent
- * writes against a repo's contents — and it is still the threat: the schema is
- * the guard now, so widen it by adding to the list, never by removing the
- * sanitize step. The tests pin both halves.
- *
- * `reflow` and `breaks` are for Notes, where the author is as often a person
- * as an agent: `reflow` breaks a long unstructured paragraph into readable
- * ones at render time (`lib/prose.ts`, the stored text is untouched), and
- * `breaks` makes a single Return a line break rather than a space, which is
- * what someone typing a note expects. Neither is on for run results, which are
- * agent markdown with its own paragraphing.
- *
- * Inline `code` gets chip styling, and the `[&_pre_code]` reset below strips
- * that back off inside a fenced block. That reset is why fences work whether or
- * not they carry a language: a bare ``` produces a `code` with no className, so
- * className-sniffing to tell inline from block silently mis-styles exactly the
- * fences agents write most.
+ * The one markdown surface. Embedded HTML mounts only through the `rehype-sanitize` allowlist
+ * (`lib/markdownSchema.ts`),
+ * since unattended agents write this text: widen the list, never remove the sanitize step.
+ * `reflow` and `breaks` are for Notes only, not run results.
+ * The `[&_pre_code]` reset is how fences without a language style correctly.
  */
 /**
- * How a table cell wraps. `.cx-prose` sets `overflow-wrap: anywhere`, which
- * keeps a long path from widening the pane — but `anywhere` also drops every
- * cell's MIN-CONTENT width to one character, and auto table layout believes
- * it: a narrow column (usually the first, short labels) was squeezed to a
- * letter per line while its neighbours took the room. So words in a cell wrap
- * as `break-word` (whole words count toward the column's minimum) and only
- * `code`, where the long unbreakable tokens live, keeps `anywhere`. The
- * table's minimum is then its longest prose words, which fits any pane.
+ * `overflow-wrap: anywhere` shrinks a cell's min-content to one character, squeezing columns. So
+ * cell words
+ * use `break-word` and only `code` keeps `anywhere`.
  */
 const CELL_WRAP = "[overflow-wrap:break-word] [&_code]:[overflow-wrap:anywhere]";
 
@@ -89,13 +58,9 @@ export function Markdown({
         "[&_mark]:rounded [&_mark]:bg-warning/25 [&_mark]:px-0.5 [&_mark]:text-content",
         "[&_kbd]:rounded [&_kbd]:border [&_kbd]:border-border [&_kbd]:bg-content/6 [&_kbd]:px-1 [&_kbd]:font-mono [&_kbd]:text-[10.5px]",
         "[&_del]:text-content-muted [&_sub]:text-[9px] [&_sup]:text-[9px]",
-        // A GFM task list: the checkbox replaces the bullet, as a HANGING
-        // INDENT — the box is an inline element pulled left by its own width,
-        // so wrapped lines align under the text. Never `flex` on the `li`:
-        // every text run, `code` and `strong` in the line becomes its own flex
-        // column, and a line with two code chips shreds into one-word stacks.
-        // The negative margin also works for a loose list, where the box sits
-        // inside the item's first `<p>`.
+        // GFM task list: the checkbox hangs in place of the bullet. Never `flex` on the `li`,
+        // which turns each text
+        // run and `code` into its own column.
         "[&_li.task-list-item]:list-none [&_li.task-list-item]:-ml-4 [&_li.task-list-item]:pl-[18px]",
         className
       )}
@@ -141,10 +106,8 @@ export function Markdown({
           li: ({ children, className }) => (
             <li className={cn("my-0.5", className)}>{children}</li>
           ),
-          // Only GFM task lists produce an input here; the schema admits no
-          // other kind. It is read-only on purpose — ticking a box in a render
-          // would have to write the source back, and the editor is one click
-          // away.
+          // Only GFM task lists produce an input; read-only on purpose, since ticking would have
+          // to rewrite the source.
           input: ({ checked }) => (
             <input
               type="checkbox"

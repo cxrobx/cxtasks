@@ -13,21 +13,9 @@ const DEFAULT_HEIGHT = 224;
 const MIN_HEIGHT = 40;
 
 /**
- * A run's handoff, in a box with the same drag-to-resize grip the Notes field
- * has. Handoffs vary from two lines to a full implementation brief, so one
- * fixed cap is always wrong for somebody.
- *
- * **The height is PINNED on mount rather than capped with `max-height`**, and
- * the two cannot coexist: the UA resizer works by writing an inline `height`,
- * which `max-height` then clamps — so a capped box grows by nothing however
- * far you drag it, and the grip reads as broken rather than as constrained.
- * Pinning applies the cap only to a result that would actually overrun it; a
- * two-line handoff still renders as two lines, exactly as `max-h-56` did.
- *
- * The pin is skipped once the element carries an inline height, because that
- * is the resizer's own mark — re-running it would snap a box the user dragged
- * taller back to the default on the next re-render, and the runs list
- * re-renders on every live refresh while a background run is streaming.
+ * A run's handoff in a resizable box. PIN the height on mount rather than `max-height`, which
+ * clamps the UA resizer.
+ * Skip the pin once there is an inline height, or live refreshes snap back a box the user dragged.
  */
 export function RunResult({ children }: { children: string }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -45,10 +33,8 @@ export function RunResult({ children }: { children: string }) {
   return (
     <div
       ref={ref}
-      // Opts out of the app's custom scrollbars, which would otherwise swap
-      // the macOS grip for WebKit's own boxed one — see the scrollbar block in
-      // globals.css. Every other resizable surface is a textarea and is
-      // covered there by element name; this is the one div.
+      // Opts out of custom scrollbars, which would replace the macOS resize grip (see
+      // globals.css).
       data-resizable
       style={{ minHeight: MIN_HEIGHT }}
       className="mt-1.5 resize-y overflow-y-auto"

@@ -1,15 +1,7 @@
 /**
- * Icon colour — cxmail's coloured group icons: Apple's system colours.
- *
- * A NAMED hue rather than a hex, so the value means something in both themes:
- * each name is a `--hue-*` triplet defined per `[data-theme]` in `globals.css`,
- * Apple's dark-appearance value on dark and its light one on light, so one
- * stored choice renders right in either. A hex would be one colour forced onto
- * two grounds.
- *
- * Only ever an ICON's colour. Labels stay ink: the hues are saturated system
- * colours at ~2:1 on light, which an icon's shape carries and a label never
- * could.
+ * Icon colour: Apple's system colours as NAMED hues (`--hue-*` per theme in `globals.css`), so one
+ * stored value
+ * works in both. Only for icons: labels stay ink, since these are ~2:1 on light.
  */
 
 export const HUES = [
@@ -36,16 +28,9 @@ function isHue(value: string): value is Hue {
 }
 
 /**
- * The hue for a project, area or tag.
- *
- * `stored` is the row's `color` column, honoured when it names a hue — nothing
- * writes it yet, so in practice every row is hashed. The hash is of the NAME,
- * lower-cased (names are unique case-insensitively), so a row keeps its colour
- * across launches and machines with nothing stored. A rename recolours it,
- * which is the price of storing nothing.
- *
- * FNV-1a rather than a sum of char codes: a sum gives anagrams — and names that
- * differ only in letter order, like `ops`/`sop` — the same colour.
+ * Honours `stored` if it names a hue, else hashes the lower-cased NAME, so colour is stable across
+ * machines
+ * (a rename recolours). FNV-1a, so anagrams differ.
  */
 export function hueFor(name: string, stored?: string | null): Hue {
   if (stored && isHue(stored)) return stored;

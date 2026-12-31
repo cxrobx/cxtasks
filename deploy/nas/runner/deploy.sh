@@ -1,20 +1,8 @@
 #!/usr/bin/env bash
 # Build the executor image on THIS Mac and ship it to the NAS.
-#
-#   ./deploy/nas/runner/deploy.sh            # build, ship, load — do not start
-#   ./deploy/nas/runner/deploy.sh --start    # ...and bring it up
-#
-# WHAT THIS DEPLOYS
-#
-# A second host that runs unattended agents. It is declared read-only, mirror-
-# only, one-at-a-time, with half the daily token pool reserved for the Mac —
-# but it is still a machine that spends money without anybody watching. Hence
-# the two-step: loading the image changes nothing, and `--start` is a separate
-# decision.
-#
-# Never `docker build` on the NAS. It is a 4-core Celeron; a release build of
-# this workspace there takes the better part of an hour and evicts the page
-# cache every other service is using.
+#   ./deploy/nas/runner/deploy.sh # build, ship, load — do not start
+#   ./deploy/nas/runner/deploy.sh --start # ...and bring it up
+# Starting is separate because this host spends money unattended. Never `docker build` on the NAS.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -50,17 +38,12 @@ docker save "$IMAGE" | gzip -1 | ssh "$NAS" "gunzip | $DOCKER load"
 
 say "placing the compose file and the directories it mounts"
 ssh "$NAS" "mkdir -p $REMOTE_DIR /volume2/docker/cxtasks/runner-home /volume2/docker/cxtasks/mirrors"
-# `ssh cat >` rather than scp: this NAS has no sftp subsystem, so scp fails
-# with a bare "Connection closed" that reads like a network problem — and it
-# does so AFTER the image has already shipped, which is the worst place in
-# this script to be confused. The canonical node's deploy.sh learned this
-# first; this one had to learn it twice.
+# `ssh cat >`, not scp: this NAS has no sftp subsystem, so scp fails with "Connection closed"
+# after the image has shipped.
 ssh "$NAS" "cat > $REMOTE_DIR/docker-compose.yml" < deploy/nas/runner/docker-compose.yml
 
-# The mounted home SHADOWS the empty settings.json the image ships, so the
-# property invariant 7 rests on has to exist on the host side too. Seeded only
-# when absent — overwriting would discard a deliberate change, and `--health`
-# is what actually enforces this either way.
+# The mounted home SHADOWS the image's empty settings.json (invariant 7), so seed one on the host,
+# only when absent; `--health` enforces it.
 ssh "$NAS" "
   f=/volume2/docker/cxtasks/runner-home/.claude/settings.json
   if [ ! -s \"\$f\" ]; then

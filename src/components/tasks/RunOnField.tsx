@@ -1,13 +1,7 @@
 /**
- * Which machine this task runs on, for sessions, background runs and tripwires
- * alike.
- *
- * One field in two places, because a tripwire task may never start a session
- * and a task with a session may have no tripwire. "Default" is a
- * real choice with a real machine behind it, so the row names that machine.
- *
- * A machine that is off doesn't refuse the choice: the task waits for it, and
- * this says so.
+ * Which machine a task runs on: sessions, background runs and tripwires. "Default" names its real
+ * machine.
+ * An off machine can still be chosen; the task waits and this says so.
  */
 import { useEffect, useState } from "react";
 

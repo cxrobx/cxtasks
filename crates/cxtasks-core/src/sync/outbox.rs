@@ -1,17 +1,7 @@
-//! What this host has done and not yet told the peer about.
-//!
-//! # Why intents rather than rows
-//!
-//! Pushing the VERB and its arguments means the peer applies the change through
-//! `api::dispatch` — the same code path, with the same compositions. Completing
-//! a recurring task materializes the next instance; changing a project prefills
-//! `repo_path`. A row-level push would carry the completed task and quietly
-//! lose the instance the peer never created.
-//!
-//! It also means there is no merge logic anywhere, which is the property worth
-//! protecting: field-level merge manufactures rows `tasks::update` would refuse
-//! to write, and nothing catches them because they were not written by
-//! `update`.
+//! What this host has done and not yet told the peer about, as intents: the peer replays the VERB
+//! through `api::dispatch`, so side effects such as the next recurring instance are kept.
+//! Keep merge logic out: a field-level merge manufactures rows `tasks::update` would refuse to
+//! write, and nothing catches them.
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -32,12 +22,8 @@ pub struct Intent {
     pub created_at: String,
 }
 
-/// What a peer did with a pushed batch.
-///
-/// Both lists, always. A count would make the sender choose between dropping
-/// intents it is unsure of and re-sending ones that landed, and the first loses
-/// work. Defined here rather than in the server so there is one definition of
-/// the wire shape rather than one at each end.
+/// What a peer did with a batch: both lists, since a count would make the sender guess and lose
+/// work. Defined once for both ends.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PushResult {
     pub accepted: Vec<i64>,
@@ -50,12 +36,8 @@ pub struct PushFailure {
     pub err: String,
 }
 
-/// Record a verb. **Must run inside the caller's transaction.**
-///
-/// Taking `&Connection` rather than opening its own is the point: the row must
-/// commit with the change it describes, and a function that could open its own
-/// transaction would make it possible to call this correctly-looking and
-/// non-atomically.
+/// Record a verb. **Must run inside the caller's transaction**, so the intent commits with its
+/// change.
 pub fn append(conn: &Connection, cmd: &str, args: &Value, host: &str) -> Result<i64, AppError> {
     conn.execute(
         "INSERT INTO sync_outbox (cmd, args_json, host) VALUES (?1, ?2, ?3)",
@@ -100,12 +82,8 @@ pub fn count(conn: &Connection) -> Result<i64, AppError> {
     Ok(conn.query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))?)
 }
 
-/// Drop the intents the peer has accepted.
-///
-/// By EXPLICIT id list rather than `local_seq <= high`. A push can partially
-/// succeed, and a range delete would silently discard the one that failed along
-/// with the ones that landed — losing a change with nothing to show for it. The
-/// caller passes exactly what was accepted.
+/// Drops accepted intents by EXPLICIT id, never `local_seq <= high`, which would discard a failed
+/// one in a partial push.
 pub fn clear(conn: &Connection, accepted: &[i64]) -> Result<usize, AppError> {
     let mut removed = 0;
     for seq in accepted {
@@ -147,11 +125,7 @@ mod tests {
         assert_eq!(got[0].host, "mac");
     }
 
-    /// **A partial push must not lose the failure.**
-    ///
-    /// Clearing by range would delete the intent that failed along with the
-    /// ones that landed, and the change it carried would be gone with nothing
-    /// on screen. Clearing by explicit id leaves it queued for the next drain.
+    /// **A partial push must not lose the failure**: clear by explicit id.
     #[test]
     fn clearing_removes_only_what_was_accepted() {
         let conn = test_conn();

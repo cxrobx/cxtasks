@@ -12,12 +12,7 @@ use serde_json::{json, Value};
 use crate::auth;
 use crate::ServerState;
 
-/// What a client learns before it trusts anything else.
-///
-/// Auth-optional, and it answers the question a failed connection cannot:
-/// "is sync turned off here, or am I simply not paired?" Those need different
-/// words on screen — one is an instruction, the other is an error — and a
-/// client that cannot tell them apart says the wrong one.
+/// Auth-optional, so a client can tell "sync is off" from "not paired" and word each correctly.
 #[derive(Serialize)]
 pub struct Health {
     pub ok: bool,
@@ -54,12 +49,8 @@ pub struct RpcRequest {
     pub args: Value,
 }
 
-/// One verb, executed against this host's database.
-///
-/// Errors come back as `{ "err": "..." }` with a status, never as a panic and
-/// never as a bare 500 — a client showing "something went wrong" about a
-/// refused capability is how a user concludes the app is broken when it is
-/// working correctly.
+/// One verb against this database. Errors are `{ "err": "..." }` with a status, never a panic or
+/// bare 500.
 pub async fn rpc(
     State(state): State<Arc<ServerState>>,
     req: Request<axum::body::Body>,
@@ -100,10 +91,8 @@ pub async fn rpc(
         return push_registration(&state, &call).into_response();
     }
 
-    // Refuse host-local verbs HERE rather than letting the table do it, so the
-    // status code carries the meaning too. Executing one would act on THIS
-    // machine's disk while the caller meant theirs — a `restore_checkpoint`
-    // that resets the wrong working tree.
+    // Refuse host-local verbs here so the status carries meaning; running one would act on THIS
+    // disk (e.g. `restore_checkpoint` on the wrong tree).
     if cxtasks_core::api::is_host_local(&call.cmd) {
         return (
             StatusCode::CONFLICT,
@@ -120,10 +109,7 @@ pub async fn rpc(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
-                // Names only what is still refused. It used to say "or starts
-                // an agent", which stopped being true when `Scope::Board`
-                // gained the ability to queue one — leaving the server telling
-                // the phone a rule the server no longer enforces.
+                // Name only what is still refused; `Scope::Board` can queue an agent.
                 "err": format!(
                     "this token may not call '{}' — it changes what this account may spend",
                     call.cmd
@@ -163,9 +149,8 @@ pub async fn rpc(
     }
 }
 
-/// `register_push_device {token, environment, name?}` → `{push}`, where `push`
-/// says whether this node will push. A phone keeps its own local reminders
-/// unless it is `true`, so a node with no key never leaves a phone silent.
+/// `register_push_device {token, environment, name?}` → `{push}`; a phone keeps local reminders
+/// unless it is `true`.
 /// `unregister_push_device {token}` forgets one.
 fn push_registration(state: &ServerState, call: &RpcRequest) -> (StatusCode, Json<Value>) {
     let token = call.args.get("token").and_then(Value::as_str).unwrap_or_default();

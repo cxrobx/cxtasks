@@ -1,11 +1,5 @@
-//! Bearer-token auth, and the scope split.
-//!
-//! # Why this is not "just a task list"
-//!
-//! `queue_background` starts an unattended agent with whatever tool grant the
-//! task carries, in whatever repo it names. This endpoint is remote code
-//! execution with a nice UI, and losing a phone must not hand somebody the
-//! portfolio. Hence two tokens rather than one.
+//! Bearer-token auth with two scopes. This endpoint is remote code execution (`queue_background`),
+//! so a lost phone must not hand somebody the portfolio.
 
 use axum::http::{header, Request, StatusCode};
 use subtle::ConstantTimeEq;
@@ -20,27 +14,11 @@ pub enum Scope {
 }
 
 impl Scope {
-    /// Verbs a `board` token may not reach.
-    ///
-    /// # Why starting an agent is no longer one of them
-    ///
-    /// It was, and the reasoning stands on its own terms: a lost phone that can
-    /// queue a write-tier run against a live repo is not recoverable the way an
-    /// edited task is. Chris weighed that against the feature it blocks —
-    /// filing a request from the phone and having it WORKED, not just captured
-    /// — and chose the feature (2026-09-19), knowing the trade.
-    ///
-    /// What still holds the line, so this is narrower than it looks: a run's
-    /// tool grant comes from the task's own tier and defaults to
-    /// [`ToolTier::ReadOnly`][tier], the one tier that provably cannot mutate a
-    /// repo; `intake` only arms what the caller explicitly armed; and the
-    /// budget verbs below are still refused, so a phone cannot raise its own
-    /// spend ceiling.
-    ///
-    /// Reverting this is one line. If it is reverted, revert
-    /// `a_board_token_may_start_an_agent` with it — a test asserting the old
-    /// behaviour is what makes the decision legible next time.
-    ///
+    /// Verbs a `board` token may not reach. Starting an agent is deliberately allowed, so phone
+    /// requests get worked.
+    /// It stays bounded: tier defaults to [`ToolTier::ReadOnly`][tier], `intake` arms only what was
+    /// explicitly armed, and budget verbs are refused.
+    /// Reverting is one line; revert `a_board_token_may_start_an_agent` with it.
     /// [tier]: cxtasks_core::runner::ToolTier
     pub fn may_call(self, cmd: &str) -> bool {
         match self {
@@ -78,11 +56,7 @@ pub const UNAUTHORIZED: StatusCode = StatusCode::UNAUTHORIZED;
 mod tests {
     use super::*;
 
-    /// The board scope still refuses to spend money.
-    ///
-    /// A lost phone must not be able to raise its own ceiling. This is the half
-    /// of the original split that survived; see `may_call` for why the other
-    /// half was given up deliberately.
+    /// A board token still can't spend money: a lost phone must not raise its own ceiling.
     #[test]
     fn a_board_token_cannot_spend_money() {
         for denied in ["save_budget_settings", "reset_budget_window"] {
@@ -91,11 +65,7 @@ mod tests {
         }
     }
 
-    /// ...but it MAY start an agent, which is a deliberate reversal.
-    ///
-    /// Pinned so that reverting the decision has to come here and say so,
-    /// rather than happening as a side effect of someone tightening `may_call`
-    /// and finding nothing that objected.
+    /// ...but it MAY start an agent, deliberately; pinned so reverting has to happen here.
     #[test]
     fn a_board_token_may_start_an_agent() {
         for allowed in [

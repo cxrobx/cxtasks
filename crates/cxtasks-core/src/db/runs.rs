@@ -26,16 +26,8 @@ use crate::intent::BackgroundIntent;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
-/// Terminal + non-terminal run states.
-///
-/// The last three are all "one of OUR guards stopped a run that was working" —
-/// `timeout` (wall clock), `budget_stopped` (the per-run token ceiling) and
-/// `turns_exhausted` (the turn ceiling). They are deliberately not folded into
-/// `failed`: a run we stopped on purpose is not a run that broke, and the two
-/// need different advice on screen. `budget_stopped` sat here for a long time
-/// with **no producer anywhere in Rust** — the per-run spend guard was designed
-/// and never built — which is why a stopped run used to be recorded as `failed`
-/// with nothing naming the guard.
+/// `timeout`, `budget_stopped` and `turns_exhausted` are our guards stopping a working run,
+/// deliberately not `failed`, which needs different advice.
 pub const RUN_STATUSES: [&str; 14] = [
     "requested",
     "running",
@@ -59,42 +51,22 @@ pub const RUN_STATUSES: [&str; 14] = [
 /// that nothing on this machine is able to close.
 pub const FOREGROUND_STATUS: &str = "dispatched";
 
-/// A background run whose process is gone without ever reporting an outcome.
-///
-/// Deliberately **not** `failed`, and not `timeout` either. `failed` claims the
-/// work broke, which we do not know — the usual cause is that the runner itself
-/// died mid-batch (gotcha #4) and the agent may well have finished. `timeout`
-/// claims *our* wall-clock guard fired, which is a specific event that writes
-/// its own row and did not happen here. This is the honest third thing: nobody
-/// is left to say what happened. Same argument as gotcha #31's — a run we
-/// stopped on purpose is not a run that broke — one step further along.
+/// A run whose process vanished without an outcome, usually because the runner died (gotcha #4).
+/// Not `failed` (work may be fine) or `timeout` (our guard didn't fire).
 pub const STATUS_ABANDONED: &str = "abandoned";
 
-/// An interactive session somebody asked for from another device, which the
-/// machine named in `host` has not opened yet ("Open on Mac mini").
-///
-/// The only non-terminal FOREGROUND status. It is not `running`, on purpose:
-/// `running` means a background process this machine is executing (invariant
-/// 20), and every query that reads it (the sweep, the concurrency gate, the
-/// cancel path) filters `mode = 'background'` or `status = 'running'`, so a
-/// request is invisible to all of them. It leaves this state exactly once — to
-/// `dispatched` when the host claims it ([`claim_session`]), or to `failed`
-/// when the host refuses it or nobody claims it in time
-/// ([`expire_session_requests`]).
+/// An interactive session requested from another device, not yet opened by `host`. The only
+/// non-terminal FOREGROUND status, not `running` so sweep, gate and cancel ignore it (invariant
+/// 20).
+/// Leaves once, to `dispatched` ([`claim_session`]) or `failed` ([`expire_session_requests`]).
 pub const STATUS_REQUESTED: &str = "requested";
 
 /// How long a request may wait for its machine. Past this the machine will not
 /// open it, so a tap can never turn into a session hours later.
 pub const SESSION_REQUEST_MINUTES: i64 = 15;
 
-/// How long before a machine OTHER than the target marks a request failed.
-///
-/// Longer than [`SESSION_REQUEST_MINUTES`] by more than a sync interval: the
-/// target may have opened it at minute 14 and not pushed yet, and a stranger's
-/// "failed" stamped later would win at the hub (invariant 32) over a session
-/// that really opened. The target itself never claims past 15 minutes, so
-/// nothing opens late either way; this only decides how long the row reads
-/// "requested" when the target's runner is down.
+/// Longer than [`SESSION_REQUEST_MINUTES`] by over a sync interval, or another machine's "failed"
+/// could beat a session the target really opened (invariant 32).
 pub const SESSION_REQUEST_FOREIGN_MINUTES: i64 = 30;
 
 pub fn is_terminal(status: &str) -> bool {
@@ -119,47 +91,21 @@ pub struct TaskRun {
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
     pub model: Option<String>,
-    /// Which agent produced this run.
-    ///
-    /// Recorded on the **run**, not read back off the task, because a task's
-    /// executor can be switched afterwards — and if history took its answer
-    /// from the task, every past run would retroactively claim to have been
-    /// produced by whichever agent is selected now. Foreground runs are always
-    /// Claude.
+    /// Recorded on the run since a task's executor can change later and rewrite history. Foreground
+    /// runs are always Claude.
     pub executor: BackgroundExecutor,
-    /// What this run was FOR — the work, or an audit of the previous handoff.
-    ///
-    /// Recorded on the run for a sharper reason than `executor`'s: the task's
-    /// own `bg_intent` is **reset** by `runner::finish_run`, so without this
-    /// column there would be no durable record that a review ever happened —
-    /// and `dispatch::history_block` could not label a critique as one, which is
-    /// the single distinction a continuation cannot afford to lose.
+    /// Recorded on the run because `runner::finish_run` resets `bg_intent`;
+    /// `dispatch::history_block` needs it to label critiques.
     pub intent: BackgroundIntent,
-    /// The wall clock, in minutes, this run was actually STARTED with —
-    /// `runner::timeout_for`'s answer at spawn time. `None` for foreground runs
-    /// (they have no wall clock) and for any background row written before v18.
-    ///
-    /// Not a display field: [`sweep_abandoned`] reads it to tell a run that is
-    /// merely long from one whose process is gone. It lives here rather than
-    /// being read back off the task for `executor`'s reason, sharpened — a
-    /// task's override can be edited *while the run is in flight*, and judging
-    /// a running run against a number changed after it started is how the sweep
-    /// reclaims a healthy run.
+    /// The wall clock this run STARTED with (`runner::timeout_for`); None for foreground or
+    /// pre-v18. [`sweep_abandoned`] uses it, not the task's, which can change mid-run and reclaim a
+    /// healthy run.
     pub timeout_minutes: Option<i64>,
-    /// Which machine executed this run.
-    ///
-    /// `None` means the run predates v20 — i.e. predates there being more than
-    /// one machine — so it came from the only host there was. That is a
-    /// meaningful value, not a missing one, and it is why v20 backfills
-    /// nothing: see `schema::create_tables_v20`.
+    /// `None` means pre-v20, from the only machine there was; meaningful, so v20 backfills nothing
+    /// (`schema::create_tables_v20`).
     pub host: Option<String>,
-    /// Last time the executing process said it was still alive.
-    ///
-    /// The sweep's question changes shape with a second host. "Has this run
-    /// exceeded its timeout" is answerable about a local process and
-    /// meaningless about a remote one — a healthy run on another machine is
-    /// indistinguishable from a dead one by age alone. `None` on a foreign row
-    /// therefore means "I cannot tell", and the sweep must leave it be.
+    /// Last liveness beat. Age can't judge a remote run, so `None` on a foreign row means "cannot
+    /// tell": the sweep must leave it.
     pub heartbeat_at: Option<String>,
 }
 
@@ -229,12 +175,8 @@ pub fn start(
         )));
     }
     let id = uuid::Uuid::new_v4().to_string();
-    // The heartbeat is seeded HERE rather than left for the first progress
-    // write. A run whose process dies in its opening seconds — before it has
-    // reported anything — would otherwise sit at NULL forever, and rule 3 of
-    // the sweep (never reclaim a foreign row with no heartbeat) would strand
-    // its slot permanently. Seeding at insert means every v20 row has a clock
-    // from the instant it exists.
+    // Seed the heartbeat at insert, or a run dying early stays NULL and strands its slot (foreign
+    // rows without one are never reclaimed).
     conn.execute(
         "INSERT INTO task_runs (id, task_id, mode, status, scratch_dir, executor, intent,
                                 timeout_minutes, host, heartbeat_at)
@@ -259,15 +201,8 @@ pub struct RunOutcome {
     /// set at [`start`] and a finished run must not be able to rewrite who ran
     /// it — but carried here so the completion notification can name the agent.
     pub executor: BackgroundExecutor,
-    /// Why one of our guards stopped this run, as a clause that slots after
-    /// "Background run" — e.g. `hit its 150-turn ceiling at turn 151 — a
-    /// handoff was salvaged`.
-    ///
-    /// Not persisted, for the same reason `executor` is carried here: the run
-    /// row already holds the full story in `result_text`, and this exists so
-    /// `runner::after_run_patch` can put the *reason* in the task's
-    /// `blocked_reason` instead of the generic "see the latest run for
-    /// details" that sent Chris digging through a session transcript.
+    /// Why a guard stopped the run, as a clause after "Background run". Not persisted; lets
+    /// `runner::after_run_patch` put the reason in `blocked_reason`.
     pub stop_detail: Option<String>,
     pub status: String,
     pub exit_code: Option<i64>,
@@ -330,10 +265,8 @@ pub fn finish(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Result<(
     Ok(())
 }
 
-/// Retract an empty foreground dispatch receipt when its terminal handoff
-/// fails. Foreground rows are terminal at spawn, so `finish` correctly refuses
-/// them. This narrow exception never reopens a run or overwrites a handoff that
-/// already arrived, and cannot rewrite any background outcome.
+/// Retract an empty foreground receipt when its handoff fails. Never reopens, overwrites a handoff,
+/// or touches background outcomes.
 pub fn fail_foreground_dispatch(
     conn: &Connection,
     run_id: &str,
@@ -348,15 +281,9 @@ pub fn fail_foreground_dispatch(
     Ok(())
 }
 
-// ── interactive sessions requested from another device ──────────────────────
-//
-// "Open on Mac mini" from the phone. The phone talks to a server that cannot
-// open anything on the mini, so the request is a ROW: written wherever the verb
-// ran, carried to the mini by sync, claimed by the mini's runner, and its
-// outcome carried back the same way. Every transition below moves `started_at`
-// or `finished_at`, because `task_runs` is swept and compared on the latest of
-// its stamps (`sync::sweep::SWEEP`, invariant 32) — a transition that moved
-// neither would never leave the machine that made it.
+// "Open on Mac mini": the request is a ROW synced to the mini, claimed by its runner. Every
+// transition must move `started_at` or `finished_at`, or it never leaves the machine
+// (`sync::sweep::SWEEP`, invariant 32).
 
 /// The SQL test for "still worth opening": requested within the last
 /// [`SESSION_REQUEST_MINUTES`]. Both operands wrapped (invariant 1).
@@ -364,17 +291,10 @@ fn fresh_request_sql() -> String {
     format!("datetime(started_at) >= datetime('now', '-{SESSION_REQUEST_MINUTES} minutes')")
 }
 
-/// Record a request for an interactive session on `host`.
-///
-/// **Idempotent per task**: a second tap while a fresh request is still waiting
-/// returns that one, so a double tap can't open two sessions. A request too old
-/// to be opened doesn't count, and is left for [`expire_session_requests`].
-/// `target` is where the session opens, kept in `session_id`, which an
-/// interactive request otherwise never uses: NULL is Herdr (the original, and
-/// what a runner that predates the choice does with any request), and
-/// [`SESSION_TARGET_T3`] is a T3 Code thread. Once the thread exists the runner
-/// rewrites it to `t3:<thread id>` ([`record_session_ref`]). A double tap
-/// returns the waiting request whatever target it asked for.
+/// Idempotent per task: a second tap returns the waiting fresh request; stale ones are left to
+/// [`expire_session_requests`].
+/// `target` lives in `session_id`: NULL is Herdr, [`SESSION_TARGET_T3`] a T3 thread, later
+/// rewritten to `t3:<thread id>` ([`record_session_ref`]).
 pub fn request_session(
     conn: &Connection,
     task_id: &str,
@@ -411,13 +331,8 @@ pub fn request_session(
     get(conn, &id)?.ok_or_else(|| AppError::NotFound("run vanished after insert".into()))
 }
 
-/// Record a request made from Ask, under an id the caller derived from the
-/// phone's own ([`crate::ask_thread::run_id_for`]).
-///
-/// Never merged with another waiting request, unlike [`request_session`]: two
-/// replies are two messages, possibly for two threads. Asking again with the
-/// same id returns the run already there, whatever became of it, so a phone that
-/// never heard back can't send a message twice.
+/// Request from Ask, under an id derived from the phone's ([`crate::ask_thread::run_id_for`]).
+/// Never merged; the same id returns the existing run so a message isn't sent twice.
 pub fn request_ask_session(
     conn: &Connection,
     id: &str,
@@ -448,16 +363,9 @@ pub fn pending_session_requests(conn: &Connection, me: &str) -> Result<Vec<TaskR
     Ok(rows)
 }
 
-/// Take a request for `me`, atomically: `requested` → `dispatched`.
-///
-/// One conditional UPDATE, so two ticks on this machine (the LaunchAgent and a
-/// hand-run `--once`) can't both win, and the `host` test means no other
-/// machine can either. It claims only a FRESH request: past
-/// [`SESSION_REQUEST_MINUTES`] the tap is stale and must not open anything.
-///
-/// The row is terminal at `dispatched` from here, exactly like the app's own
-/// dispatch (invariant 20), and `started_at`/`finished_at` become the moment
-/// the session was opened. Returns whether this caller won.
+/// Atomic claim `requested` to `dispatched` by one conditional UPDATE, only for this host and
+/// requests under [`SESSION_REQUEST_MINUTES`]. Terminal from here (invariant 20). Returns whether
+/// this caller won.
 pub fn claim_session(conn: &Connection, run_id: &str, me: &str) -> Result<bool, AppError> {
     let n = conn.execute(
         &format!(
@@ -471,12 +379,8 @@ pub fn claim_session(conn: &Connection, run_id: &str, me: &str) -> Result<bool, 
     Ok(n == 1)
 }
 
-/// What happened when a claimed session was handed to Herdr.
-///
-/// `Ok(scratch)` records where its prompt lives. `Err(reason)` turns the
-/// receipt into `failed` with the helper's own words, and never reopens it:
-/// a failed handoff is not retried, because a dropped reply doesn't prove the
-/// tab didn't open. Both move `finished_at`, so the outcome travels.
+/// `Ok(scratch)` records the prompt location; `Err(reason)` marks `failed` with no retry, since a
+/// dropped reply doesn't prove the tab didn't open. Both move `finished_at`.
 pub fn record_session_launch(
     conn: &Connection,
     run_id: &str,
@@ -501,10 +405,8 @@ pub fn record_session_launch(
 /// The `session_id` of a request for a T3 Code thread, before the thread exists.
 pub const SESSION_TARGET_T3: &str = "t3";
 
-/// The same request, made from the phone's Ask tab: the thread is followed for
-/// the phone (`crate::ask_thread`). A runner that predates it reads the `t3:`
-/// prefix and opens an ordinary thread. A reply goes to a thread that exists,
-/// so its request carries that thread's own reference instead.
+/// From the phone's Ask tab, followed via `crate::ask_thread`; older runners read `t3:` and open an
+/// ordinary thread. Replies carry the existing thread's reference.
 pub const SESSION_TARGET_T3_ASK: &str = "t3:ask";
 
 /// Where a launched session lives, e.g. `t3:<thread id>`, so the run says which
@@ -519,11 +421,8 @@ pub fn record_session_ref(conn: &Connection, run_id: &str, session_ref: &str) ->
     Ok(())
 }
 
-/// Put a T3 thread's answer on the run that asked for it.
-///
-/// Only over nothing, or over the answer this wrote before (`previous`): the
-/// agent's own handoff, written through `complete_task`, is the better record
-/// and always stands. Moves `finished_at` so the answer syncs (invariant 32).
+/// Write the T3 answer only over nothing or its own previous answer; an agent's `complete_task`
+/// handoff stands. Moves `finished_at` so it syncs (invariant 32).
 pub fn record_session_reply(
     conn: &Connection,
     run_id: &str,
@@ -539,15 +438,8 @@ pub fn record_session_reply(
     Ok(())
 }
 
-/// Put back an outcome this machine already recorded, onto a row a pull has
-/// reverted to `requested`.
-///
-/// A pull takes the hub's row unconditionally, so a claim made in the second
-/// between this host's sweep and its pull is overwritten by the hub's older
-/// `requested` (invariant 32's "still open" window). Claiming it again would
-/// open a SECOND session. The runner keeps a local note of every claim it made
-/// and calls this instead; the stamps move to now, so the outcome travels on
-/// the next push. Only a row still at `requested` is touched.
+/// Restore a local claim that a pull reverted to `requested` (invariant 32), which would otherwise
+/// open a SECOND session. Stamps move to now; only `requested` rows are touched.
 pub fn reassert_session(
     conn: &Connection,
     run_id: &str,
@@ -580,12 +472,9 @@ pub fn refuse_session(conn: &Connection, run_id: &str, me: &str, reason: &str) -
     Ok(n == 1)
 }
 
-/// Fail every request nobody opened in time, naming the machine it waited for.
-///
-/// The target gives up on its own requests at [`SESSION_REQUEST_MINUTES`];
-/// any other machine at [`SESSION_REQUEST_FOREIGN_MINUTES`], which is what
-/// tells the phone something when the target's runner is down. Cheap, costs no
-/// tokens, and runs on every tick whatever the switches say.
+/// The target fails its requests at [`SESSION_REQUEST_MINUTES`], others at
+/// [`SESSION_REQUEST_FOREIGN_MINUTES`] so the phone hears when the target's runner is down. Runs
+/// every tick.
 pub fn expire_session_requests(conn: &Connection, me: &str) -> Result<usize, AppError> {
     let n = conn.execute(
         &format!(
@@ -613,15 +502,8 @@ pub fn expire_session_requests(conn: &Connection, me: &str) -> Result<usize, App
     Ok(n)
 }
 
-/// Write text onto a run's `result_text` without reopening the row.
-///
-/// Its one caller is [`record_foreground_handoff`], and only on the branch where
-/// the target row's handoff is empty — so in practice this SETS rather than
-/// appends. It is written as an append anyway because [`finish`] refuses a
-/// finished row (`WHERE … status = 'running'`), and a foreground row is finished
-/// the instant it is recorded (invariant 20). Do not reach for it to stream
-/// partial output into a live run: nothing does that, and appending onto a row
-/// that already holds a handoff garbles both.
+/// Write `result_text` on a finished row (invariant 20); only [`record_foreground_handoff`] uses
+/// it, on empty handoffs. Don't stream into live runs or append onto existing handoffs.
 pub fn append_result(conn: &Connection, run_id: &str, chunk: &str) -> Result<(), AppError> {
     conn.execute(
         "UPDATE task_runs SET result_text = COALESCE(result_text, '') || ?1 WHERE id = ?2",
@@ -630,42 +512,12 @@ pub fn append_result(conn: &Connection, run_id: &str, chunk: &str) -> Result<(),
     Ok(())
 }
 
-/// Put a FOREGROUND session's handoff on a run row — the same split the
-/// background runner performs, through the channel a watched session has.
-///
-/// The background half was already right: `runner::finish_run` writes the full
-/// handoff to `result_text` and a ~200-char summary to the comment log, and
-/// `dispatch::history_block` replays the former in full. A foreground session
-/// had no equivalent, so everything it wrote back — `complete_task`'s `result`,
-/// a `comment_task` handoff — landed as an unbounded comment that
-/// `HISTORY_COMMENT_CHARS` then truncated to 1200 chars mid-sentence. The bound
-/// held; the content rotted.
-///
-/// **Attach iff the newest run is this session's own dispatch row.** A
-/// foreground dispatch writes a row at spawn (`commands::dispatch`) with an
-/// empty handoff, so the common case is a session filling in the row that
-/// recorded it. Everything else CREATES:
-///
-/// * a row that already holds text is never appended to — that garbles the
-///   artifact, breaks `handoff_summary`'s derivation and poisons
-///   `history_block`'s dedup probe;
-/// * a newer BACKGROUND run forces a create, because attaching to an older
-///   foreground row would rank this handoff below the background one in
-///   `list_for_task`'s newest-first order, so the replay would hand the next
-///   agent the stale one and call it current.
-///
-/// No age bound is needed and none is wanted: a session left open all day is
-/// legitimate (it is exactly why foreground runs are exempt from
-/// [`sweep_abandoned`]), so "too old to attach to" is not a fact this layer can
-/// know.
-///
-/// The created row is terminal at [`FOREGROUND_STATUS`] the moment it is
-/// written, byte-parallel to `commands::dispatch` — a foreground row must never
-/// sit at `running`, or it is a claim nothing on this machine can retract
-/// (invariant 20).
-///
-/// `intent` is only consulted on the create path; an attach inherits whatever
-/// the dispatch row recorded, which is what the session was actually framed as.
+/// Put a FOREGROUND session's handoff in `result_text` (like `runner::finish_run`), since comments
+/// get truncated at `HISTORY_COMMENT_CHARS`.
+/// Attach only to this session's own empty dispatch row; otherwise create. Never append to existing
+/// text, and a newer background run forces create so replay order stays right.
+/// No age bound (sessions can stay open all day). Created rows are terminal at
+/// [`FOREGROUND_STATUS`] (invariant 20); `intent` matters only on create.
 pub fn record_foreground_handoff(
     conn: &Connection,
     task_id: &str,
@@ -751,15 +603,8 @@ pub fn list_for_task(conn: &Connection, task_id: &str) -> Result<Vec<TaskRun>, A
     Ok(rows)
 }
 
-/// A run together with the task it belongs to.
-///
-/// Mission Control asks "what is running right now, across everything" — a
-/// question `list_for_task` cannot answer, because it needs a task id you don't
-/// have yet. Fetching every task and then a run list per task is N+1 queries to
-/// render one panel, so the join happens here instead.
-///
-/// The run fields are flattened, so this is a superset of [`TaskRun`] on the
-/// wire and the TypeScript side can extend the existing interface.
+/// A run with its task, joined to avoid N+1 queries in Mission Control; run fields are flattened as
+/// a superset of [`TaskRun`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunWithTask {
     #[serde(flatten)]
@@ -804,23 +649,9 @@ pub fn recent_with_tasks(conn: &Connection, limit: u32) -> Result<Vec<RunWithTas
     Ok(rows)
 }
 
-/// ONE run, joined to its task — the deep link's lookup.
-///
-/// `cxtasks://run/<id>` had no verb that could answer it. `recent_with_tasks`
-/// was the only thing returning runs, so a notification tapped after its run
-/// aged out of that window landed on the Agents list instead of the run, and
-/// the further back you scrolled the worse it got. Widening the recent window
-/// to paper over that would have been the wrong fix twice: it makes a list
-/// query answer a lookup, and it still fails at whatever the new limit is.
-///
-/// **Deliberately NOT filtered to `LIVE` tasks**, unlike [`recent_with_tasks`].
-/// That function answers "what should the board show", where invariant 13 says
-/// work you put away must not be handed back. This one answers "show me THIS
-/// run", asked by someone who tapped a notification about it — and a link that
-/// silently resolves to nothing because the task was trashed in the meantime is
-/// a dead end with nothing on screen to explain it. The join stays INNER, so a
-/// hard-deleted task takes its runs with it, which is the one case where
-/// "not found" is the honest answer.
+/// One run by id for `cxtasks://run/<id>`. Deliberately NOT filtered to `LIVE` (unlike
+/// [`recent_with_tasks`]): a tapped notification must resolve even if the task was trashed. INNER
+/// join, so hard-deleted tasks are not found.
 pub fn get_with_task(conn: &Connection, run_id: &str) -> Result<Option<RunWithTask>, AppError> {
     let sql = with_task_sql("WHERE r.id = ?1");
     let mut stmt = conn.prepare(&sql)?;
@@ -831,24 +662,16 @@ pub fn get_with_task(conn: &Connection, run_id: &str) -> Result<Option<RunWithTa
     }
 }
 
-/// The joined SELECT behind [`RunWithTask`], with the caller's tail appended.
-///
-/// Shared rather than copied per call site, for the reason stated on
-/// [`COLUMNS`]: two hand-maintained column lists in one file drift, and the
-/// failure here is not a compile error but wrong-column *data*. The run columns
-/// are derived from `COLUMNS` so adding one cannot shift anything, and the task
-/// columns carry `AS` aliases so [`row_to_run_with_task`] reads them by name.
+/// Shared joined SELECT: column drift would give wrong data, not compile errors, so run columns
+/// derive from [`COLUMNS`] and task columns use `AS` aliases read by name.
 fn with_task_sql(tail: &str) -> String {
     let prefixed = COLUMNS
         .split(", ")
         .map(|c| format!("r.{c}"))
         .collect::<Vec<_>>()
         .join(", ");
-    // `LIVE`'s bare column names need no `t.` prefix: only `tasks` has
-    // `deleted_at`/`archived_at`, so SQLite resolves them unambiguously — and
-    // interpolating the constant verbatim is what keeps `grep LIVE` a complete
-    // audit of the filter's call sites. `status` IS on both tables, hence the
-    // explicit `r.`/`t.` qualifiers on every use of it.
+    // `LIVE` needs no `t.` prefix (only `tasks` has those columns), and verbatim interpolation
+    // keeps `grep LIVE` complete. `status` is on both tables, so qualify it.
     format!(
         "SELECT {prefixed},
                 t.title   AS task_title,
@@ -874,12 +697,8 @@ fn with_task_sql(tail: &str) -> String {
 fn row_to_run_with_task(row: &Row) -> rusqlite::Result<RunWithTask> {
     Ok(RunWithTask {
         run: row_to_run(row)?,
-        // BY NAME, deliberately. These used to be absolute indexes starting
-        // where `COLUMNS` ends, which meant adding a run column silently
-        // shifted every one of them onto the wrong field — a run's title
-        // reading as its project, with no compile error. The aliases in
-        // `with_task_sql` are what make this safe; keep them and it cannot
-        // drift again.
+        // Read task columns BY NAME: absolute indexes silently shifted when run columns were
+        // added.
         task_title: row.get("task_title")?,
         task_short_id: row.get("task_short_id")?,
         task_project: row.get("task_project")?,
@@ -1100,15 +919,8 @@ pub fn start_interpret(
     }
 }
 
-/// In-flight runs the TRIPWIRE lane started on THIS host — checks and
-/// interpretations together. Both `start_check` and `start_interpret` admit one
-/// at a time, across the pair.
-///
-/// One counter rather than two because the thing being bounded is the lane, not
-/// the kind: two of them burning at once is how the daily sub-cap gets
-/// overshot by a whole ceiling, and it makes no difference to the budget which
-/// one it was. Matches `tripwire_tokens_today`, deliberately — a counter and
-/// the cap it defends must name the same rows.
+/// In-flight checks and interpretations on THIS host, counted together so the lane can't overshoot
+/// the sub-cap; matches `tripwire_tokens_today`.
 pub fn count_running_checks(conn: &Connection) -> Result<i64, AppError> {
     let me = crate::host::host_id();
     let n: i64 = conn.query_row(
@@ -1122,20 +934,9 @@ pub fn count_running_checks(conn: &Connection) -> Result<i64, AppError> {
     Ok(n)
 }
 
-/// Ask a run to stop, in a way that can reach another machine.
-///
-/// # The file stays the interface; the row is the transport
-///
-/// `process.rs` polls a path four times a second and is byte-identical to
-/// before — a file is the right interface for "stop", because it works with the
-/// database locked, with the runner wedged, and from a shell. What a file
-/// cannot do is be seen from another host.
-///
-/// So the request is written to the run row, which is already replicating, and
-/// each host's control thread translates the rows addressed to it into the
-/// local file. The two halves are deliberately not merged: a local stop still
-/// touches the file immediately, so it does not wait on a 3-second loop, and a
-/// remote one arrives at whatever pace sync runs.
+/// The cancel flag file stays the interface (works with a locked db or wedged runner); the run row
+/// carries requests across hosts, and each control thread turns them into local files. Local stops
+/// touch the file immediately.
 pub fn request_cancel(conn: &Connection, run_id: &str) -> Result<bool, AppError> {
     // Only a running run, and only once — re-stamping would move the sync
     // watermark on every click and re-push a row that has not changed.
@@ -1148,11 +949,7 @@ pub fn request_cancel(conn: &Connection, run_id: &str) -> Result<bool, AppError>
     Ok(n == 1)
 }
 
-/// Runs on THIS host that somebody has asked to stop.
-///
-/// Host-scoped, because the file this becomes is local: touching a cancel flag
-/// for a run executing on another machine would do nothing here and clear
-/// nothing there.
+/// This host's requested cancels only, since the flag file is local.
 pub fn pending_cancels(conn: &Connection) -> Result<Vec<String>, AppError> {
     let me = crate::host::host_id();
     let mut stmt = conn.prepare(
@@ -1179,10 +976,7 @@ pub fn finished_elsewhere_since(
     limit: u32,
 ) -> Result<Vec<RunWithTask>, AppError> {
     let me = crate::host::host_id();
-    // `rowid DESC` as the tiebreaker for the same reason `recent_with_tasks`
-    // needs one: `finished_at` is second-resolution, so several runs can share
-    // a stamp and "newest first" would otherwise be whatever order SQLite felt
-    // like.
+    // `rowid DESC` breaks ties among second-resolution `finished_at` stamps.
     let sql = with_task_sql(
         "WHERE r.mode = 'background'
             AND r.finished_at IS NOT NULL
@@ -1198,11 +992,7 @@ pub fn finished_elsewhere_since(
     Ok(rows)
 }
 
-/// Record the checkpoint a run was taken against.
-///
-/// Written after the run row rather than into it, because the ref name is
-/// derived from the run id — see [`claim_and_start`] for why that ordering is
-/// the fix and not an inconvenience.
+/// Written after the row because the ref name derives from the run id (see [`claim_and_start`]).
 pub fn set_checkpoint(conn: &Connection, run_id: &str, ref_name: &str) -> Result<(), AppError> {
     conn.execute(
         "UPDATE task_runs SET scratch_dir = ?2 WHERE id = ?1",
@@ -1212,20 +1002,8 @@ pub fn set_checkpoint(conn: &Connection, run_id: &str, ref_name: &str) -> Result
 }
 
 pub fn count_running_background(conn: &Connection) -> Result<i64, AppError> {
-    // THIS host's runs, not every host's.
-    //
-    // This feeds `runner::gate`, whose question is "do I have a free slot",
-    // and a slot is a local process. Counting rows globally answers a
-    // different question and answers it destructively: with `max_concurrent`
-    // at 2, two runs on the MacBook would put every other host permanently at
-    // its limit, so a second machine would sit there draining nothing and
-    // showing no reason why.
-    //
-    // `host IS NULL` counts as mine for the same reason it does in
-    // `sweep_abandoned`: a row with no host predates there being more than one,
-    // so it came from the only machine there was. Dropping that clause would
-    // silently stop counting every legacy in-flight run and let the gate
-    // over-admit.
+    // Count THIS host's runs only: a slot is a local process, and global counts would starve other
+    // hosts. `host IS NULL` (legacy) counts as mine, or the gate over-admits.
     let me = crate::host::host_id();
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM task_runs
@@ -1292,12 +1070,8 @@ pub fn ensure_local(run: &TaskRun) -> Result<(), AppError> {
     }
 }
 
-/// Every host's in-flight background runs, for display rather than gating.
-///
-/// Mission Control asks "what is happening everywhere", which is the opposite
-/// of what the gate asks. Kept as a separate function rather than a flag on the
-/// one above, because the two are easy to confuse and confusing them in the
-/// gate's direction is what locks a host out permanently.
+/// All hosts' running background runs, for display only; never use in the gate or a host is locked
+/// out.
 pub fn count_running_background_all_hosts(conn: &Connection) -> Result<i64, AppError> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM task_runs WHERE status = 'running' AND mode = 'background'",
@@ -1307,27 +1081,8 @@ pub fn count_running_background_all_hosts(conn: &Connection) -> Result<i64, AppE
     Ok(n)
 }
 
-/// Close out foreground runs left `running` by a build that never closed them.
-///
-/// **An ongoing heal, not a one-shot migration**, and it needs no schema
-/// version at all — the statuses are text in an existing column. The test
-/// CLAUDE.md applies to that choice is whether the value being repaired is one
-/// somebody could legitimately have *chosen*: a blank `repo_path` is a choice,
-/// so v13's backfill is one-shot; a legacy status is not, so
-/// `heal_legacy_statuses` runs forever. This is the second kind. Under the
-/// current model a foreground run is terminal the instant it is recorded, so a
-/// foreground row sitting at `running` is not a state anyone can be in — it is
-/// only ever the fossil of a build where nothing called [`finish`].
-///
-/// Running forever also settles the binary-skew question rather than arguing
-/// it: only the app writes foreground runs, so in principle one ship cycle
-/// would be enough, but a heal that is always right costs one UPDATE at startup
-/// and removes the need to be sure.
-///
-/// `finished_at` is set to `started_at`, not to now. The dispatch is what
-/// happened, and it happened then; stamping the current time would date a
-/// two-day-old session to this launch and put it at the top of every
-/// newest-first list.
+/// Ongoing heal: a foreground row at `running` is only a fossil of a build that never called
+/// [`finish`]. `finished_at` = `started_at` so old sessions don't sort as new.
 pub fn heal_foreground_runs(conn: &Connection) -> Result<usize, AppError> {
     let n = conn.execute(
         "UPDATE task_runs
@@ -1341,30 +1096,14 @@ pub fn heal_foreground_runs(conn: &Connection) -> Result<usize, AppError> {
     Ok(n)
 }
 
-/// How long past `timeout_minutes` a background run may sit before it is
-/// treated as gone.
-///
-/// Generous on purpose. The cost of sweeping too early is killing the record of
-/// a live run and freeing a slot that is still occupied — over-subscribing the
-/// machine. The cost of sweeping late is a slot that stays busy a little
-/// longer. Those are not symmetric, so the margin is wide.
+/// Wide margin: sweeping early kills a live run's record and over-subscribes; late only delays a
+/// slot.
 pub const ABANDON_GRACE_MINUTES: i64 = 15;
 
-/// How long a run may go without a heartbeat before it counts as dead.
-///
-/// The writer refreshes every 30s, so this is ten missed beats. Generous on
-/// purpose, and the asymmetry is the whole point: reclaiming a slot late costs
-/// one delayed run, while reclaiming it early destroys the record of a run that
-/// is still working. Same argument as [`ABANDON_GRACE_MINUTES`], applied to
-/// liveness instead of age.
+/// Writer beats every 30s, so ten missed; reclaiming early destroys a live run's record.
 pub const HEARTBEAT_STALE_MINUTES: i64 = 5;
 
-/// "Still here." Written by the progress writer every 30s.
-///
-/// Deliberately touches nothing but the clock: a heartbeat must be safe to
-/// write against a run whose outcome another process may be recording at the
-/// same moment. The `status = 'running'` guard is what stops it resurrecting
-/// the clock on a run that has just finished.
+/// Heartbeat touches only the clock; the `status = 'running'` guard stops reviving finished runs.
 pub fn heartbeat(conn: &Connection, run_id: &str) -> Result<(), AppError> {
     conn.execute(
         "UPDATE task_runs SET heartbeat_at = datetime('now')
@@ -1374,64 +1113,18 @@ pub fn heartbeat(conn: &Connection, run_id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Reclaim background runs whose process cannot still exist.
-///
-/// **The soundness argument is the wall clock, and it is the only reason an
-/// age-based rule is legitimate here.** `runner::process` hard-kills a run at
-/// `timeout_minutes` and writes `timeout`, so a background run still marked
-/// `running` well past that bound is not a long run — it is a row whose writer
-/// is gone. That holds no matter which of the three binaries calls this, which
-/// is what makes it safe to run from `initialize` while the runner is mid-batch
-/// in another process.
-///
-/// Consequently `timeout_minutes` MUST be read from settings at call time and
-/// never hardcoded: raising the timeout to 120 with a constant baked in here
-/// would start sweeping healthy runs at 35 minutes, which is the exact failure
-/// this guard exists to prevent, inverted.
-///
-/// Foreground runs are untouched — they are terminal at spawn now
-/// ([`FOREGROUND_STATUS`]) and have no wall clock to reason from anyway. A
-/// pre-existing one is the migration's problem, not this function's.
-///
-/// Returns how many were reclaimed.
+/// Reclaim runs whose process can't exist: `runner::process` hard-kills at the timeout, so running
+/// well past it means the writer is gone, safe from any binary.
+/// Read `timeout_minutes` at call time, never hardcode. Foreground runs are untouched. Returns the
+/// count.
 pub fn sweep_abandoned(conn: &Connection) -> Result<usize, AppError> {
     let global = crate::db::meta::budget_settings(conn).timeout_minutes;
-    // PER ROW, not one cutoff for the batch. Since v18 a task can carry its own
-    // wall clock, so "how long could this run legitimately still be going?" is
-    // a property of the run, not of the settings — a 60-minute run judged
-    // against a 20-minute global is reclaimed at 35 minutes while its process
-    // is still working, which frees a slot that is genuinely occupied and
-    // destroys the record of a live run. That is this guard's own failure mode,
-    // inverted, and it is exactly what the doc comment above warns about for a
-    // hardcoded constant.
-    //
-    // `COALESCE(timeout_minutes, ?)` is what makes it safe against rows written
-    // before v18 and by any leftover pre-v18 binary: NULL there means "started
-    // under the global clock", which was the only possibility at the time.
-    //
-    // Both operands wrapped in `datetime()` per invariant 1 — `started_at` is
-    // SQLite's space-separated UTC form and would compare byte-wise against a
-    // computed instant otherwise. The modifier is built by SQL string
-    // concatenation rather than interpolated, so it follows each row's own
-    // value; note `||` on a NULL yields NULL and a NULL modifier makes
-    // `datetime()` NULL, which matches NOTHING — hence the COALESCE is not
-    // optional politeness, it is the difference between sweeping and silently
-    // never sweeping again.
-    // THREE rules, and the third is an omission that has to be written down or
-    // it reads as a missing case.
-    //
-    //   1. Mine, or legacy (host IS NULL — pre-v20, so from the only machine
-    //      there was), judged past its own clock. Today's rule verbatim.
-    //   2. Any row whose heartbeat has gone stale. Liveness, not age — a
-    //      healthy 60-minute run on another host is indistinguishable from a
-    //      dead one if you only look at `started_at`.
-    //   3. A FOREIGN row with no heartbeat is never swept, which is what the
-    //      `heartbeat_at IS NOT NULL` in branch 2 buys. Such a row is either
-    //      pre-v20 or from a host that died before its first beat, and this
-    //      process cannot tell which. Cost of leaving it: one stranded slot on
-    //      a host that may be gone, visible in Mission Control and recoverable
-    //      by hand. Cost of sweeping it: destroying a live run on a machine
-    //      this one cannot see. That asymmetry decides it.
+    // Per-row cutoff: `COALESCE(timeout_minutes, ?)` handles pre-v18 NULLs, and is essential
+    // because a NULL modifier matches nothing and silently stops sweeping. Wrap both sides in
+    // `datetime()` (invariant 1).
+    // Sweep mine or legacy (host NULL) past its own clock, and any row with a stale heartbeat.
+    // A FOREIGN row with no heartbeat is never swept: this process can't tell if it is dead, and
+    // sweeping could destroy a live run.
     let me = crate::host::host_id();
     // Rule 2's clock is not the same for every row, and that is the fix for
     // the 2026-11-08 incident (T641-T649).
@@ -1549,23 +1242,9 @@ fn abandonment_diagnostics_distinguish_wall_clock_and_heartbeat() {
     assert!(beat.contains("heartbeat") && beat.contains("361s") && !beat.contains("timeout"));
 }
 
-/// Background runs started inside the current budget window — the daily cap's
-/// counter.
-///
-/// `started_at` is written by `datetime('now')` (UTC, space-separated), so it
-/// is compared with the same `datetime()`-both-sides rule as everything else.
-/// The window is local midnight or a manual reset, whichever is later.
-///
-/// **The boundary arrives as a bound parameter, not as interpolated SQL.** It
-/// used to be `datetime(date('now','localtime'), 'utc')`, which asks the C
-/// library, which asks `TZ` — so a UTC container and the Mac enforce one shared
-/// daily cap against two different days, silently. Resolving it once in Rust
-/// ([`crate::db::meta::window_start_utc`]) and binding the same string into all
-/// three counters is what makes them agree with each other AND across hosts.
-///
-/// Tool-less readings (`interpret`) are left out: every trip now gets a brief,
-/// and a day of ten trips must not use up half the runs meant for work. Their
-/// tokens still count in both token caps.
+/// Background runs in the current budget window (local midnight or later reset). Bind the boundary
+/// from [`crate::db::meta::window_start_utc`]; SQL `localtime` differs across hosts.
+/// `interpret` readings are excluded from run counts but still count in token caps.
 pub fn count_background_runs_today(conn: &Connection) -> Result<i64, AppError> {
     let (window, _) = crate::db::meta::window_start_utc(conn)?;
     let n: i64 = conn.query_row(
@@ -1595,16 +1274,8 @@ pub fn total_tokens_today(conn: &Connection) -> Result<i64, AppError> {
     Ok(n)
 }
 
-/// The slice of [`total_tokens_today`] the tripwire lane spent — agent checks
-/// and interpretations, `intent IN ('check','interpret')`. A BREAKDOWN of the
-/// total, never a second budget: every row it sums is also summed by the daily
-/// counter, so the lane can never spend past the day even when this sub-cap is
-/// switched off.
-///
-/// Both intents, because the sub-cap answers "how much did arming tripwires
-/// cost me today" and an interpretation is something a tripwire chose to spend.
-/// Leaving it out would make a board full of `on_trip = interpret` tasks
-/// invisible to the one number watching them.
+/// Tokens spent by `check` and `interpret`, a breakdown of [`total_tokens_today`], not a second
+/// budget. Includes interpretations so `on_trip = interpret` tasks aren't invisible.
 pub fn tripwire_tokens_today(conn: &Connection) -> Result<i64, AppError> {
     let (window, _) = crate::db::meta::window_start_utc(conn)?;
     let n: i64 = conn.query_row(
@@ -1636,22 +1307,7 @@ pub fn output_tokens_today(conn: &Connection) -> Result<i64, AppError> {
 
 /// Runs left `running` by a crashed or killed runner. Called at runner startup
 /// so the concurrency gate isn't permanently occupied by ghosts.
-// `reap_stale_running` used to live here, doing the same job as
-// [`sweep_abandoned`] with three differences, each of which was the reason to
-// merge them rather than keep both:
-//
-//   * it recorded `failed`, asserting the work broke when the usual cause is
-//     that the RUNNER died and the agent was fine (see [`STATUS_ABANDONED`]);
-//   * it took the cutoff as a PARAMETER, so the policy lived at the call site
-//     as `timeout_minutes * 2` — a second place to get it right, and one that
-//     scales badly at both ends (2 minutes for a 1-minute timeout, 4 hours for
-//     a 2-hour one);
-//   * it ran ONLY at runner startup, which recovers a runner that died — the
-//     process exits, launchd restarts it, the reap fires — but not one that is
-//     still alive having lost track of a run.
-//
-// Two functions with the same job in the same file is how the constant that
-// matters gets fixed in one of them. There is one now.
+// `reap_stale_running` was merged into [`sweep_abandoned`]; there is one reaper.
 
 #[cfg(test)]
 mod tests {
@@ -1743,14 +1399,8 @@ mod tests {
         assert_eq!(got, expected, "newest first, even on a second-resolution tie");
     }
 
-    /// The bug `get_with_task` exists to fix, stated as the difference between
-    /// the two functions.
-    ///
-    /// `recent_with_tasks` is a WINDOW. A notification tapped after its run has
-    /// aged out of that window used to land on the Agents list with no way to
-    /// reach the run it named. The assertion that matters is the first one —
-    /// without it this test passes against a `get_run` implemented by scanning
-    /// `recent_runs`, which is the workaround this replaces.
+    /// `recent_with_tasks` is a window; the first assertion (run absent from it) stops a scan-based
+    /// `get_run` passing.
     #[test]
     fn a_run_outside_the_recent_window_is_still_reachable_by_id() {
         let conn = test_conn();
@@ -1913,15 +1563,8 @@ mod tests {
         assert_eq!(list_for_task(&conn, &t).unwrap().len(), 1, "no second row");
     }
 
-    /// A session started outside the app — `claude` in a terminal with the MCP
-    /// registered — has no dispatch row to fill in, so one is created. It must
-    /// be terminal at `dispatched` (invariant 20): a foreground row left at
-    /// `running` holds a concurrency slot the gate counts and nothing can ever
-    /// close.
-    ///
-    /// Asserts the GATE inputs, not merely the row, for the reason
-    /// `a_stranded_run_stops_holding_its_concurrency_slot` does: the row's
-    /// status is the mechanism, the wedged runner is the bug.
+    /// A session started outside the app gets a created row, terminal at `dispatched` (invariant
+    /// 20), or it holds a slot forever. Asserts the GATE inputs.
     #[test]
     fn a_session_with_no_dispatch_row_gets_a_run_terminal_at_dispatched() {
         let conn = test_conn();
@@ -1944,10 +1587,8 @@ mod tests {
         assert_eq!(sweep_abandoned(&conn).unwrap(), 0, "and nothing must have to reclaim it");
     }
 
-    /// Never append onto a row that already holds a handoff. Two handoffs
-    /// concatenated into one `result_text` garble the artifact, break
-    /// `runner::handoff_summary`'s opening-line derivation, and poison
-    /// `dispatch::history_block`'s dedup probe — all silently.
+    /// Never append to a row holding a handoff: it garbles the text and breaks
+    /// `runner::handoff_summary` and `history_block`'s dedup.
     #[test]
     fn a_second_handoff_gets_its_own_row_rather_than_garbling_the_first() {
         let conn = test_conn();
@@ -1968,11 +1609,8 @@ mod tests {
         assert_eq!(list_for_task(&conn, &t).unwrap().len(), 2);
     }
 
-    /// A background run finished after the foreground dispatch means the
-    /// foreground row is no longer newest. Attaching to it anyway would rank
-    /// this handoff BELOW the background one in `list_for_task`'s newest-first
-    /// order, so `history_block` would replay the stale background handoff and
-    /// present it as the most recent thing that happened.
+    /// After a newer background run, attaching to the older foreground row would make
+    /// `history_block` replay the stale handoff as latest.
     #[test]
     fn a_handoff_never_attaches_to_a_background_run() {
         let conn = test_conn();
@@ -2060,14 +1698,8 @@ mod tests {
         assert_eq!(output_tokens_today(&conn).unwrap(), 550);
     }
 
-    /// The manual reset zeroes what the caps read **without** rewriting what
-    /// anything cost — the run row keeps its tokens, and only the window moves.
-    ///
-    /// All three counters are asserted together because they are three separate
-    /// SQL statements sharing one interpolated boundary; the failure this
-    /// guards against is one of them keeping its own copy of the WHERE clause,
-    /// which would leave the token cap forgiven and the run cap still tripped
-    /// (or the reverse) with nothing on screen to explain the disagreement.
+    /// Reset moves the window without rewriting costs. All three counters are asserted so none
+    /// keeps its own WHERE clause.
     #[test]
     fn a_manual_reset_zeroes_the_counters_without_touching_the_runs() {
         let conn = test_conn();
@@ -2086,17 +1718,8 @@ mod tests {
             },
         )
         .unwrap();
-        // Backdated because both stamps are second-resolution: a run started in
-        // the same second as the reset is still inside the window (`>=`), which
-        // is correct for midnight and irrelevant in practice — you reset after
-        // a run has spent the budget, not during the second it starts.
-        //
-        // ...but never backdated PAST local midnight, which is what made this
-        // test fail for the first five minutes of every day. The window starts
-        // at local midnight, so "five minutes ago" is outside today's budget
-        // when the clock has just rolled over, and the run stopped counting
-        // through no fault of the code under test. `MAX` of the two keeps it
-        // both recent and inside the window on every run of the clock.
+        // Backdate (stamps are second-resolution) but never past local midnight, or the test fails
+        // just after midnight.
         conn.execute(
             "UPDATE task_runs
                 SET started_at = MAX(
@@ -2123,12 +1746,7 @@ mod tests {
     }
 
     #[test]
-    // `reap_stale_running_clears_ghost_runs` and `reap_leaves_fresh_runs_alone`
-    // were here. Both are subsumed by the sweep tests further down —
-    // `a_stranded_run_stops_holding_its_concurrency_slot` asserts the same
-    // clearing AND the slot coming back, which is the part that was missing
-    // and the reason any of this matters; `a_live_run_is_never_swept` covers
-    // the sparing case at three ages instead of one.
+    // The old reap tests are subsumed by the sweep tests below.
     #[test]
     fn recent_with_tasks_puts_running_first_and_carries_the_task() {
         let conn = test_conn();
@@ -2159,14 +1777,8 @@ mod tests {
         assert_eq!(rows[0].task_status, "todo");
     }
 
-    /// Every joined column, checked in one call — the guard on the alias.
-    ///
-    /// These used to be read by absolute index starting where `COLUMNS` ends,
-    /// so adding a run column shifted all of them onto the wrong field with no
-    /// compile error. The two nullable ones are why this test exists: a shift
-    /// onto `task_short_id` or `task_project` comes back `None`, which is a
-    /// perfectly plausible value, so the older tests asserting only
-    /// `task_title` and `task_status` would have stayed green through it.
+    /// Check every joined column: index shifts came back as plausible `None`s on `task_short_id` or
+    /// `task_project`.
     #[test]
     fn recent_with_tasks_carries_every_joined_column_not_just_the_loud_ones() {
         let conn = test_conn();
@@ -2394,11 +2006,7 @@ mod tests {
         );
     }
 
-    /// The other half, and the one that would do real damage if it were wrong:
-    /// a LIVE run must survive. The sweep can be called from any of the three
-    /// binaries — including from `initialize` while the runner is mid-batch in
-    /// another process — so being wrong here means recording a live run as dead
-    /// and over-subscribing the machine.
+    /// A LIVE run must survive: the sweep can run from any binary, even mid-batch elsewhere.
     // the sweep with more than one host
 
     /// Pretend a run belongs to another machine, with a heartbeat `beats_ago`
@@ -2418,17 +2026,8 @@ mod tests {
         .unwrap();
     }
 
-    /// The pair, in ONE call — which is the only version of this test that
-    /// means anything.
-    ///
-    /// "The live one survived" passes just as well against a sweep that
-    /// reclaims nothing at all, and "the stale one was reclaimed" passes
-    /// against a sweep that reclaims everything. Only asserting both outcomes
-    /// from a single call pins the actual behaviour: it discriminates.
-    ///
-    /// Both runs are old enough that the OLD age-only rule would have taken
-    /// them both, so this also proves the age rule no longer reaches another
-    /// host's rows.
+    /// Assert both outcomes in one call, or a sweep reclaiming nothing or everything passes. Both
+    /// are old enough for the age rule, proving it no longer reaches foreign rows.
     #[test]
     fn a_live_run_on_another_host_is_never_swept_and_a_stale_one_is_reclaimed() {
         let conn = test_conn();
@@ -2462,14 +2061,8 @@ mod tests {
         );
     }
 
-    /// **A replica judges a foreign heartbeat against its last pull, not the
-    /// wall clock** — the 2026-11-08 incident, as the pair in one call.
-    ///
-    /// The replica last pulled six minutes ago. A foreign run that beat seven
-    /// minutes ago was beating a minute before that pull, so this host knows
-    /// nothing that says it died: spared. One that beat twelve minutes ago was
-    /// already silent for six at the pull: swept. And my own row is still
-    /// judged against now, because its heartbeat is written here.
+    /// A replica judges a foreign heartbeat against its last pull, not the wall clock; its own rows
+    /// against now.
     #[test]
     fn a_replica_judges_a_foreign_heartbeat_by_its_last_pull() {
         let conn = test_conn();
@@ -2519,12 +2112,7 @@ mod tests {
         assert_eq!(get(&conn, &run.id).unwrap().unwrap().status, STATUS_ABANDONED);
     }
 
-    /// The gate counts MY slots, not the world's.
-    ///
-    /// Without the host filter, two runs on one machine would put every other
-    /// host permanently at a `max_concurrent` of 2 — draining nothing, showing
-    /// no reason. The all-hosts count is kept separately because Mission
-    /// Control genuinely wants the other number.
+    /// The gate counts only MY slots, or other hosts get stuck at `max_concurrent`.
     #[test]
     fn the_concurrency_gate_counts_only_this_hosts_runs() {
         let conn = test_conn();
@@ -2542,13 +2130,8 @@ mod tests {
         let _ = mine;
     }
 
-    /// A destructive command must refuse a run it cannot reason about.
-    ///
-    /// `restore_checkpoint` resets a working tree. Pointed at a foreign run it
-    /// would reset THIS machine's tree using a ref that was never here — and
-    /// the pre-guard failure mode was a misleading "checkpoint no longer
-    /// exists", which sends you hunting for a bug instead of telling you the
-    /// run happened elsewhere.
+    /// Refuse foreign runs: `restore_checkpoint` would reset THIS machine's tree with a ref that
+    /// was never here.
     #[test]
     fn a_foreign_run_is_refused_by_the_checkpoint_guard_and_the_message_names_the_host() {
         let conn = test_conn();
@@ -2571,13 +2154,8 @@ mod tests {
         assert!(ensure_local(&legacy).is_ok());
     }
 
-    /// Rule 3, which is an OMISSION and therefore easy to delete by accident.
-    ///
-    /// A foreign row with no heartbeat is unreadable: it is either pre-v20 or
-    /// from a host that died before its first beat, and this process cannot
-    /// tell which. Leaving it costs one stranded slot on a machine that may be
-    /// gone. Sweeping it costs a live run on a machine we cannot see. The
-    /// asymmetry is the whole argument, and this test is what keeps it.
+    /// A foreign row with no heartbeat is never swept (pre-v20 or died early, can't tell); this
+    /// test keeps that omission.
     #[test]
     fn a_foreign_run_with_no_heartbeat_is_left_for_its_own_host() {
         let conn = test_conn();
@@ -2592,12 +2170,7 @@ mod tests {
         assert_eq!(get(&conn, &run.id).unwrap().unwrap().status, "running");
     }
 
-    /// My own rows keep behaving exactly as they did before v20.
-    ///
-    /// The regression this guards is subtle: the new host predicate could have
-    /// been written so that only rows with `host = me` match, which would
-    /// silently stop sweeping every legacy row ever written — they all have
-    /// `host IS NULL`, and nothing would ever reclaim their slots again.
+    /// Legacy rows (`host IS NULL`) must still be swept, or their slots are never reclaimed.
     #[test]
     fn a_legacy_row_with_no_host_is_still_swept_by_age() {
         let conn = test_conn();
@@ -2653,19 +2226,8 @@ mod tests {
         assert_eq!(get(&conn, &fresh.id).unwrap().unwrap().status, "running");
     }
 
-    /// **The v18 half of the same rule, and the one a per-task clock breaks.**
-    ///
-    /// Once a task can carry its own wall clock, one cutoff for the whole batch
-    /// is wrong in the dangerous direction: a 60-minute run judged against the
-    /// 20-minute global is reclaimed at 35 minutes while its process is still
-    /// working, which frees a slot that is genuinely occupied and destroys the
-    /// record of a live run.
-    ///
-    /// Asserted as a PAIR in one sweep, deliberately. "The long run survived"
-    /// alone also passes when the sweep is silently broken and reclaims
-    /// nothing — which is exactly what a NULL date modifier produces — so the
-    /// default-clock run beside it has to be swept in the same call for the
-    /// assertion to mean anything.
+    /// Per-task clocks: a single cutoff would reclaim a live 60-minute run. Both sweep outcomes are
+    /// asserted together, since a NULL modifier would silently reclaim nothing.
     #[test]
     fn a_run_is_judged_against_its_own_clock_not_the_global_one() {
         let conn = test_conn();
@@ -2711,12 +2273,8 @@ mod tests {
         assert_eq!(sweep_abandoned(&conn).unwrap(), 1);
     }
 
-    /// A row written before v18 — or by any leftover pre-v18 binary — has a
-    /// NULL `timeout_minutes`, which means "started under the global clock"
-    /// because that was the only possibility then. The `COALESCE` is what makes
-    /// that true; without it the date modifier is NULL, `datetime()` returns
-    /// NULL, and the comparison matches NOTHING — so the sweep silently stops
-    /// working and stranded runs wedge the gate shut again.
+    /// NULL `timeout_minutes` (pre-v18) means the global clock; without `COALESCE` the sweep
+    /// matches nothing.
     #[test]
     fn a_pre_v18_row_with_no_recorded_clock_falls_back_to_the_global() {
         let conn = test_conn();
@@ -2743,10 +2301,7 @@ mod tests {
         assert_eq!(sweep_abandoned(&conn).unwrap(), 1, "swept on the global clock");
     }
 
-    /// The cutoff must be READ from settings, never baked in. Raising the
-    /// timeout to 120 against a hardcoded 20 would start sweeping healthy runs
-    /// half an hour in — the exact failure the guard exists to prevent,
-    /// inverted, and silent.
+    /// The cutoff must be READ from settings; a hardcoded one would silently sweep healthy runs.
     #[test]
     fn the_cutoff_follows_the_configured_timeout() {
         let conn = test_conn();
@@ -2765,11 +2320,8 @@ mod tests {
         assert_eq!(sweep_abandoned(&conn).unwrap(), 1, "a 20m timeout does not");
     }
 
-    /// `abandoned` is its own status. Folding it into `failed` claims the work
-    /// broke — which we do not know, and usually did not: the common cause is
-    /// the RUNNER dying (gotcha #4) while the agent was fine. Folding it into
-    /// `timeout` claims our wall-clock guard fired, which is an event that
-    /// writes its own row and did not happen.
+    /// `abandoned` is distinct: not `failed` (the runner usually died, gotcha #4) and not `timeout`
+    /// (our guard didn't fire).
     #[test]
     fn an_abandoned_run_is_neither_failed_nor_timed_out() {
         let conn = test_conn();
@@ -2953,10 +2505,8 @@ mod tests {
         assert_eq!(count_running_background(&conn).unwrap(), 1);
     }
 
-    /// **The bug the reordering fixes.** The checkpoint ref is named for the
-    /// RUN. Keyed on the task, two runs of one task write the same ref name, so
-    /// the second silently overwrites the first's snapshot and a restore
-    /// afterwards restores the wrong tree.
+    /// The checkpoint ref is named for the RUN; keyed on the task, a second run overwrites the
+    /// first's snapshot and restore gets the wrong tree.
     #[test]
     fn two_runs_of_one_task_get_different_checkpoint_refs() {
         let mut conn = crate::db::schema::test_conn();

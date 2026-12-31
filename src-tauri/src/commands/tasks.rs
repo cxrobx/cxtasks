@@ -1,19 +1,6 @@
-//! Tauri IPC commands for the task board.
-//!
-//! **Every command here is a wrapper.** The work happens in
-//! `cxtasks_core::api::dispatch`, the one verb table, and these functions exist
-//! only to be the IPC boundary: they give the frontend the names and types it
-//! already invokes, and they satisfy the capability ACL, which is keyed on
-//! command names.
-//!
-//! Routing the UI through the same table the sync server will use is what makes
-//! drift impossible rather than merely discouraged. Before this, a command body
-//! and a server handler would have been two implementations of "complete a
-//! task", and the second one forgets that completion materializes the next
-//! recurrence instance.
-//!
-//! The lock scope stays small (cxmail gotcha #11) — take the guard, dispatch,
-//! drop it. Nothing holds the mutex across an `await`.
+//!  *Every command here is a wrapper** over `cxtasks_core::api::dispatch`, shared with the server
+//! *so they can't drift; command names feed the capability ACL.
+//! Never hold the mutex across an `await` (cxmail gotcha #11).
 
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -36,11 +23,7 @@ pub struct RepoSuggestion {
     pub path: String,
 }
 
-/// Take the lock, run one verb, decode the answer.
-///
-/// The extra JSON hop is deliberate and cheap. Tauri already serializes across
-/// the IPC boundary, so this adds one encode/decode of a result that was about
-/// to be encoded anyway — and it buys a single implementation of every verb.
+/// Lock, run one verb, decode. The extra JSON hop buys a single implementation of every verb.
 fn call<T: DeserializeOwned>(
     state: &State<'_, AppState>,
     cmd: &str,
@@ -522,10 +505,10 @@ pub async fn list_tripwire_runtime(
     call(&state, "list_tripwire_runtime", json!({}))
 }
 
-/// The runnable scripts in THIS machine's tripwires directory — what the
-/// picker offers. `HOST_LOCAL`, like `suggest_repos`, and implemented here
-/// rather than in the verb table for the same reason: it reads local disk,
-/// and a server answering it would describe the wrong machine.
+/// The runnable scripts in THIS machine's tripwires directory. `HOST_LOCAL` and implemented here
+/// rather
+/// than in the verb table: it reads local disk, and a server answering it would describe the wrong
+/// machine.
 #[tauri::command]
 pub async fn tripwire_scripts() -> Result<Vec<String>, AppError>{
     Ok(cxtasks_core::tripwire::list_scripts_in(&cxtasks_core::paths::tripwires_dir()))

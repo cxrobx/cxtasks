@@ -35,14 +35,9 @@ import {
 } from "@/types/task";
 
 /**
- * The agent dashboard — a lens on the same data the list shows, arranged around
- * the question the list can't answer at a glance: *what is running right now,
- * and what is it costing me?*
- *
- * Everything here is real. The panel deliberately renders nothing rather than a
- * plausible zero when a number isn't known, because the whole point of a spend
- * dashboard is that you can trust it (see `BudgetPanel`'s note on permanent
- * zeros becoming noise).
+ * Agent dashboard: what is running and what it costs. It renders nothing rather than a plausible
+ * zero
+ * for an unknown number (see `BudgetPanel`).
  */
 export function MissionControl() {
   const tasks = useTaskStore((s) => s.tasks);
@@ -63,20 +58,14 @@ export function MissionControl() {
   const load = useCallback(() => {
     loadRuns();
     api.budget.status().then(setBudget).catch(() => {});
-    // Queued work is fetched GLOBALLY, not read off the store's `tasks`.
-    // Everything above "Your queue" answers "what are my agents doing", which
-    // has nothing to do with which view the sidebar happens to have selected —
-    // and mixing the two scopes put an "In review: 0" tile directly above a
-    // needs-review card, which is the kind of contradiction that costs a
-    // dashboard its credibility outright.
+    // Queued work is fetched GLOBALLY, not from the store's view-scoped `tasks`, or tiles
+    // contradict the cards below.
     api.tasks
       .list({ status: "queued", limit: 100 })
       .then(setQueued)
       .catch(() => {});
-    // Fetched here rather than read from the store's cached `counts` so that
-    // all four tiles share ONE refresh cadence. Sourcing a single tile from the
-    // store left it stale next to neighbours polling every 10s — which showed
-    // up on screen as "In review: 0" sitting above an in-review card.
+    // Fetched here rather than from the cached `counts` so all four tiles share one refresh
+    // cadence.
     api.tasks
       .list({ status: "in_review", limit: 200 })
       .then((rows) => setNeedsReview(rows.length))
@@ -309,10 +298,8 @@ function RunCard({
     (run.output_tokens ?? 0);
 
   return (
-    // The card IS a button, so Stop cannot live inside it — nesting a button in
-    // a button is invalid markup and React warns. It sits as a sibling in a
-    // positioned wrapper instead, which also keeps a click on Stop from
-    // selecting the card on its way through.
+    // The card is a button, so Stop is a sibling: nested buttons are invalid, and a Stop click
+    // must not select the card.
     <div className="relative">
     <button
       type="button"
@@ -352,11 +339,9 @@ function RunCard({
             </span>
           </>
         )}
-        {/* Which agent, then fg/bg. The executor comes first because it is the
-            one that changes what the result means — two runs on the same task
-            can now have been produced by different agents, and a card that
-            doesn't say which is a card you can't act on. Read off the RUN, not
-            the task: switching the task's agent must not relabel history. */}
+        {/* Executor first, since it changes what a result means. Read it off the RUN, not the task,
+            so switching
+            the task's agent doesn't relabel history. */}
         <span
           className="ml-auto shrink-0 rounded bg-content/8 px-1 text-[9px] text-content-muted"
           title={`Produced by ${EXECUTOR_LABELS[run.executor]}`}
@@ -446,11 +431,8 @@ function QueuedCard({
       <div className="flex items-center gap-1.5 text-[10.5px]">
         <Circle size={10} className="text-warning" />
         <span className="font-medium text-warning">Queued</span>
-        {/* Read-only is the DEFAULT for background runs (invariant 7), so the
-            card states the grant before it runs — that's when knowing changes
-            what you'd do. `shell` reads as its own tier rather than folding
-            into "read-only", because a shell can write. The agent is named for
-            the same reason: this is still a decision you can change. */}
+        {/* Background runs default to read-only (invariant 7), so state the grant before the run.
+            `shell` is its own tier because a shell can write. */}
         <span className="ml-auto shrink-0 rounded bg-content/8 px-1 text-[9px] text-content-muted">
           {EXECUTOR_LABELS[task.bg_executor]}
         </span>
@@ -541,10 +523,10 @@ function Queue({
   );
 }
 
-/** `completed_at` is a bookkeeping timestamp — UTC, space-separated, no `Z` —
- * so it must go through `parseDbTimestamp`, never `new Date` (see gotcha in
- * `format.ts`). "Today" is the user's local day, matching the runner's own
- * daily counters. */
+/**
+ * `completed_at` is UTC without `Z`, so use `parseDbTimestamp`, never `new Date`. "Today" is the
+ * local day.
+ */
 function isCompletedToday(task: Task): boolean {
   const at = parseDbTimestamp(task.completed_at);
   if (!at) return false;

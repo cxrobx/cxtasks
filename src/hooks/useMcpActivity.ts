@@ -6,13 +6,9 @@ import { useUiStore } from "@/stores/uiStore";
 import type { McpActivity } from "@/types/task";
 
 /**
- * Live refresh from the `cxtasks-mcp` / runner processes.
- *
- * They share only the SQLite DB with this app, so a task filed by `/task` in a
- * terminal would otherwise not appear until a manual reload. `mcp/bridge.rs`
- * writes one JSON envelope per mutation to a Unix socket; `lib.rs` re-emits it
- * as the `mcp-activity` Tauri event. The payload is a **hint to refetch**, never
- * content — we always re-read from the DB rather than trusting the envelope.
+ * Live refresh from `cxtasks-mcp` and runner, which share only the DB (`mcp/bridge.rs` to
+ * `mcp-activity`).
+ * The payload is a **hint to refetch**, never content: always re-read from the DB.
  */
 export function useMcpActivity() {
   useEffect(() => {
@@ -55,12 +51,8 @@ export function useMcpActivity() {
     });
 
     /**
-     * Collect whichever task a notification click asked for and show it.
-     *
-     * `reveal`, not `select`: the task is very often not in the current view —
-     * a finished background run lands in `in_review` — and selecting a row the
-     * view never loaded leaves the detail pane blank, which is what made
-     * clicking a banner look like it did nothing.
+     * `reveal`, not `select`: the task is often not in the current view, and selecting it leaves
+     * the pane blank.
      */
     const drainPending = async () => {
       if (disposed) return;
@@ -77,10 +69,8 @@ export function useMcpActivity() {
       void drainPending();
     });
 
-    // ...and this is the cold-launch path. Clicking a banner while CXTasks is
-    // CLOSED launches it, and Rust emits from `.setup()` — before this hook has
-    // mounted and there is anything to hear it. Without this drain that click,
-    // the one where the app wasn't already in front of you, is simply lost.
+    // Cold launch: Rust emits from `.setup()` before this hook mounts, so drain or the click is
+    // lost.
     void drainPending();
 
     return () => {

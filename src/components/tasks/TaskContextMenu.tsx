@@ -24,20 +24,8 @@ import { useUiStore } from "@/stores/uiStore";
 import { USER_STATUSES, type Task } from "@/types/task";
 
 /**
- * Right-click menu for a task row.
- *
- * Replaces the `NSMenu` this used to pop from Rust, and the move is not only
- * cosmetic — it deletes a workaround. The native route mutated the DB in Rust
- * and told the window afterwards, so the store never saw the action and could
- * not record its own inverse; Rust had to snapshot each task before mutating
- * and ship the before-state back over a `task-undoable` event purely so ⌘Z
- * would work here as it does everywhere else. Every item below now calls the
- * same store action the buttons call, so undo is simply how the store already
- * behaves and there is nothing to keep in step.
- *
- * Starting a session comes first (it is the reason to
- * right-click a row at all), then the three fields worth changing without opening
- * the detail pane, then the destructive tail.
+ * Task-row right-click menu. Items call the same store actions as the buttons, so ⌘Z works with
+ * nothing extra.
  */
 
 const PRIORITIES = [
@@ -65,11 +53,10 @@ export default function TaskContextMenu({
   task: Task;
   children: React.ReactNode;
   triggerClassName?: string;
-  /** Fired as the menu opens, so the row can take the selection first. It lives
-   *  HERE rather than on the row's own `onContextMenu` because the row is
-   *  inside Radix's trigger: a handler there that calls `stopPropagation` — as
-   *  the old one did, to keep the event off ancestors — stops the event
-   *  reaching the trigger and the menu never opens at all. */
+  /**
+   * Fired as the menu opens. It lives HERE because a row `onContextMenu` calling `stopPropagation`
+   * stops the event reaching Radix's trigger.
+   */
   onOpen?: () => void;
 }) {
   const patch = useTaskStore((s) => s.patch);
@@ -108,10 +95,9 @@ export default function TaskContextMenu({
         <Menu.Separator />
 
         <Menu.SubMenu icon={CircleDot} label="Status">
-          {/* USER_STATUSES, not TASK_STATUSES: `queued` is the runner's claim
-              key, and picking it here would enter the drain queue past every
-              check `queue_background` runs first.
-              A queued task therefore shows no tick, which is accurate. */}
+          {/* USER_STATUSES, not TASK_STATUSES: picking `queued` would enter the drain queue past
+              `queue_background`'s checks.
+              A queued task shows no tick. */}
           {USER_STATUSES.map((s) => (
             <Menu.Item
               key={s}

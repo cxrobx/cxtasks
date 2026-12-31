@@ -6,14 +6,8 @@ import { useTaskStore } from "@/stores/taskStore";
 import { useUiStore } from "@/stores/uiStore";
 
 /**
- * Starting a session on a task, and what came of it.
- *
- * A store rather than component state: a start takes seconds, and it has to
- * finish (and open the thread you asked for) after you have clicked to another
- * task. The right-click menu starts sessions on tasks that aren't open at all.
- *
- * The request is the phone's own verb (`request_session`), so the machine in
- * the task's Run on opens the thread and this Mac only watches the run row.
+ * A store, not component state: a start takes seconds and must finish after you click away.
+ * It uses the phone's `request_session`, so the Run on machine opens the thread.
  */
 export interface SessionProgress {
   /** Which button is working. `stay` starts it there, `open` also shows it. */

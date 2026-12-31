@@ -1,13 +1,5 @@
-//! The host registry, from the app.
-//!
-//! Thin wrappers over `api::dispatch`, like everything in this directory. What
-//! is worth saying is what these deliberately do NOT do: none of them create a
-//! host row. A row means "a machine that runs tasks", and the only process
-//! entitled to write one is the runner — which does so on every tick, on the
-//! machine it is describing. An app that registered on the user's behalf would
-//! put a row in the registry for every machine that ever opened the database,
-//! including ones with no runner installed, each claiming to be able to do
-//! everything and draining nothing.
+//! Host registry wrappers. None create a host row: only the runner may, or machines with no runner
+//! would claim work and drain nothing.
 
 use serde_json::json;
 use tauri::State;
@@ -41,10 +33,8 @@ pub async fn set_host_policy(
     Ok(())
 }
 
-/// Where this machine pushes mirrors for a given host — an ssh destination
-/// plus a base path, e.g. `nas-ts:/volume2/cxtasks/mirrors`. Clearing it stops
-/// mirroring to that host, which is the supported way to take one out of
-/// rotation for repo work without disabling it entirely.
+/// This machine's mirror destination for a host (e.g. `nas-ts:/volume2/cxtasks/mirrors`); clearing
+/// it stops mirroring without disabling the host.
 #[tauri::command]
 pub async fn set_host_mirror_remote(
     state: State<'_, AppState>,
@@ -60,12 +50,8 @@ pub async fn set_host_mirror_remote(
     Ok(())
 }
 
-/// Forget a host.
-///
-/// Not a soft delete: a host that is gone should stop being offered work
-/// immediately, and every fact on the row is either policy (re-declarable) or
-/// observation (re-observed on its next start). Runs it executed keep their
-/// `task_runs.host` string, which is the history this row was not carrying.
+/// A hard delete: a gone host must stop being offered work, and its row is re-declarable. Past runs
+/// keep `task_runs.host`.
 #[tauri::command]
 pub async fn remove_host(state: State<'_, AppState>, host_id: String) -> Result<bool, AppError> {
     let mut conn = state.db.safe_lock();

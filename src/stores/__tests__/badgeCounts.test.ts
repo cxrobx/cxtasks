@@ -1,13 +1,7 @@
 /**
- * The sidebar's node badges count what clicking the node SHOWS.
- *
- * `open_count` comes from the server as "open and top-level", but the list a
- * node opens applies its own chips — saved on the node, inherited from its
- * area, or the baseline. The real DB had pocketbuddy reading "8" over a list
- * that said "Nothing here", because the area had saved `Waiting is not
- * Tripwire, Deferred, Blocked` and the badge had never heard of it. So the
- * store asks `count_filtered` for every node, through the same spec the list
- * runs, and pins the answer on `badge_count`.
+ * Badges must count what the node's list shows, including saved and inherited chips, so ask
+ * `count_filtered`
+ * with the same spec and set `badge_count`.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 

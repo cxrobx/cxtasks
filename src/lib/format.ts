@@ -13,18 +13,9 @@ export function formatShortId(shortId: number | null): string | null {
 }
 
 /**
- * Parse one of the DB's **bookkeeping** timestamps — `"2026-07-29 14:03:22.481"`,
- * UTC, space-separated, no `Z`.
- *
- * `new Date("2026-07-29 14:03:22")` parses that as **local** time, which silently
- * shifts every age calculation by the timezone offset: a comment posted a minute
- * ago reads as "7h" in the US, or negative in Asia. The two formats that coexist
- * in this DB are documented in CLAUDE.md § Conventions — instants the user set
- * (`due_at`, `defer_until`) already carry a `Z` and go through `new Date`
- * directly; these do not.
- *
- * Returns `null` for anything unparseable rather than an Invalid Date, so the
- * caller has to decide what to render.
+ * Parse a DB **bookkeeping** timestamp (UTC, space-separated, no `Z`), which `new Date` would read
+ * as local.
+ * `due_at` and `defer_until` carry `Z` and use `new Date`. Returns `null` if unparseable.
  */
 export function parseDbTimestamp(raw: string | null | undefined): Date | null {
   if (!raw) return null;
@@ -118,11 +109,9 @@ function ordinal(n: number): string {
 }
 
 /**
- * RRULE-lite (`recurrence.rs`) in words: `weekly:MO,TH` → "weekly on Mon, Thu",
- * `quarterly:1` → "quarterly on the 1st". A rule it doesn't recognise comes
- * back VERBATIM — the detail pane's chip is the only place the rule is shown at
- * rest, and a chip that blanked a rule it couldn't read would hide exactly the
- * one that needs fixing.
+ * RRULE-lite (`recurrence.rs`) in words. An unrecognised rule comes back VERBATIM, so one that
+ * needs fixing
+ * is not hidden.
  */
 export function describeRecurrence(rule: string | null): string | null {
   if (!rule?.trim()) return null;
@@ -153,10 +142,9 @@ export function isOverdue(task: Task, now = new Date()): boolean {
 }
 
 /**
- * Still deferred — the start date hasn't passed, so the task is hidden from
- * the actionable views (Open, Inbox, Today, next_task). A defer date in the
- * past is spent and means nothing; deferral is derived from the clock, never
- * from `status` (there is no "planned" status by design).
+ * Start date not passed, so hidden from actionable views. Derived from the clock, never from
+ * `status`
+ * (there is no "planned" status).
  */
 export function isDeferred(task: Task, now = new Date()): boolean {
   if (!task.defer_until || isClosed(task.status)) return false;
@@ -169,10 +157,9 @@ export function isClosed(status: TaskStatus): boolean {
 }
 
 /**
- * The tag that marks a task as a DECISION — a question only Chris can answer,
- * not work an agent can do. Mirrors `db::tasks::DECISION_TAG`. A convention on
- * tags rather than a column (invariant 29): Today shows it on a Decide strip,
- * Inbox hides it, `next_task` and the background queue refuse it.
+ * Marks a DECISION only Chris can answer (mirrors `db::tasks::DECISION_TAG`, invariant 29): shown
+ * on
+ * Today's Decide strip, hidden in Inbox, refused by `next_task` and the background queue.
  */
 export const DECISION_TAG = "decision";
 
@@ -205,11 +192,8 @@ export const AGENT_FILED_TAG = "agent-filed";
 export const STICKY_TAG = "sticky";
 
 /**
- * The tags code attaches for their BEHAVIOUR, not as labels. Mirrors
- * `db::tags::SYSTEM_TAGS`. They render as marks rather than `#words`, and sort
- * after the labels in the sidebar, because "this is a decision" and "an agent
- * filed this" are facts about the task, not kinds of work. Reading them as one
- * list with `#billable` is what made the tag list look like noise.
+ * Tags used for behaviour, not labels (mirrors `db::tags::SYSTEM_TAGS`): rendered as marks and
+ * sorted after labels.
  */
 export const SYSTEM_TAGS: readonly string[] = [DECISION_TAG, AGENT_FILED_TAG, STICKY_TAG];
 
@@ -254,10 +238,9 @@ export function orderTagsByKind<T extends { name: string }>(tags: readonly T[]):
 }
 
 /**
- * Waiting on a CONDITION — the tripwire is set and still armed, so the task is
- * hidden from the actionable views exactly as a deferred one is. `tripped` and
- * `error` both surface it: a broken check must never keep work out of sight
- * (invariant 26). Derived from the row, never from `status`.
+ * An armed tripwire hides the task like a deferral. `tripped` and `error` surface it: a broken
+ * check must never
+ * keep work out of sight (invariant 26). Derived from the row, never `status`.
  */
 export function isTripwireArmed(
   task: Pick<Task, "tripwire" | "tripwire_state" | "status" | "tripwire_health_warning">,
@@ -355,11 +338,9 @@ export function formatCadence(minutes: number | null): string {
 }
 
 /**
- * The "is the runner running?" tell: a CADENCED tripwire that has gone more
- * than three intervals without any attempt. Measured from the last terminal
- * check, else from the runtime row's last touch (a claim, a reset), else from
- * the task itself — so a freshly armed tripwire is given its full grace.
- * Never fires for a manual tripwire, which nothing is expected to check.
+ * A CADENCED tripwire with no attempt for over three intervals (runner down?). Measured from the
+ * last check,
+ * else the runtime row's last touch, else the task. Never fires for a manual one.
  */
 export function tripwireUnchecked(
   task: Task,
@@ -501,13 +482,8 @@ export const PRIORITY_COLORS = [
 ] as const;
 
 /**
- * Background form of the same scale, for the row's left edge bar. Indexed by
- * priority like `PRIORITY_COLORS`, so index 0 is red.
- *
- * **P3 is deliberately transparent.** It's the default a task gets when nobody
- * triaged it, so painting a bar on it would put a mark on nearly every row and
- * leave the scale meaning nothing. A bar therefore means "someone decided this
- * matters more than the default" — and an untouched list stays calm.
+ * Row edge bar colours, indexed by priority (0 is red).
+ * **P3 is deliberately transparent**: it is the untriaged default.
  */
 export const PRIORITY_EDGE = [
   "bg-error",           // P0
@@ -517,13 +493,9 @@ export const PRIORITY_EDGE = [
 ] as const;
 
 /**
- * What a background run of this task may touch. Mirrors `runner::ToolTier` —
- * the precedence (writes implies shell) lives in both, so keep them in step.
- *
- * Every surface that describes the grant reads this, so the detail pane, the
- * board and Mission Control can't end up disagreeing about what a task is
- * allowed to do. Disagreeing here isn't cosmetic: the label is the only thing
- * telling you whether an unattended agent can change your files.
+ * What a background run may touch. Mirrors `runner::ToolTier` (writes implies shell), so keep them
+ * in step.
+ * Every surface reads this: the label is the only sign an unattended agent can change files.
  */
 export type BackgroundTier = "read-only" | "shell" | "write";
 
@@ -551,11 +523,8 @@ export const TIER_LABELS: Record<BackgroundTier, string> = {
 };
 
 /**
- * How each tier is enforced, which is genuinely different per agent: Claude by
- * a tool allow/deny list, Codex by an OS sandbox. The user picks one tier and
- * gets the same *intent* either way, but the sentence describing it has to be
- * accurate about the mechanism — that's what tells you what happens when the
- * agent tries something it shouldn't.
+ * Enforcement differs per agent (Claude: tool allow/deny list; Codex: OS sandbox), and each hint
+ * must say which.
  */
 export const TIER_HINTS: Record<
   BackgroundExecutor,
@@ -574,22 +543,9 @@ export const TIER_HINTS: Record<
 };
 
 /**
- * What a run's status is called on screen.
- *
- * **Shared because two surfaces render this and they did not agree.** Mission
- * Control mapped through a local `RUN_FAILURES`; `TaskDetail` printed
- * `{r.status}` raw, so anything the local map didn't cover showed up there as
- * underscored snake_case — which `budget_stopped` would have done the moment it
- * gained a producer, having sat in `RUN_STATUSES` for months with none. Same
- * argument as `db::tasks::LIVE` a layer down: one constant is what makes the
- * call sites greppable, so a third status cannot be added to one surface and
- * forgotten in the other.
- *
- * Typed against the union rather than `Record<string, string>` on purpose — a
- * new status is then a compile error at every consumer, which is the good
- * failure. Call sites still `?? r.status`, because the three binaries sharing
- * this database do not upgrade in lockstep and a leftover runner can write a
- * status this build has never heard of.
+ * Run status labels, shared by every surface. Typed against the union so a new status is a compile
+ * error.
+ * Call sites keep `?? r.status`, since the three binaries don't upgrade in lockstep.
  */
 export const RUN_STATUS_LABELS: Record<TaskRun["status"], string> = {
   // A session another device asked a machine to open, not opened yet.
@@ -610,18 +566,9 @@ export const RUN_STATUS_LABELS: Record<TaskRun["status"], string> = {
 };
 
 /**
- * The colour that goes with it.
- *
- * The two guard states are **warning, not error**: a run we stopped on purpose
- * is not a run that broke, and painting them red makes the board read as
- * failing when it is behaving exactly as designed. `timeout` stays an error
- * because a hung agent genuinely is one.
- *
- * `dispatched` is deliberately **muted, not green**: opening a session is not
- * an accomplishment, and colouring every opened session as a success would
- * make a task look worked the moment it was looked at. `abandoned` is a
- * warning for the same reason the guard states are — we lost the thread, which
- * is not the same as the work having broken.
+ * Guard stops are warnings, not errors; `timeout` is an error. `dispatched` is muted since opening
+ * a session
+ * isn't an accomplishment; `abandoned` is a warning.
  */
 export const RUN_STATUS_CLASS: Record<TaskRun["status"], string> = {
   requested: "text-content-secondary",
@@ -647,15 +594,9 @@ export function formatTokens(n: number): string {
 }
 
 /**
- * The inverse of [`formatTokens`], for the editable cap: `"50M"` → 50000000.
- *
- * Accepts what [`formatTokens`] emits (`"14.6M"`, `"800k"`) plus the raw digits
- * and a stray comma, because the field is pre-filled with the formatted form
- * and the obvious edit is to retype it in either style.
- *
- * Returns `null` for anything it can't read — **not** 0. Those are opposite
- * instructions here: `0` is the stored value that means *no cap at all*, so
- * falling back to it would turn a typo into an uncapped day.
+ * Inverse of [`formatTokens`], also accepting raw digits and commas. Returns `null`, **not** 0,
+ * when unreadable:
+ * 0 means *no cap at all*.
  */
 export function parseTokens(raw: string): number | null {
   const m = raw.trim().toLowerCase().replace(/,/g, "").match(/^(\d+(?:\.\d+)?)([km])?$/);
@@ -670,12 +611,9 @@ export function formatTokenCap(n: number): string {
 }
 
 /**
- * The model to show for a run or a task.
- *
- * `claude-sonnet-5` → `sonnet-5` (the vendor prefix is noise in a chip), and an
- * absent model is rendered as **"Codex default"** rather than blank or a
- * guessed name — CXTasks genuinely does not know which model the Codex CLI
- * picked, and printing one would be inventing it.
+ * Model to show: strips the vendor prefix. Absent shows "Codex default", since CXTasks doesn't
+ * know which
+ * model Codex picked.
  */
 export function modelLabel(
   model: string | null,
@@ -693,15 +631,8 @@ export function shortenPath(path: string, home?: string): string {
 }
 
 /**
- * The last segment: `/Users/x/Projects/cxventures` → `cxventures`.
- *
- * For places too narrow for a path — the launch console's rail gives each node
- * ~78px, where `shortenPath` renders as `~/Project…` and names no repo at all.
- * The directory name is the recognisable part, and the full path is one click
- * away in the workspace editor.
- *
- * Deliberately NOT a project name (invariant 17): this is the folder, shown as
- * the folder, in a slot labelled Workspace.
+ * The last path segment, for narrow spots. This is the folder, deliberately NOT a project name
+ * (invariant 17).
  */
 export function repoName(path: string): string {
   return path.replace(/\/+$/, "").split("/").filter(Boolean).pop() ?? path;

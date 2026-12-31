@@ -1,11 +1,6 @@
 /**
- * The hosts pane, and specifically the sentence each row uses to explain
- * itself.
- *
- * The question this pane answers ninety times in a hundred is "why has nothing
- * run", and the three answers — switched off, asleep, capped too low — are
- * different problems with different fixes. A row that says "idle" for all three
- * is a dead end, which is the failure these tests exist to catch.
+ * Each host row must say why nothing ran: switched off, asleep and capped too low need different
+ * fixes.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";

@@ -1,11 +1,6 @@
 /**
- * The executor choice, as the user actually meets it.
- *
- * These assert on rendered text and on the exact patch sent, because those are
- * the two places this feature can be wrong in a way nothing else catches: a
- * label that names the wrong agent sends work somewhere the user didn't intend,
- * and a patch that carries extra fields undoes the atomic executor switch the
- * backend performs.
+ * Asserts rendered text and the exact patch: a wrong label misroutes work, extra fields break the
+ * atomic switch.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -94,11 +89,9 @@ describe("BackgroundAgentPicker", () => {
   });
 
   /**
-   * **Only `bg_executor` may be in the patch.** The backend moves the enabled
-   * flag between the per-executor columns and clears an incompatible model in
-   * the same write. Sending `bg_allowed` or `model` alongside would either
-   * fight that or split it into two writes with a visibly wrong state between
-   * them.
+   *  *Only `bg_executor` may be in the patch.** The backend moves the flag and clears an
+   * *incompatible model
+   * atomically; `bg_allowed` or `model` would fight it.
    */
   it("sends the switch and nothing else", async () => {
     render(<BackgroundAgentPicker task={task({ bg_executor: "claude" })} />);

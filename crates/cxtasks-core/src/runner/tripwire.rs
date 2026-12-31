@@ -1,71 +1,17 @@
-//! The two tripwire lanes of the runner's tick: scripts (FREE) and agent
-//! checks (a bounded background run).
-//!
-//! # The free lane
-//!
-//! A script costs neither tokens nor a concurrency slot, so this pass runs
-//! BEFORE the token/concurrency gate's early return — a day whose budget is
-//! spent must still notice that PocketBuddy got its first user (gotcha #42).
-//! The three switches (`STOP_BACKGROUND`, host paused, host disabled) stop
-//! this lane too: one switch, one doctrine.
-//!
-//! ```text
-//! claim_due     — list_due → claim (CAS) each SCRIPT spec, up to SCRIPTS_PER_TICK
-//! run_claimed   — ONE worker thread, sequential: resolve the script, spawn,
-//!                 drain both pipes concurrently, poll try_wait, kill at the
-//!                 timeout, map the exit code → db::tripwires::record →
-//!                 announce a transition (bridge envelope, else a banner)
-//! ```
-//!
-//! No in-flight set: the lease IS the claim. A crash between claim and
-//! record leaves a lease to expire, and the next tick reclaims it.
-//!
-//! # A script runs where it lives
-//!
-//! Every host shares one task list and each holds its own `tripwires/` folder,
-//! so "due" is a fact about the row and "mine" is a fact about the disk. A host
-//! claims only what it holds. Recording "not found here" instead puts a false
-//! failure on a row another host answers correctly: the NAS did that to every
-//! script it came across, because it has no such folder at all.
-//!
-//! Skipping alone would leave a mistyped script hidden forever, so a non-holder
-//! reports one nobody has checked for a long time ([`tripwire::is_orphaned`]).
-//!
-//! # The agent lane (Release 2)
-//!
-//! An `agent:<condition>` tripwire is evaluated by a real `claude -p` — so it
-//! sits BELOW the budget gate's return, takes ONE concurrency slot at most,
-//! and runs through the same `run_one_inner` every background run does, as a
-//! [`RunKind::Check`]. What makes it a check rather than a run:
-//!
-//! * **Admission** ([`agent_pass`]): one check in flight per host, and the
-//!   check's whole token ceiling is RESERVED against the daily sub-cap
-//!   (`tripwire_daily_token_cap`) before it starts, so the sub-cap can never
-//!   be overshot by a check already burning. A refused admission is not
-//!   recorded — the tripwire simply stays due for a later tick.
-//! * **The run row IS the lease** (`db::runs::start_check`): inserted and
-//!   claimed in one transaction, no task status change, one slot counted.
-//! * **Bounds** ([`check_limits`]): 12 turns · 3M tokens · 10 min, each the
-//!   smaller of the task's/global setting and the constant, where a task's
-//!   `bg_run_token_cap = 0` ("no ceiling") yields the constant rather than no
-//!   ceiling (`tripwire::min_nonzero`).
-//! * **Pinned read-only**, one MCP tool (`get_task`), no checkpoint, no
-//!   salvage turn, Claude only.
-//! * **The verdict** ([`verdict_outcome`]): the last `VERDICT:` line of the
-//!   final message; UNSURE, no verdict, or any non-success is an ERROR, which
-//!   backs off and surfaces the task after the same five tries a script gets.
-//!
-//! [`RunKind::Check`]: crate::runner::RunKind::Check
-//!
-//! # The script's contract
-//!
-//! `<tripwires dir>/<name> [arg]`, cwd = the task's repo if it resolves, else
-//! the data dir; env `CXTASKS_TASK_ID`, `CXTASKS_TASK_REF`, `CXTASKS_TASK_TITLE`,
-//! `CXTASKS_TRIPWIRE=1`. Exit 0 = tripped (stdout is the evidence), 1 = not
-//! yet, anything else / a timeout / a spawn failure = error (stderr is the
-//! note). stdout and stderr are drained on their own threads, bounded to
-//! [`CAPTURE_BYTES`] each with the rest discarded, so a noisy script cannot
-//! fill a pipe and hang — the same lesson `process.rs` learned for agents.
+//! The script (FREE) and agent-check lanes of the tick. Scripts run BEFORE the budget return
+//! (gotcha #42), but the three switches (`STOP_BACKGROUND`, host paused, host disabled) stop them
+//! too. The lease is the claim.
+//! A host claims only scripts it holds and never records "not found" for others'; a non-holder
+//! reports ones nobody has checked for a long time ([`tripwire::is_orphaned`]).
+//! Agent checks ([`agent_pass`]) sit BELOW the budget return: one in flight per host, the whole
+//! ceiling reserved against `tripwire_daily_token_cap`, the run row as the lease, bounds from
+//! [`check_limits`].
+//! They are Claude only and read-only, with one MCP tool (`get_task`). UNSURE, no `VERDICT:` line
+//! or any non-success is an ERROR.
+//! Script contract: `<tripwires dir>/<name> [arg]`, cwd the task's repo or the data dir, env
+//! `CXTASKS_TASK_ID`, `CXTASKS_TASK_REF`, `CXTASKS_TASK_TITLE`, `CXTASKS_TRIPWIRE=1`. Exit 0 =
+//! tripped (stdout is the evidence), 1 = not yet, anything else = error (stderr is the note). Both
+//! pipes are drained, keeping [`CAPTURE_BYTES`] each.
 
 use std::io::Read;
 #[cfg(unix)]
@@ -200,14 +146,9 @@ fn warn_inactive(conn: &Connection, task: &Task, runtime: &db::tripwires::Runtim
     Ok(())
 }
 
-/// Claim what is due and evaluate it on one worker thread. Returns how many
-/// attempts were started; the thread records each one as it finishes.
-///
-/// `in_flight` is bumped once for the batch so `--once` waits for it, the
-/// same way it waits for agent runs.
-///
-/// `interpret = false` on a scripts-only host, which never starts an agent. A
-/// trip there loses its reading, never its evidence: that is already a comment.
+/// Claim what is due and evaluate on one worker thread; returns how many started. `in_flight` is
+/// bumped once so `--once` waits.
+/// `interpret = false` on a scripts-only host, which never starts an agent.
 pub fn script_pass(
     conn: &Connection,
     in_flight: &Arc<AtomicUsize>,
@@ -269,12 +210,8 @@ pub fn script_pass(
 
 // the agent lane
 
-/// The bounds one check runs under: each the smaller of what the task or
-/// the global settings would give its WORK and the check constant.
-///
-/// `min_nonzero` is the load-bearing part — a task whose work runs with no
-/// per-run ceiling (`bg_run_token_cap = 0`) must not hand that "no ceiling"
-/// to a run nobody asked for today.
+/// Each bound is the smaller of the task/global setting and the check constant. `min_nonzero` keeps
+/// a task's `bg_run_token_cap = 0` ("no ceiling") off checks.
 pub fn check_limits(task: &Task, settings: &BudgetSettings) -> RunLimits {
     RunLimits {
         mirror: None,
@@ -295,10 +232,8 @@ pub fn check_timeout_minutes(task: &Task, settings: &BudgetSettings) -> i64 {
     tripwire::min_nonzero(crate::runner::timeout_for(task, settings), CHECK_TIMEOUT_MINUTES)
 }
 
-/// A check always runs on Claude, so a Codex task's own model name (which
-/// belongs to the other vendor) is never handed to it; the global Claude
-/// default is used instead. A Claude task's override IS honoured — that is
-/// how "haiku for this tripwire" is expressed.
+/// Checks run on Claude, so a Codex task's model is never passed; a Claude task's override is
+/// honoured.
 pub fn check_model_for(task: &Task, settings: &BudgetSettings) -> Option<String> {
     match task.bg_executor {
         BackgroundExecutor::Claude => crate::runner::model_for(task, settings),
@@ -362,13 +297,9 @@ pub fn admit_check(spent: i64, ceiling: i64, cap: i64) -> CheckAdmission {
     }
 }
 
-/// The agent-check lane: start at most `slots` checks (in practice one).
-///
-/// Returns how many started — each one holds a concurrency slot the caller
-/// must subtract before draining queued work. Everything that can refuse
-/// does so BEFORE a run row exists, except the workspace, which needs the
-/// run id; that refusal finishes the row as `failed` and records an error
-/// attempt, so the tripwire backs off and surfaces after the threshold.
+/// Start at most `slots` checks; returns how many, each holding a slot the caller subtracts.
+/// Refusals happen before a run row exists, except workspace, which records a failed run and error
+/// attempt.
 pub fn agent_pass(
     conn: &mut Connection,
     in_flight: &Arc<AtomicUsize>,
@@ -398,10 +329,8 @@ pub fn agent_pass(
         return Ok(0);
     }
 
-    // The CLI, before anything is written. A missing Claude is recorded as a
-    // failed attempt (it IS a fact about whether the condition can be
-    // evaluated here), through the lease path with no run row, exactly as a
-    // missing script is.
+    // Find the CLI before writing anything. A missing Claude is recorded as a failed attempt with
+    // no run row.
     let Some(cli) = crate::runner::Provider::Claude.find_cli() else {
         record_without_run(
             conn,
@@ -492,16 +421,9 @@ pub fn agent_pass(
     Ok(1)
 }
 
-/// Close a check: translate the verdict, settle acceptance and the run receipt
-/// atomically, then announce. Discards keep the report and usage under their
-/// own terminal status, and persistence failures never masquerade as success.
-///
-/// No comment and no task-status patch — `db::tripwires::record` writes the
-/// comment on a TRANSITION, and a not-yet is deliberately silent (a check
-/// that commented "not yet" every hour would bury the log). The run row
-/// carries the full message for anyone who wants to read the reasoning.
-///
-/// Returns whether this check TRIPPED the task, which is what earns a brief.
+/// Close a check: translate the verdict, settle acceptance and run receipt atomically, then
+/// announce. Persistence failures never read as success.
+/// No task-status patch; `record` comments only on a TRANSITION. Returns whether it TRIPPED.
 pub fn finish_check(conn: &Connection, task: &Task, run_id: &str, outcome: &RunOutcome) -> bool {
     let mut tripped = false;
     let tw = verdict_outcome(outcome);
@@ -549,13 +471,8 @@ pub fn finish_check(conn: &Connection, task: &Task, run_id: &str, outcome: &RunO
     tripped
 }
 
-/// A run's outcome, read as a tripwire attempt.
-///
-/// Only a `succeeded` run is even asked for its verdict; a timeout, a
-/// ceiling, a cancel or a spawn failure is an error naming the status. Then
-/// the last `VERDICT:` line decides, and UNSURE is an error on purpose — a
-/// task must not stay hidden on the strength of a shrug, and five shrugs in
-/// a row surface it.
+/// Only a `succeeded` run is asked for its verdict (last `VERDICT:` line). UNSURE is deliberately
+/// an error, so a task can't stay hidden on a shrug.
 pub fn verdict_outcome(outcome: &RunOutcome) -> Outcome {
     let text = outcome.result_text.as_deref().unwrap_or("").trim();
     if outcome.status != "succeeded" {
@@ -602,15 +519,8 @@ fn record_and_announce(conn: &Connection, task: &Task, lease_id: &str, outcome: 
     }
 }
 
-/// A trip waiting to be read (briefed, and interpreted when its `on_trip` asks),
-/// with its evidence in full.
-///
-/// The evidence here is what the script actually wrote (bounded by
-/// [`CAPTURE_BYTES`]), not the `last_note` the attempt stored — `bound_note`
-/// keeps [`tripwire::NOTE_CHARS`] and the report that motivated this feature is
-/// ten times that. Carrying it out of `run_claimed` in memory is the only way
-/// the interpretation sees the same bytes a human running the script by hand
-/// would.
+/// A trip awaiting a brief (and interpretation), carrying the FULL script output up to
+/// [`CAPTURE_BYTES`]; `last_note` keeps only [`tripwire::NOTE_CHARS`].
 #[derive(Debug, Clone)]
 pub struct Pending {
     pub task: Task,
@@ -623,14 +533,8 @@ impl Pending {
     }
 }
 
-/// Evaluate each claimed attempt in turn and record it. Announces every
-/// transition AFTER its transaction commits.
-///
-/// Returns the transitions **and** the trips with evidence to read: each gets a
-/// brief, and an interpretation too when its `on_trip` asked for one. It returns them rather than launching them so this function
-/// stays free of `claude -p`: it is the one the tests drive directly, and a
-/// spawn hidden in here would make every tripwire test either spend tokens or
-/// need a fake CLI.
+/// Evaluates and records each attempt, announcing AFTER commit. Returns transitions and trips to
+/// read, without spawning `claude -p`, so tests can drive it without tokens.
 pub fn run_claimed(
     conn: &Connection,
     dir: &Path,
@@ -673,10 +577,8 @@ pub fn run_claimed(
                     log::info!("tripwire: attempt on {} discarded (task changed or lease lost)", c.task.id);
                 }
                 if let Some(t) = recorded.transition {
-                    // Only a committed TRIP earns a reading, and only
-                    // one that was not discarded — reading the output of a
-                    // check nobody is waiting for any more would comment on a
-                    // task whose spec has since changed.
+                    // Only a committed, non-discarded TRIP earns a reading; the spec may have
+                    // changed otherwise.
                     if matches!(t, Transition::Tripped { .. }) {
                         let evidence = outcome.note().trim().to_string();
                         if evidence.is_empty() {
@@ -711,19 +613,9 @@ pub enum InterpretAdmission {
     Admitted,
 }
 
-/// The budget admission for an interpretation, as pure arithmetic.
-///
-/// **It has to be asked here, by this lane, because of where the lane sits.**
-/// The script pass runs ABOVE the tick's budget return on purpose — a spent
-/// budget is no reason not to run a zero-token script (gotcha #42) — and an
-/// interpretation is launched from inside that pass. So it cannot inherit the
-/// gate's answer and must re-ask the two questions the gate would have asked:
-/// the global daily cap first and the tripwire sub-cap second, in that order,
-/// for `runner::gate`'s own reason (a host asked to explain itself should not
-/// name its share of a budget that is already gone).
-///
-/// The whole ceiling is reserved, not the expected spend, so a cap cannot be
-/// overshot by a run already burning — `admit_check`'s rule, unchanged.
+/// Budget admission for an interpretation. This lane sits above the budget return (gotcha #42), so
+/// it re-asks: global daily cap first, then the tripwire sub-cap (`runner::gate`'s order). Reserves
+/// the whole ceiling.
 pub fn admit_interpret(
     tokens_today: i64,
     daily_cap: i64,
@@ -748,14 +640,8 @@ pub fn admit_interpret(
     InterpretAdmission::Admitted
 }
 
-/// The bounds one interpretation runs under.
-///
-/// No `mirror` and no `extra_mcp`, and neither is an omission: there is no
-/// workspace to describe and no server to name (`claude::command` returns no
-/// `--mcp-config` for this kind, so under `--strict-mcp-config` an entry here
-/// would be dead weight at best). `min_nonzero` for the same reason a check
-/// uses it — a task whose work runs uncapped must not hand "no ceiling" to a
-/// run nobody asked for today.
+/// No `mirror` or `extra_mcp` on purpose: no workspace, no server. `min_nonzero` so an uncapped
+/// task doesn't uncap this run.
 pub fn interpret_limits(task: &Task, settings: &BudgetSettings) -> RunLimits {
     RunLimits {
         mirror: None,
@@ -779,15 +665,8 @@ pub fn interpret_timeout_minutes(task: &Task, settings: &BudgetSettings) -> i64 
     )
 }
 
-/// The directory an interpretation runs in.
-///
-/// **Never `$HOME` and never the task's repo** — an app-owned scratch dir under
-/// the data dir, created empty. With zero tools this is cosmetic as a boundary
-/// and is set anyway, for the reason `WorkspaceKind::Detached` gives: the cwd of
-/// an unattended process is not the place to be relaxed, and `claude` resolves
-/// its own project-level config against it. A repo-less task has no repo to use
-/// and a repo-bound one must not have its tree touched by a run that cannot see
-/// it.
+///  *Never `$HOME` or the task's repo**: an empty app-owned scratch dir. An unattended cwd stays
+/// *strict, and `claude` reads project config from it.
 fn interpret_cwd(run_id: &str) -> Result<PathBuf, String> {
     let path = crate::paths::run_workspace(run_id);
     std::fs::create_dir_all(&path)
@@ -795,16 +674,9 @@ fn interpret_cwd(run_id: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Read one trip's evidence and write what it means onto the task.
-///
-/// Runs SEQUENTIALLY on the script lane's worker thread, which already holds an
-/// `in_flight` slot for its batch — so `--once` waits for it without any extra
-/// bookkeeping, and two interpretations can never overlap on one host even
-/// before `start_interpret`'s own check.
-///
-/// Every refusal is a log line and nothing else. The evidence is already on the
-/// task as a comment, which is exactly today's behaviour, so a missed
-/// interpretation costs a reading and never the report.
+/// Reads one trip's evidence and writes what it means. Runs sequentially on the script worker, so
+/// interpretations never overlap.
+/// Refusals are only logged; the evidence is already a comment.
 pub fn interpret_one(conn: &mut Connection, p: &Pending, settings: &BudgetSettings) -> bool {
     let task = &p.task;
     let label = task.short_id.map(|n| format!("T{n}")).unwrap_or_else(|| task.id.clone());
@@ -835,10 +707,8 @@ pub fn interpret_one(conn: &mut Connection, p: &Pending, settings: &BudgetSettin
     };
 
     let timeout_minutes = interpret_timeout_minutes(task, settings);
-    // The host's declared narrowing is not available here — the script lane has
-    // no `HostCapability` and must not grow a reason to register one — so this
-    // is the GLOBAL ceiling. Narrower than it would be is the safe direction,
-    // and `start_interpret` re-reads the count inside its own transaction.
+    // No `HostCapability` here, so use the GLOBAL ceiling; `start_interpret` re-reads the count in
+    // its transaction.
     let max_concurrent = settings.max_concurrent;
     let run = match db::runs::start_interpret(conn, &task.id, max_concurrent, timeout_minutes) {
         Ok(Some(r)) => r,
@@ -911,11 +781,8 @@ pub fn brief_limits(task: &Task, settings: &BudgetSettings) -> RunLimits {
     }
 }
 
-/// Write the two lines a phone shows for this trip ([`tripwire::Brief`]).
-///
-/// The same admission, slot and zero-tool grant as [`interpret_one`], and the
-/// same rule for refusals: a log line only. Without a brief the push falls back
-/// to the evidence, which is what it always sent.
+/// Writes the two lines a phone shows ([`tripwire::Brief`]), with [`interpret_one`]'s admission,
+/// slot, zero-tool grant and log-only refusals.
 pub fn brief_one(conn: &mut Connection, p: &Pending, settings: &BudgetSettings) -> bool {
     let label = p.task.short_id.map(|n| format!("T{n}")).unwrap_or_else(|| p.task.id.clone());
     if p.evidence.trim().is_empty() {
@@ -992,12 +859,8 @@ pub fn brief_one(conn: &mut Connection, p: &Pending, settings: &BudgetSettings) 
     finish_brief(conn, &task, &run.id, &outcome)
 }
 
-/// Close a brief: the comment FIRST, then the run row.
-///
-/// The order is what gets it to the phone. A run finishing is what makes the
-/// sync thread reconcile at once (`sync::auto::quick_pass`); a comment written
-/// after that could miss the pass and reach the server five minutes later, by
-/// when the push has gone out without it.
+/// Comment FIRST, then the run row: finishing the run triggers `sync::auto::quick_pass`, and a
+/// later comment can miss the push.
 pub fn finish_brief(conn: &Connection, task: &Task, run_id: &str, outcome: &RunOutcome) -> bool {
     let label = task.short_id.map(|n| format!("T{n}")).unwrap_or_else(|| task.id.clone());
     let brief = (outcome.status == "succeeded")
@@ -1030,13 +893,8 @@ pub fn finish_brief(conn: &Connection, task: &Task, run_id: &str, outcome: &RunO
     written
 }
 
-/// Close an interpretation: finish the run row, write the reading onto the task.
-///
-/// The comment is the product, so a run that produced no usable text writes
-/// nothing rather than a comment saying it failed: the evidence is already on
-/// the task under the same author, and a second entry announcing that the
-/// reading did not happen buries it. The run row carries the status for anyone
-/// asking why.
+/// Finish the run row and write the reading. No usable text means no comment, since a failure note
+/// would bury the evidence.
 pub fn finish_interpret(conn: &Connection, task: &Task, run_id: &str, outcome: &RunOutcome) {
     if let Err(e) = db::runs::finish(conn, run_id, outcome) {
         log::error!("tripwire: could not record interpretation run {run_id}: {e}");
@@ -1085,10 +943,8 @@ fn cwd_for(task: &Task, dir: &Path) -> PathBuf {
     dir.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.to_path_buf())
 }
 
-/// A run watch also gets `CXTASKS_SINCE`: the start of its last successful
-/// run (`db::tripwires::watch_since`), so the script can report only events
-/// the work has not caught up on. Unset before the first such run, and on
-/// every other kind of tripwire.
+/// A run watch also gets `CXTASKS_SINCE` (`db::tripwires::watch_since`), unset before the first
+/// successful run and for other tripwires.
 fn env_for(conn: &Connection, task: &Task) -> Vec<(&'static str, String)> {
     let mut env = base_env(task);
     if task.is_run_watch() {
@@ -1121,16 +977,8 @@ struct Capture {
 }
 
 impl Capture {
-    /// Collect the text. Waits for the reader to finish for at most `grace`,
-    /// then takes whatever it has.
-    ///
-    /// The bounded wait is the point. A pipe stays open as long as ANY
-    /// process holds its write end, and a script that backgrounds something
-    /// (`some-daemon &`) — or one killed while its own child lives on — leaves
-    /// a writer behind. Joining unconditionally would wait on that stranger
-    /// for as long as it likes; the runner tick would be stuck behind a
-    /// process it did not start. So the thread is left to die when the pipe
-    /// finally closes, and the attempt moves on with what it saw.
+    /// Waits at most `grace` for the reader: a backgrounded or surviving child can hold the pipe
+    /// open indefinitely and stall the tick.
     fn finish(self, grace: Duration) -> (String, bool) {
         let deadline = Instant::now() + grace;
         while !self.handle.is_finished() && Instant::now() < deadline {
@@ -1144,11 +992,8 @@ impl Capture {
     }
 }
 
-/// Read a pipe to exhaustion on its own thread, keeping the first
-/// [`CAPTURE_BYTES`].
-///
-/// Keeps READING after the cap — the point is that the child can never block
-/// on a full pipe, and stopping at the cap would be exactly that.
+/// Drains a pipe on its own thread, keeping the first [`CAPTURE_BYTES`] but still READING after, so
+/// the child never blocks.
 fn drain<R: Read + Send + 'static>(reader: Option<R>) -> Capture {
     let buf: Arc<Mutex<(Vec<u8>, bool)>> = Arc::new(Mutex::new((Vec::new(), false)));
     let shared = buf.clone();
@@ -1275,10 +1120,7 @@ pub fn run_script(
     }
 }
 
-/// Hand the transition to whoever is in front of the user. The app, if it is
-/// listening, posts the banner around what is on screen; otherwise this
-/// process posts through the platform hook (silent on a host with nobody at
-/// it — see `notify`).
+/// The app posts the banner if listening; else this process does (see `notify`).
 fn announce(task: &Task, t: &Transition) {
     let (kind, title, note) = match t {
         Transition::Tripped { note, completed, .. } => (
@@ -1371,10 +1213,8 @@ mod tests {
 
     // ── on_trip = interpret ─────────────────────────────────────────────
 
-    /// **The T226 shape, and the measurement that decided the design.** A trip
-    /// under `interpret` carries its evidence out IN FULL, while the comment the
-    /// task gets is bounded to `NOTE_CHARS` — so an interpretation reading the
-    /// comment would be reading a ninth of its own report.
+    /// A trip under `interpret` carries its evidence IN FULL, while the comment is bounded to
+    /// `NOTE_CHARS`.
     #[test]
     fn a_trip_asking_to_be_interpreted_carries_more_evidence_than_the_comment_can_hold() {
         let conn = test_conn();

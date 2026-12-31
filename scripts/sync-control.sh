@@ -83,19 +83,11 @@ status() {
   return 0
 }
 
-# The reconcile itself needs Rust — `sync_now` is api::HOST_LOCAL and is refused
-# over /rpc on purpose, so there is no HTTP route to borrow. `cxtasks-runner`
-# carries it, and the INSTALLED one is preferred for the same reason gotcha #3
-# gives about the MCP binary: that is the build actually in use.
-#
-# It must also check the binary KNOWS the flag. An older build — the installed
-# app, before the next ship — parses its argv by looking for flags it has heard
-# of and ignores the rest, so handing `--sync-now` to one starts the DRAIN LOOP
-# in the foreground instead: unattended agents, no reconcile, no error. (Newer
-# builds exit 2 on an unknown flag; this guard is for the ones that predate
-# that.) `grep -c` reads the binary directly rather than piping `strings`, since
-# `strings | grep -q` under `set -o pipefail` reports failure on SUCCESS —
-# gotcha #37.
+# `sync_now` is refused over /rpc, so use `cxtasks-runner`, preferably the INSTALLED one (gotcha
+# #3).
+# Check it KNOWS the flag: an older build ignores `--sync-now` and starts the DRAIN LOOP instead.
+# `grep -c` on the binary, not `strings | grep -q`, which fails on success under pipefail (gotcha
+# #37).
 runner_bin() {
   for candidate in \
     "/Applications/CXTasks.app/Contents/MacOS/cxtasks-runner" \

@@ -212,11 +212,9 @@ describe("repoName", () => {
 });
 
 describe("parseDbTimestamp", () => {
-  // The bug this exists to stop: `new Date("2026-07-29 14:03:22")` parses the
-  // DB's bookkeeping format as LOCAL time, which shifts every age calculation
-  // by the timezone offset — a comment posted a minute ago reads as "7h" in the
-  // US and negative in Asia. Asserting against a fixed UTC instant catches it in
-  // any timezone the suite happens to run in.
+  // `new Date` parses the DB's bookkeeping format as LOCAL time, shifting ages by the timezone
+  // offset.
+  // Asserting against a fixed UTC instant catches it in any timezone.
   const SPACE_FORM = "2026-07-29 14:03:22.481";
   const SAME_INSTANT_UTC = Date.parse("2026-07-29T14:03:22.481Z");
 
@@ -288,10 +286,9 @@ describe("backgroundTier", () => {
     ).toBe("shell");
   });
 
-  // Writes imply a shell, so the pair is a precedence and not a combination.
-  // Reading it the other way round would label a write-enabled task "shell,
-  // no writes" — a label that understates what an unattended agent may do,
-  // which is the one direction this must never fail in.
+  // Writes imply a shell. Reversed, a write-enabled task would read "shell, no writes",
+  // understating what an
+  // unattended agent may do, which must never happen.
   it("lets writes outrank shell when both are set", () => {
     expect(
       backgroundTier({ bg_writes_allowed: true, bg_shell_allowed: true })

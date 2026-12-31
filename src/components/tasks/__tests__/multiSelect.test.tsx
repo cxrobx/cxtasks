@@ -1,13 +1,6 @@
 /**
- * Multi-select, and the leading SQUARE that closes a task.
- *
- * The two halves are one design: the leading box is a checkbox (Things 3), so
- * it completes; the row itself carries the selection, so ⌘/⇧-click builds a
- * set. What these tests guard is that the two gestures stay separate — a click
- * on the box must not disturb a set that's already built, and a modifier-click
- * on the row must not close anything. Everything below that guards the ways a
- * selection can quietly act on the wrong rows: a range that isn't the rows you
- * can see, or a set that outlived the list it was built against.
+ * The leading box completes and the row selects; the two gestures must stay separate.
+ * Also guards selections acting on unseen rows or outliving their list.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
@@ -18,10 +11,8 @@ import { useTaskStore } from "@/stores/taskStore";
 import { useUiStore } from "@/stores/uiStore";
 import type { Task } from "@/types/task";
 
-// `complete_task` answers with the completed row AND any next instance a
-// recurrence materialized — the store reads both to build the undo, so a mock
-// that answered `undefined` would be lying about the API's shape in exactly the
-// place the new code depends on it.
+// `complete_task` returns the completed row and any recurrence instance; the store uses both to
+// build undo.
 const complete = vi.fn(async (id: string) => ({
   completed: task({ id, status: "done" }),
   next: null,
@@ -198,10 +189,8 @@ describe("the row's own click", () => {
     );
 
     fireEvent.click(screen.getByRole("option"));
-    // `toggleOpen` rides along on a real click and ONLY on a real click — it is
-    // what lets `rowClick` tell this apart from the context menu taking the
-    // selection, so it belongs in the asserted shape rather than being loosened
-    // away with `objectContaining`.
+    // `toggleOpen` comes only with a real click, which tells it apart from the context menu, so
+    // assert it exactly.
     expect(onSelect).toHaveBeenCalledWith({
       meta: false,
       shift: false,
@@ -267,12 +256,8 @@ describe("the row's own click", () => {
 
 describe("the T-number", () => {
   it("copies itself, and leaves the selection alone", async () => {
-    // A T-number is only worth having because it travels — into a commit
-    // message, a comment, the next session's prompt — so the chip printing it
-    // is the control that copies it. The `stopPropagation` is the half that
-    // has to be pinned: the row underneath is the selection control, so
-    // without it, copying a reference out of a six-row selection would
-    // silently collapse that selection to one row.
+    // The T-number chip copies; `stopPropagation` must hold, or copying collapses a
+    // multi-selection.
     const onSelect = vi.fn();
     render(
       <TaskRow
@@ -371,10 +356,8 @@ describe("row-click selection", () => {
   });
 
   /**
-   * `TaskContextMenu`'s `onOpen` routes through `rowClick` to take the
-   * selection (gotcha #9) and passes no `toggleOpen`. Without that flag,
-   * right-clicking the row you are reading would shut the pane underneath the
-   * menu you just opened.
+   * The context menu's `onOpen` passes no `toggleOpen` (gotcha #9), or right-click would shut the
+   * open pane.
    */
   it("does not toggle for the context menu taking the selection", () => {
     useTaskStore.setState({ selectedId: "c" } as never);
@@ -384,12 +367,7 @@ describe("row-click selection", () => {
     expect(useUiStore.getState().detailCollapsed).toBe(false);
   });
 
-  /**
-   * The half that would regress silently. ⌘/⇧-click builds a SET — a pane
-   * springing open on the first row of a six-row selection takes 300px away
-   * from the list still being picked from, and every test above would stay
-   * green while it happened.
-   */
+  /** ⌘/⇧-click builds a set, so it must not open a collapsed pane. */
   it("leaves a collapsed pane alone for a modifier-click, which is building a set", () => {
     for (const mods of [
       { meta: true, shift: false },

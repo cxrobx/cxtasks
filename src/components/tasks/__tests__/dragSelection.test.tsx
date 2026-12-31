@@ -1,17 +1,6 @@
 /**
- * What a drag carries when rows are selected.
- *
- * The board has two gestures that both start with pressing a row: build a set
- * (⌘/⇧-click) and drag it somewhere. They used to disagree — the drag read
- * `dragId` alone, so filing six selected tasks into a section moved one and
- * left the other five where they were, with the selection still lit as if it
- * had all worked. That is the failure these pin: not an error, a silent
- * shortfall you only notice later, going through the section that should have
- * held them.
- *
- * The other half is the boundary. A drag that starts OUTSIDE the set must not
- * be adopted by it, or there is no way to move one task without first tearing
- * down a selection you still want.
+ * Pins that dragging a selected row moves the whole set (it once moved one silently),
+ * and a drag starting outside the set is not adopted by it.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";

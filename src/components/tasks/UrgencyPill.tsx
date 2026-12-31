@@ -23,11 +23,8 @@ const TONES: Record<UrgencyLevel, string> = {
 };
 
 /**
- * The iPhone's urgency pill, in the header of Today. It counts what most needs
- * you, and a click shows only those rows; a second click shows the rest again.
- *
- * Rendered on Today only, so leaving the view drops the filter with it. A new
- * chip, search or grouping drops it too: each is you asking a new question.
+ * The urgency pill on Today only, filtering to what most needs you; leaving, searching or
+ * regrouping drops it.
  */
 export function UrgencyPill() {
   const tasks = useTaskStore((s) => s.tasks);

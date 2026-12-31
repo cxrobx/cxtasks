@@ -8,16 +8,9 @@ import type { BudgetStatus, Task } from "@/types/task";
 import type { RunQuestion } from "@/lib/runCompletion";
 
 /**
- * Ask, on the Mac: the iPhone's `AskViewModel`, over the same verbs.
- *
- * Every rule here is the phone's, so the two read the same way. The one that
- * differs is the machine. The phone always talks to the mini, which opened the
- * thread and can describe it (`ask_thread`). This app may be on ANOTHER Mac,
- * where that verb answers null: there the reply is read off the run row, which
- * is where the mini puts it and which syncs (`waitsForSync`).
- *
- * The list of turns is this Mac's own. The tasks, runs and threads behind it
- * are shared, as they always were.
+ * The iPhone's `AskViewModel` over the same verbs. This may be another Mac, where `ask_thread`
+ * answers null,
+ * so the reply is read off the synced run row (`waitsForSync`). The turn list is per Mac.
  */
 interface AskState {
   turns: AskTurn[];

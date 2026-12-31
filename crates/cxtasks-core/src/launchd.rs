@@ -1,9 +1,5 @@
-//! LaunchAgent install/uninstall for `cxtasks-runner`.
-//!
-//! Ported from cxmail's `launchd.rs`. The important inherited detail is the
-//! exit-code-36 branch: `launchctl bootstrap` returns 36 (EALREADY) when the
-//! job is already loaded, which is success, not failure — treating it as an
-//! error makes re-installs look broken.
+//! LaunchAgent install/uninstall for `cxtasks-runner`. `launchctl bootstrap` returns 36 (EALREADY)
+//! when the job is already loaded, which is success, not failure.
 
 use crate::error::AppError;
 use std::path::PathBuf;

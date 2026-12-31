@@ -1,36 +1,9 @@
-//! Tags — shared labels, many-to-many with tasks.
-//!
-//! Distinct from `tasks.project`, which is one free-text field per task and
-//! answers "where does this live". A tag answers "what kind of thing is this"
-//! and crosses projects: `#waiting-on-someone`, `#quick-win`, `#billable` are
-//! all orthogonal to which repo the work is in.
-//!
-//! Names are compared case-insensitively (`COLLATE NOCASE` + a UNIQUE index), so
-//! `Billable` and `billable` are the same tag. Without that you end up with
-//! three spellings of the same label and filtering silently misses rows.
-//!
-//! # A label is curated; the list is short
-//!
-//! Until v32 a tag existed because someone put it on a task, and the result was
-//! 128 tags for about 500 tasks, 59 of them on exactly one. Guards against
-//! near-duplicates slowed that down and never made the list worth reading. So a
-//! label now has to be LISTED (`tags.listed`, set only by `set_tag_listed`,
-//! which only the Mac app calls) before anything shows or offers it.
-//!
-//! * [`VISIBLE`] is the one rule for what a caller sees: listed labels, people
-//!   (`@sam`) and [`SYSTEM_TAGS`]. [`list_with_counts`], [`for_task`] and
-//!   [`by_task`] all apply it, so no client needs a copy.
-//! * An unlisted tag is hidden, never stripped. It stays on its tasks, text
-//!   search still finds them by it, and listing the name again brings it all
-//!   back. [`set_for_task`] therefore replaces only the VISIBLE set: its caller
-//!   was never shown the rest and cannot mean to remove it.
-//! * [`attach`] stays permissive, because sync replays old intents through it
-//!   and one refusal stops the whole queue. The refusal for agents is in the
-//!   MCP, through [`is_usable`].
-//!
-//! [`gc`] deletes an UNLISTED tag that no task carries. It keys on having no
-//! `task_tags` rows, never on [`TagWithCount::open_count`]: a tag on three
-//! finished tasks counts 0 open while still labelling your archive.
+//! Tags: case-insensitive labels, many-to-many. Only listed tags (set solely by `set_tag_listed`,
+//! Mac app), people (`@sam`) and [`SYSTEM_TAGS`] are [`VISIBLE`].
+//! Unlisted tags are hidden, never stripped; [`set_for_task`] replaces only the VISIBLE set.
+//! [`attach`] stays permissive because sync replays intents through it and one refusal stops the
+//! queue; the MCP refuses agents via [`is_usable`].
+//! [`gc`] deletes unlisted tags with no `task_tags` rows, never by open count.
 
 use crate::error::AppError;
 use rusqlite::{params, params_from_iter, Connection};
@@ -69,12 +42,8 @@ pub fn normalize(raw: &str) -> String {
         .to_lowercase()
 }
 
-/// A PERSON is a tag whose name starts with `@` — `@sam`, `@dana`. A
-/// convention on the existing table, not a column and not a contacts book
-/// (invariant 29): the question it answers is "which of my open work involves
-/// this person", and a tag already answers "which tasks carry this label"
-/// with a facet, a chip, a sidebar row and sync, all for free. The `@` is the
-/// whole convention; everything else is ordinary tag machinery.
+/// A PERSON is a tag starting with `@`, a convention on tags rather than a column or contacts book
+/// (invariant 29).
 pub const PERSON_PREFIX: char = '@';
 
 pub fn is_person(name: &str) -> bool {
@@ -291,10 +260,7 @@ pub fn set_for_task(conn: &Connection, task_id: &str, names: &[String]) -> Resul
             attach(conn, task_id, name)?;
         }
     }
-    // AFTER the re-attach, never before: this clears the task's tags first, so
-    // collecting in between would delete a tag that is about to be put straight
-    // back — surviving only because `upsert` would recreate it, but churning the
-    // row's id for anything holding one.
+    // Run `gc` AFTER re-attaching, or a tag about to be restored is deleted and its id churns.
     gc(conn)?;
     Ok(())
 }
@@ -343,11 +309,8 @@ pub fn has(conn: &Connection, task_id: &str, raw_name: &str) -> Result<bool, App
     Ok(n > 0)
 }
 
-/// Ids of tasks involving ANY of these people — `sam`, `@sam` and `@Sam`
-/// all mean the tag `@sam`. An empty list, or a `*`, means "any person at
-/// all", which is what the October check asks: of the quarter's closed work,
-/// how much had a person on it. OR rather than AND, unlike [`task_ids_with_all`]:
-/// "Sam or Dana" is the natural question and "Sam and Dana" is rare.
+/// Tasks involving ANY of these people (`sam`, `@sam`, `@Sam` are one tag); empty or `*` means
+/// anyone. OR, unlike [`task_ids_with_all`].
 pub fn task_ids_with_any_person(
     conn: &Connection,
     people: &[String],
@@ -377,23 +340,8 @@ pub fn task_ids_with_any_person(
     Ok(rows)
 }
 
-/// Drop every unlisted tag that is no longer on any task. Returns how many went.
-///
-/// See the module header for why this is deletion rather than hiding: a tag
-/// only ever exists because something attached it, so one with no pairings left
-/// is spent. Callers don't opt in — this is wired into the write paths that can
-/// orphan a tag ([`detach`], [`set_for_task`], and hard task deletion), so it
-/// runs for the app, the MCP and the runner alike without any of them knowing.
-///
-/// **Hooked into the writes rather than run as a sweep at startup** on purpose.
-/// A startup sweep would leave a tag sitting in the sidebar for the rest of the
-/// session after you strip it off the last task, which is precisely the
-/// staleness this exists to remove — you'd watch a `0` linger until relaunch.
-///
-/// Safe under the binary skew this DB always has: a leftover older binary
-/// simply doesn't collect, so a stale tag survives until the next write that
-/// does. That is the old behaviour, not a broken one — there is nothing to
-/// backfill and no way for the two to disagree about a tag that still has rows.
+/// Delete unlisted tags on no task, hooked into writes ([`detach`], [`set_for_task`], hard delete)
+/// rather than startup so a stale tag doesn't linger. Old binaries just don't collect.
 pub fn gc(conn: &Connection) -> Result<usize, AppError> {
     let n = conn.execute(
         "DELETE FROM tags
@@ -404,12 +352,7 @@ pub fn gc(conn: &Connection) -> Result<usize, AppError> {
     Ok(n)
 }
 
-/// How many tasks carry this tag, closed and hidden ones included.
-///
-/// Deliberately NOT [`TagWithCount::open_count`]: this is what the delete
-/// confirm quotes, and it has to describe everything the delete would actually
-/// strip. Quoting the open count would promise "this affects 1 task" while
-/// silently unlabelling nine finished ones.
+/// Counts closed and hidden tasks too, since the delete confirm must describe everything it strips.
 pub fn usage_count(conn: &Connection, raw_name: &str) -> Result<i64, AppError> {
     let name = normalize(raw_name);
     Ok(conn.query_row(
@@ -421,13 +364,8 @@ pub fn usage_count(conn: &Connection, raw_name: &str) -> Result<i64, AppError> {
     )?)
 }
 
-/// Every task's tag names, keyed by task id — one query for the whole board.
-///
-/// The list renders tags per row, and asking per row is N+1. This is the same
-/// shape `deps::blocked_task_ids` already uses for the blocked badge: one
-/// derived lookup fetched alongside the tasks, not a field on [`Task`].
-///
-/// Not filtered to live tasks, so the Trash and the Archive keep their labels.
+/// All tasks' tag names in one query (avoids N+1). Not filtered to live, so Trash and Archive keep
+/// labels.
 pub fn by_task(conn: &Connection) -> Result<HashMap<String, Vec<String>>, AppError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT tt.task_id, g.name
@@ -445,12 +383,8 @@ pub fn by_task(conn: &Connection) -> Result<HashMap<String, Vec<String>>, AppErr
     Ok(map)
 }
 
-/// Delete a tag everywhere. The `task_tags` rows cascade.
-///
-/// For the case [`gc`] can't reach: a tag that IS still on tasks, which you
-/// want gone from all of them at once. Destructive by design — it unlabels
-/// every task carrying it — so the caller is expected to have confirmed against
-/// [`usage_count`] first.
+/// Delete a tag from every task (cascades); the caller should confirm against [`usage_count`]
+/// first.
 pub fn delete(conn: &Connection, raw_name: &str) -> Result<(), AppError> {
     let name = normalize(raw_name);
     conn.execute("DELETE FROM tags WHERE name = ?1 COLLATE NOCASE", params![name])?;
@@ -591,10 +525,7 @@ mod tests {
         assert_eq!(list_with_counts(reveal(&conn)).unwrap()[0].open_count, 1);
     }
 
-    /// The inverse of the old `a_tag_with_no_tasks_still_lists_at_zero`. A tag
-    /// exists only because something attached it (see the module header), so
-    /// once nothing carries it there is nothing to keep — it is collected, not
-    /// listed at zero.
+    /// A tag with no tasks is collected, not listed at zero.
     #[test]
     fn a_tag_with_no_tasks_left_is_collected_not_listed() {
         let conn = test_conn();

@@ -1,8 +1,5 @@
-//! This host's pairing state, in `app_meta`.
-//!
-//! Every key here is refused by the snapshot serializer (`sync_*` by prefix),
-//! because it describes a NODE rather than the data: copying it to a peer would
-//! tell that peer it is paired with itself.
+//! This host's pairing state in `app_meta`. `sync_*` keys are never snapshotted: they describe a
+//! NODE.
 
 use rusqlite::Connection;
 
@@ -25,12 +22,7 @@ pub const KEY_LAST_PULL_AT: &str = "sync_last_pull_at";
 /// because copying it produces two canonical nodes.
 pub const KEY_ROLE: &str = "role";
 
-/// Does this node SERVE the truth rather than push toward it?
-///
-/// The canonical node keeps no outbox. A local host records its intents and
-/// pushes them; the canonical applies what it is given and answers snapshots,
-/// so intents recorded there would be drained by nobody and the table would
-/// grow without bound. One role, one direction.
+/// Does this node SERVE the truth? The canonical node keeps no outbox, which nobody would drain.
 pub fn is_canonical(conn: &Connection) -> bool {
     matches!(meta::get(conn, KEY_ROLE).ok().flatten().as_deref(), Some("canonical"))
 }
@@ -44,11 +36,7 @@ pub fn set_canonical(conn: &Connection, canonical: bool) -> Result<(), AppError>
     }
 }
 
-/// Is sync switched on here?
-///
-/// Read on every dispatched verb, so it is one indexed `app_meta` lookup and
-/// nothing more. **Absent means off**, which is what keeps a database that has
-/// never seen sync on exactly the path it has always taken.
+/// One indexed lookup, read on every verb. **Absent means off**.
 pub fn enabled(conn: &Connection) -> bool {
     matches!(meta::get(conn, KEY_ENABLED).ok().flatten().as_deref(), Some("1"))
 }
@@ -85,31 +73,16 @@ pub fn set_pushed_through(conn: &Connection, seq: i64) -> Result<(), AppError> {
     meta::set(conn, KEY_PUSHED_THROUGH, &seq.to_string())
 }
 
-/// Where the PEER's bearer token lives.
-///
-/// A file, and specifically a file **outside the data directory**, for two
-/// reasons that both bite. It must not go in `app_meta`: that table is copied
-/// into every `.backup`, printed by every debugging `SELECT *`, and — now that
-/// sync exists — the allowlist is the only thing standing between a secret and
-/// every peer that pulls a snapshot. And it must not sit under the data root
-/// either, because the root is what `.backup` and `CXTASKS_DATA_DIR` move
-/// around wholesale.
-///
-/// Beside the server's own tokens, which is where somebody would look for it.
+/// The PEER's bearer token file, **outside the data directory**: `app_meta` is copied into backups
+/// and could sync, and the data root is moved wholesale.
 pub fn peer_token_path() -> std::path::PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(".config/cxtasks/peer-token")
 }
 
-/// The peer's token, or an error naming the file.
-///
-/// **This is not the same secret as this node's own token**, and conflating the
-/// two is not a theoretical mistake: the first cut of `/sync/reconcile`
-/// authenticated to the peer with the local server's token, and because the
-/// peer rejects the request before reading the body, a large push died as
-/// `Broken pipe (os error 32)` — which reads as a network fault and sends you
-/// to the wrong layer entirely.
+///  *Not this node's own token**: using it makes large pushes die as `Broken pipe (os error 32)`,
+/// *which looks like a network fault.
 pub fn peer_token() -> Result<String, AppError> {
     let path = peer_token_path();
     let raw = std::fs::read_to_string(&path).map_err(|e| {
@@ -159,22 +132,9 @@ pub fn unpair(conn: &Connection) -> Result<(), AppError> {
         conn.execute("DELETE FROM app_meta WHERE key = ?1", [key])?;
     }
     conn.execute("DELETE FROM sync_outbox", [])?;
-    // **The peer's token file is deliberately NOT removed here.**
-    //
-    // It lives at a fixed path under `$HOME`, which no test can redirect —
-    // `paths.rs` memoizes its root from a process-global env var precisely
-    // because doing otherwise races the rest of the suite. So a `remove_file`
-    // in this function is not scoped to the caller's database at all: an
-    // ordinary `cargo test` run reaches out of its sandbox and deletes the
-    // REAL credential belonging to a live pairing. That is not hypothetical.
-    // It happened, and it presented an hour later as a reconcile failing with
-    // "could not read the peer's token", long after anything connected it to
-    // having run the tests.
-    //
-    // A token with no peer is inert — nothing reads it without
-    // `sync_peer_url`, which this function has just cleared. Removing the file
-    // is the operator-facing script's job (`scripts/sync-control.sh unpair`),
-    // where deleting something under `$HOME` is what the user asked for.
+    //  *The peer's token file is deliberately NOT removed here**: it is at a fixed path under
+    // *`$HOME`, so `cargo test` would delete the REAL credential of a live pairing (it happened).
+    // Without `sync_peer_url` it is inert; `scripts/sync-control.sh unpair` removes it.
     crate::sync::leases::clear(conn)
 }
 
@@ -205,16 +165,8 @@ mod tests {
         assert_eq!(pending, 1, "pause must not discard un-pushed work");
     }
 
-    /// **Going back to standalone leaves a database that is fully standalone.**
-    ///
-    /// This is the question worth being able to answer before pairing, not
-    /// after: the Mac was never a thin cache — that was rejected precisely so
-    /// this would be true — so "come back to local" has to mean the database
-    /// behaves exactly as it did before, not that it merely stops syncing.
-    ///
-    /// Three things behave differently while paired, and all three must revert:
-    /// the dispatch wrapper records intents, `claim_short_id` respects a lease
-    /// ceiling, and `purge_expired` refuses to run.
+    ///  *Unpairing must leave a fully standalone database**: intent recording, the `claim_short_id`
+    /// *lease ceiling and `purge_expired`'s refusal must all revert.
     #[test]
     fn unpairing_restores_every_behaviour_that_pairing_changed() {
         let mut conn = test_conn();

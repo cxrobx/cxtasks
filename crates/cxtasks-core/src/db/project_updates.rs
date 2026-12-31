@@ -1,31 +1,7 @@
-//! Project status updates — the written record behind every health change.
-//!
-//! # Why there is no health setter
-//!
-//! `projects.health` is written in exactly one place: [`post`], which inserts an
-//! update row and moves the dot in the same call. There is deliberately no
-//! `set_health(project, health)` anywhere in the codebase, and adding one is the
-//! thing to reconsider rather than the obvious convenience.
-//!
-//! The reason is what the GSD system is *for*. A health dot that can be flipped
-//! without saying why decays into decoration within a month: everything is green
-//! because nobody wrote down what "green" was standing on, and the board stops
-//! being an accountability mechanism and becomes a set of lights someone
-//! remembered to click. Forcing the two writes to travel together means the
-//! answer to "why is this at risk" is always one click away, and the answer to
-//! "when did we last actually look at this" is a timestamp rather than a guess.
-//!
-//! This is the same split as [`crate::db::comments`] versus `tasks.body`:
-//! `projects.health` is the current claim, `project_updates` is the history that
-//! produced it.
-//!
-//! # Keyed by name
-//!
-//! Rows are keyed by project **name**, matching `sections.project`, which makes
-//! two cascades in [`crate::db::projects`] mandatory rather than optional —
-//! `rename` carries these rows with it, and `delete` removes them. Without the
-//! second, deleting project "X" and later creating a new "X" resurrects the old
-//! project's log under the new one.
+//! Project status updates. `projects.health` is written only by [`post`] with an update row; do not
+//! add `set_health`, or health decays into unexplained decoration.
+//! Rows are keyed by project name, so [`crate::db::projects`] `rename` must carry them and `delete`
+//! remove them, or a new same-named project inherits the old log.
 
 use crate::error::AppError;
 use rusqlite::{params, Connection};
@@ -64,11 +40,7 @@ fn row_to_update(r: &rusqlite::Row) -> rusqlite::Result<ProjectUpdate> {
     })
 }
 
-/// Post an update, optionally moving the project's health.
-///
-/// `health = None` records a note without changing the status — useful, and the
-/// reason `projects.health` isn't simply derived from the newest row: "we're
-/// still blocked on legal" shouldn't have to restate a status to be filed.
+/// `health = None` records a note without restating status.
 pub fn post(
     conn: &Connection,
     raw_project: &str,
@@ -102,10 +74,7 @@ pub fn post(
         a => a,
     };
 
-    // Posting an update about a project nobody has filed a task into yet must
-    // work — that's how a project gets started from a session. Same reasoning as
-    // `tasks::create`: without this the update log exists but the project has no
-    // row on the board it's supposed to be reporting to.
+    // Posting about a project with no tasks must work, so ensure it has a board row.
     crate::db::projects::ensure_exists(conn, &project)?;
 
     if let Some(h) = health {
@@ -134,14 +103,7 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<ProjectUpdate>, AppErro
     }
 }
 
-/// A project's log, **newest first** — the opposite of `comments::for_task`.
-///
-/// A task's comment log reads top-down as a story you're catching up on; a
-/// status log is read to answer "what's the latest", so the latest goes first.
-///
-/// `rowid` is the tiebreaker for the same reason as gotcha #12: millisecond
-/// stamps still tie under a tight loop, and `id` is a random UUID, so without it
-/// several updates posted in one second come back in arbitrary order.
+/// Newest first (unlike `comments::for_task`). `rowid` breaks millisecond ties (gotcha #12).
 pub fn for_project(
     conn: &Connection,
     raw_project: &str,
@@ -181,10 +143,8 @@ mod tests {
     use crate::db::comments::{AUTHOR_CLAUDE, AUTHOR_ME};
     use crate::db::schema::test_conn;
 
-    /// Same shape as `comments::add_and_read_in_chronological_order`, and for the
-    /// same reason: a test that sleeps between inserts passes against broken
-    /// ordering. Eight in a tight loop is what actually exercises the `rowid`
-    /// tiebreaker.
+    /// A tight loop of eight inserts exercises the `rowid` tiebreaker; sleeping between them would
+    /// pass broken ordering.
     #[test]
     fn the_log_reads_newest_first_even_within_one_millisecond() {
         let conn = test_conn();

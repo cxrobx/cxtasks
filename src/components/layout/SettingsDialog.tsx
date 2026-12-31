@@ -20,19 +20,9 @@ import { JevSettingsPanel } from "./JevSettings";
 import { SyncSettings } from "./SyncSettings";
 
 /**
- * App settings.
- *
- * Behind a dialog rather than pinned in the sidebar, which is where the
- * transparency control started. A control you set once and then live with does
- * not deserve permanent real estate in the one pane that is always on screen —
- * it pushed the budget panel down and read as a debug affordance.
- *
- * The dialog deliberately does NOT dim the app behind it. Every control in here
- * changes how the window itself looks, so the thing being adjusted has to stay
- * visible while adjusting it; a standard scrim would black out the exact
- * surface the slider is moving. That is also why the panel is opaque
- * (`bg-elevated`) — at high transparency an translucent settings panel over a
- * translucent window is two sheets of glass and no readable text.
+ * App settings. The dialog deliberately does NOT dim the app, since its controls change the
+ * window's look;
+ * the panel is opaque (`bg-elevated`) so text stays readable at high transparency.
  */
 const THEMES = [
   { value: "light", label: "Light", icon: Sun },
@@ -300,11 +290,7 @@ export function SettingsDialog() {
             </section>
           )}
 
-          {/* Sync sits BELOW appearance rather than in its own sheet. It is
-              read far more often than it is changed — "is it talking to the
-              node, and is anything stuck" — and the answer belongs somewhere
-              you already know how to reach, especially the Pause and Unpair
-              controls, which exist for moments when something feels wrong. */}
+          {/* Sync sits below appearance so its status, Pause and Unpair controls are easy to reach. */}
           <section className="mt-4 border-t border-border pt-3.5">
             <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-content-faint">
               Sync
@@ -312,10 +298,8 @@ export function SettingsDialog() {
             <SyncSettings />
           </section>
 
-          {/* Below sync, because sync is what makes a second host possible and
-              reading top to bottom is then the order the thing was built in.
-              Read far more often than changed: the question is almost always
-              "why has nothing run", not "let me reconfigure the NAS". */}
+          {/* Below sync, which makes a second host possible; mostly read to ask why nothing has
+              run. */}
           <section className="mt-4 border-t border-border pt-3.5">
             <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-content-faint">
               Jev

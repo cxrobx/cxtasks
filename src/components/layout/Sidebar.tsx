@@ -82,23 +82,16 @@ type ViewRow = {
   hue: Hue;
   countKey?: "inbox" | "today" | "waiting" | "in_review" | "monitors";
   /**
-   * Other views this row stays lit for, because they are reached from *inside*
-   * it rather than from the sidebar.
-   *
-   * Without this the nav goes blank the moment you switch to the Trash segment
-   * — nothing highlighted, so the sidebar stops answering "where am I".
+   * Other views this row stays lit for, reached from inside it (such as Trash), so the nav doesn't
+   * go blank.
    */
   covers?: ViewName[];
 };
 
 /**
- * The views you work in, in the order they ship.
- *
- * **The default order, not the order** — this list is a sort domain that
- * `uiStore.viewOrder` permutes (see `orderViews`). Which views exist is always
- * this constant's answer; storage only ever says in what sequence. So adding a
- * row here is enough: it appears for everyone, including anyone who has already
- * dragged their sidebar into a different shape.
+ * The **default** order; `uiStore.viewOrder` permutes it (see `orderViews`). This constant decides
+ * which views exist,
+ * so a new row appears for everyone, including users who reordered.
  */
 const VIEWS: ViewRow[] = [
   // First, above Inbox: the board is the question you ask before "what's on my
@@ -106,40 +99,25 @@ const VIEWS: ViewRow[] = [
   { key: "gsd", label: "GSD", icon: Target, hue: "red" },
   { key: "inbox", label: "Inbox", icon: Inbox, hue: "blue", countKey: "inbox" },
   { key: "today", label: "Today", icon: Sun, hue: "amber", countKey: "today" },
-  // What is held back and by what — a start date, a tripwire, another task, a
-  // written block. The ONE "not yet" list: Upcoming used to sit above this row
-  // and held almost exactly the same tasks (25 of its 28, measured), so the
-  // sidebar was asking the same question twice and neither answer was whole.
-  // Oldest first, because age is what this list exists to show.
+  // The ONE "not yet" list: start date, tripwire, another task or written block. Oldest first, to
+  // show age.
   { key: "waiting", label: "Waiting", icon: Hourglass, hue: "sand", countKey: "waiting" },
   { key: "in_review", label: "In Review", icon: Wand2, hue: "purple", countKey: "in_review" },
   // Standing checks. Their own row because a monitor is infrastructure, not
   // a todo — mixed into the Inbox, a recurring report taught you to skim past
   // both. The badge counts FIRED monitors only; a fired one is also on Today.
   { key: "monitors", label: "Monitors", icon: RefreshCw, hue: "orange", countKey: "monitors" },
-  // "Open" is everything not HELD. A future due date is a deadline, not a
-  // start date, so dated work belongs here from the day it is filed — hiding
-  // it until the morning it falls due is how a deadline becomes a surprise.
+  // "Open" is everything not HELD. A future due date is a deadline, not a start date, so dated
+  // work shows from filing.
   // `View::All` still exists backend-side for project drill-downs.
   { key: "open", label: "Open", icon: ListTodo, hue: "teal" },
   { key: "done", label: "Done", icon: CheckCircle2, hue: "green" },
 ];
 
 /**
- * Views that sit below the divider, in a fixed order you cannot drag.
- *
- * The divider is a claim — work lives above this line, and below it is where
- * you go to get something back — so a row that could be dragged across it would
- * turn a boundary into a line that happens to sit above one particular row.
- * These are anchored instead, and they carry no drag handlers at all, so there
- * is no gesture that appears to work and then refuses.
- *
- * Archive and Trash are ONE destination with two segments inside it (see
- * `TaskList`'s hidden header), not two rows. Two permanent rows was a lot of
- * standing furniture for two places you only visit when something has gone
- * wrong or gone away — and the segmented control puts the distinction where
- * it's actually legible: side by side, at the moment you're looking at
- * set-aside work and deciding which kind it is.
+ * Views below the divider, fixed and not draggable (no drag handlers), so work stays above the
+ * line.
+ * Archive and Trash are ONE destination with two segments (see `TaskList`'s hidden header).
  */
 const PINNED_VIEWS: ViewRow[] = [
   { key: "archive", label: "Archive", icon: Archive, hue: "grey", covers: ["trash"] },
@@ -150,14 +128,9 @@ const VIEW_KEYS = VIEWS.map((v) => v.key);
 
 export function Sidebar() {
   /**
-   * The inline "new node" field, or null when it's closed.
-   *
-   * `parent` is what makes one input serve both affordances: the header's `+`
-   * opens it with `null` (a top-level AREA — the sidebar's outer list is areas,
-   * and an unclassified node must never start demanding a completion date),
-   * while an area's "New project inside…" opens it with that area's name and
-   * files a PROJECT under it. One field, one commit path, no way for the two to
-   * drift.
+   * The inline "new node" field, or null. `parent` null (header `+`) creates a top-level AREA, so
+   * no node
+   * demands a completion date; an area's "New project inside…" files a PROJECT under it.
    */
   const [newProject, setNewProject] = useState<{
     value: string;
@@ -165,11 +138,8 @@ export function Sidebar() {
   } | null>(null);
   const [projectError, setProjectError] = useState<string | null>(null);
   /**
-   * Names created in this session. A new node is empty by definition, so
-   * without this it would vanish the moment you clicked away from it — with no
-   * row left to drop anything on (2026-09-26, "Products"). Deliberately NOT
-   * persisted: it is a grace period for a node you just made, and a stored
-   * copy would become a setting that quietly undoes hiding.
+   * Names created this session, so an empty new node doesn't vanish. Deliberately NOT persisted:
+   * stored, it would become a setting that undoes hiding.
    */
   const [justCreated, setJustCreated] = useState<string[]>([]);
   /** Project whose target date is being edited inline, or null. */
@@ -236,11 +206,9 @@ export function Sidebar() {
   const [iconFor, setIconFor] = useState<IconTarget | null>(null);
 
   /**
-   * Labels are a short list the user keeps, so all of them show, even at zero.
-   * People show while they have open work. `activeTags` keeps a row that is
-   * filtering on screen, or closing its last task would leave the board
-   * narrowed by something you can't click off. System marks (`decision`,
-   * `agent-filed`) are in the filter strip, not here.
+   * All labels show, even at zero; people only with open work. `activeTags` keeps a filtering row
+   * visible so it
+   * can be clicked off. System marks (`decision`, `agent-filed`) live in the filter strip.
    */
   const shownTags = offeredTags(allTags, activeTags);
   const labelRows = shownTags.filter((t) => tagKind(t.name) === "label");
@@ -320,10 +288,9 @@ export function Sidebar() {
   /** What an area DRAWS beneath it. */
   const childrenOf = (area: Project) => allChildrenOf(area).filter((p) => isDrawn(p));
   /**
-   * Is `node` inside `ancestor`, at any depth? Areas nest to any depth since
-   * 2026-09-27, so a drop must never put a node inside its own subtree — that
-   * is a cycle, and a cycle takes the whole loop out of the sidebar. The walk
-   * is bounded, so a hand-edited cycle already in the data cannot hang it.
+   * Is `node` inside `ancestor` at any depth? A drop must never create a cycle, which drops the
+   * whole loop
+   * from the sidebar. The walk is bounded against existing cycles.
    */
   const isInside = (node: Project, ancestor: Project) => {
     let cur = byName(node.parent);
@@ -360,11 +327,7 @@ export function Sidebar() {
     else setProjectError(null);
   }
 
-  // "Repositories…" opens a sheet, and both deletes raise a confirm — neither
-  // of which an `NSMenu` item can do. The native menu therefore emitted an
-  // intent (`sidebar-project-repos`, `sidebar-delete-project`, …) and a
-  // `listen()` here translated it back into the real action. The menu is React
-  // now, so it calls these directly and the round trip is gone.
+  // The menu is React, so it calls these sheet and confirm actions directly.
 
   // The confirm spells out that the TASKS survive — that is invariant 11b, and
   // without saying so the word "delete" beside a project showing "4" reads as
@@ -377,11 +340,9 @@ export function Sidebar() {
     if (ok) await deleteProject(name);
   }
 
-  // The opposite message, because the opposite thing happens to the tasks.
-  // Deleting a project keeps them; deleting a tag reaches into every one of
-  // them and takes the label off. So the confirm reads the real usage count
-  // first: `open_count` from the sidebar would say "1 task" while unlabelling
-  // nine finished ones, and there is no undo for this (see `deleteTag`).
+  // Deleting a tag strips it from every task, so the confirm reads the real usage count:
+  // `open_count` would
+  // understate it, and there is no undo (see `deleteTag`).
   async function confirmDeleteTag(name: string) {
     let used = 0;
     try {
@@ -428,14 +389,9 @@ export function Sidebar() {
   }
 
   /**
-   * Can `dragged` be nested inside `target` by dropping it there?
-   *
-   * The target must be an area, not the dragged row, not its current parent (a
-   * drop that changes nothing), and not anywhere beneath the dragged row — that
-   * would be a cycle. An area holding projects is welcome: areas nest to any
-   * depth and carry everything under them (2026-09-27). The server enforces
-   * all of this either way; checking it here is what stops the row offering a
-   * drop that is certain to fail.
+   * The target must be an area, not the dragged row, its current parent or anything under it (a
+   * cycle).
+   * The server enforces this too; this stops offering a drop certain to fail.
    */
   function canNest(dragged: string, target: Project) {
     if (target.kind !== "area") return false;
@@ -445,13 +401,7 @@ export function Sidebar() {
     return !isInside(target, d);
   }
 
-  /**
-   * Nest `dragged` inside the area `target`, keeping what it is.
-   *
-   * An area stays an area — it goes in with everything under it. (Until
-   * 2026-09-27 an area was demoted to a project on the way in, because areas
-   * were always top-level; that is how pocketbuddy became a project.)
-   */
+  /** Nest `dragged` inside the area `target`, keeping what it is: an area stays an area. */
   async function nestProject(dragged: string, target: Project) {
     const err = await setProjectParent(dragged, target.name);
     if (err) return setProjectError(err);
@@ -462,12 +412,8 @@ export function Sidebar() {
   }
 
   /**
-   * Apply a project drag-drop.
-   *
-   * Removes the dragged name FIRST and only then looks up the target's index,
-   * which is what makes dragging up and dragging down both land where the
-   * insertion line was drawn — computing the destination against the original
-   * array is off by one in one of the two directions.
+   * Removes the dragged name FIRST, then finds the target index; the original array is off by one
+   * in one direction.
    */
   async function commitProjectDrop() {
     const order = projectRecords.map((p) => p.name);
@@ -484,10 +430,9 @@ export function Sidebar() {
       return;
     }
 
-    // Dropping BETWEEN rows moves the node to that row's level. This is the
-    // drag half of "pull it back out": drop Artist Advisory between two
-    // top-level areas and it is top-level again. A row inside the dragged
-    // subtree never offers a zone (see onDragOver), so this cannot loop.
+    // Dropping BETWEEN rows moves the node to that row's level. Rows in the dragged subtree offer
+    // no zone
+    // (see onDragOver), so this cannot loop.
     if (!same(d.parent, target.parent)) {
       const err = await setProjectParent(dragged, target.parent);
       if (err) return setProjectError(err);
@@ -506,12 +451,9 @@ export function Sidebar() {
   }
 
   /**
-   * Does `node`'s subtree hold the project you are standing in? A collapsed
-   * area still draws the path down to it — the sidebar's job is to answer
-   * "where am I", and hiding the one highlighted row leaves the whole nav with
-   * nothing selected. Derived at render rather than written back into the
-   * preference: a stored value that edits itself as you navigate is one you
-   * stop trusting. Bounded against a hand-edited cycle.
+   * Does the subtree hold the active project? A collapsed area still draws the path to it. Derived
+   * at render, never
+   * written into the preference, and bounded against a cycle.
    */
   function holdsActive(node: Project, guard = 0): boolean {
     if (activeProject === null || guard > 32) return false;
@@ -520,12 +462,9 @@ export function Sidebar() {
   }
 
   /**
-   * An area and everything drawn beneath it, one level deeper per step.
-   *
-   * Rendered BY the parent rather than filtered out of a flat map, so a node is
-   * drawn exactly once — under its parent — at whatever depth it sits. The
-   * count on each area's own row is unaffected by collapse: it already rolls up
-   * every level server-side.
+   * An area and everything beneath it, rendered by its parent so each node is drawn once. The
+   * count already
+   * rolls up every level server-side.
    */
   function renderArea(area: Project, depth: number, guard: number): React.ReactNode {
     if (guard > 32) return null;
@@ -561,13 +500,8 @@ export function Sidebar() {
   }
 
   /**
-   * Apply a view drag-drop.
-   *
-   * Same shape as `commitProjectDrop` — remove the dragged key FIRST, then look
-   * up the target's index, which is what makes dragging up and dragging down
-   * both land on the insertion line that was drawn. The one difference is where
-   * it writes: there is no `views` table, so this is a `uiStore` preference
-   * rather than a backend call, and there is nothing to roll back on failure.
+   * Same remove-first shape as `commitProjectDrop`, but writes a `uiStore` preference: there is no
+   * `views` table.
    */
   function commitViewDrop() {
     const order = orderedViews.map((v) => v.key);
@@ -584,14 +518,7 @@ export function Sidebar() {
     setViewOrder(keys);
   }
 
-  /**
-   * One view row's button.
-   *
-   * Shared by the reorderable rows and the pinned ones so the two cannot drift
-   * apart visually. A pinned row that looked even slightly different would read
-   * as disabled rather than as anchored, which is the wrong claim — Archive is
-   * perfectly clickable, it just doesn't move.
-   */
+  /** Shared by reorderable and pinned rows, so a pinned row never looks disabled. */
   function viewButton(
     v: ViewRow,
     drag?: {
@@ -613,10 +540,9 @@ export function Sidebar() {
         className={cn(
           "flex w-full items-center gap-2 rounded-md px-2 py-[5px] text-left",
           "transition-colors duration-75",
-          // Selection is a neutral ink lift, not the accent — `--selected` in
-          // globals.css carries the reasoning. Only the FILL changed: the
-          // label, icon and count keep the strengths they had on the blue
-          // slab, spelled as ink so light mode isn't white-on-white.
+          // Selection is a neutral ink lift, not the accent (see `--selected` in globals.css);
+          // text is spelled as ink
+          // so light mode isn't white-on-white.
           selected
             ? "bg-selected text-content"
             : "text-content-secondary hover:bg-content/5"
@@ -717,19 +643,9 @@ export function Sidebar() {
   );
 
   /**
-   * One sidebar row — an area, or a project nested under one.
-   *
-   * The two share a renderer because they are the same affordance (click to
-   * scope the list, drag to reorder, right-click to manage) and differ only in
-   * what the menu can offer and how the row is marked. Splitting them into two
-   * components is how the drag handling, the rename hook-up and the selected
-   * styling end up subtly different for the half you touched last.
-   *
-   * `disclosure` is passed ONLY for an area that actually holds projects, and
-   * that is the whole rule for whether a chevron appears: it replaces the folder
-   * icon rather than sitting beside it, so the leading glyph answers "does this
-   * hold anything" without costing a second column — and an area holding nothing
-   * keeps its folder rather than growing a control that would change nothing.
+   * One sidebar row, area or nested project, shared so drag, rename and selection can't drift.
+   * `disclosure` is passed ONLY for an area that holds projects; its chevron replaces the folder
+   * icon.
    */
   function projectRow(
     p: Project,
@@ -740,11 +656,8 @@ export function Sidebar() {
     const editingThis =
       renaming?.kind === "project" && renaming.original === p.name;
     const closed = p.closed_at !== null;
-    // What the row wears when nothing is chosen: a PROJECT's target takes an
-    // automatic colour, an area's folder stays ink — colouring every area made
-    // the list read as confetti (Chris, 2026-09-27). A chosen icon or colour
-    // (the Icon & Colour picker) overrides both; a closed project goes back to
-    // ink, since colour is how the live ones are told apart.
+    // Default look: a project's target takes an automatic colour and an area's folder stays ink.
+    // A chosen icon or colour overrides both; a closed project goes back to ink.
     const customised = p.icon !== null || p.color !== null;
     const nodeIcon = (
       <NodeIcon
@@ -798,13 +711,9 @@ export function Sidebar() {
             return;
           }
           e.preventDefault();
-          // Where in the row the pointer is decides the drop. On a row that
-          // can take the dragged one, the middle half nests it and the outer
-          // quarters still reorder; everywhere else it is the half the
-          // pointer is in, above or below. Without the edges, the last slot
-          // in the list is unreachable — every drop would be "before the row
-          // you're over" — and without the middle there is no way to put a
-          // project into an area by hand at all.
+          // On a nestable row the middle half nests and the outer quarters reorder; elsewhere the
+          // half decides above or below.
+          // Without edges the last slot is unreachable.
           const box = e.currentTarget.getBoundingClientRect();
           const y = (e.clientY - box.top) / box.height;
           const nest = canNest(dragProject, p) && y > 0.25 && y < 0.75;
@@ -829,11 +738,8 @@ export function Sidebar() {
           renameField
         ) : (
           <MenuRoot>
-            {/* The row's PAINT lives on the trigger, not on the button inside
-                it. The marker is its own element — a chevron button nested in
-                the row button would be invalid HTML and swallow the row's own
-                click — so the selected background has to belong to the thing
-                that spans both, or the highlight stops short of the icon. */}
+            {/* The row's paint lives on the trigger, spanning the chevron, which can't be nested
+                inside the row button. */}
             <MenuTrigger
               className={cn(
                 "flex items-center rounded-md transition-colors duration-75",
@@ -846,13 +752,9 @@ export function Sidebar() {
               // tree rather than as one slab with offset text.
               style={depth > 0 ? { marginLeft: depth * 16 } : undefined}
             >
-              {/* The chevron is lifted OUT of the row button only when there is
-                  one to draw. Everywhere else the marker stays inside it, so the
-                  common row keeps a click target that runs the full width — a
-                  30px dead zone in front of every project name is the price of
-                  hoisting an icon that isn't a control. Its padding is the row's
-                  left inset plus the 8px that is otherwise the flex gap, so the
-                  label lands in the same column either way. */}
+              {/* The chevron is hoisted out of the row button only when drawn, so other rows stay
+                  clickable full width.
+                  Its padding keeps the label in the same column. */}
               {disclosure && (
                 <button
                   type="button"
@@ -899,13 +801,9 @@ export function Sidebar() {
                   closed && !selected && "text-content-faint line-through"
                 )}
               >
-                {/* The icon is the kind, at a glance: a folder holds things, a
-                    target is something you finish. An area with projects trades
-                    the plain folder for the chevron above — which says the same
-                    thing and can also put them away — but a CHOSEN icon is
-                    drawn beside the chevron: it names the thing, not its kind,
-                    and hiding it on exactly the areas that hold the most would
-                    defeat choosing one. */}
+                {/* Folder holds things, target gets finished. An area with projects shows the
+                    chevron instead,
+                    but a CHOSEN icon is still drawn beside it. */}
                 {(!disclosure || customised) && nodeIcon}
                 <span className="flex-1 truncate">{p.name}</span>
                 <span
@@ -930,10 +828,8 @@ export function Sidebar() {
                     icon={CornerDownRight}
                     label="New Project Inside…"
                     onSelect={() => {
-                      // The field renders where the projects render, so a
-                      // collapsed area has to open first — otherwise you type
-                      // into a region that isn't on screen and the project you
-                      // just made looks like it was never created.
+                      // Expand a collapsed area first, or the new-project field renders off
+                      // screen.
                       expandArea(p.id);
                       setNewProject({ value: "", parent: p.name });
                       setProjectError(null);
@@ -1018,30 +914,21 @@ export function Sidebar() {
   return (
     <nav
       aria-label="Views"
-      // The right edge belongs to this pane, and it has to be on the same
-      // element as `bg-sidebar`: `--border-subtle` is 5% white, so drawn on the
-      // unpainted wrapper in `AppLayout` it composited over raw blurred desktop
-      // and read as a hairline slit through the window.
+      // The right border must be on the same element as `bg-sidebar`, or the 5% white composites
+      // over raw desktop.
       className="flex h-full min-h-0 flex-col border-r border-border-subtle bg-sidebar"
     >
-      {/* The traffic-light headroom, as its own non-scrolling strip rather than
-          padding on the scroller below. Two reasons, both load-bearing: a drag
-          region that lives inside an `overflow-y-auto` scrolls away with the
-          content, so the window would only be draggable here at scroll-top; and
-          rows passing under the floating traffic lights on scroll looks broken.
-          `shrink-0` because it's fixed chrome (gotcha #10). */}
+      {/* Traffic-light headroom is its own non-scrolling strip: a drag region inside
+          `overflow-y-auto` scrolls away,
+          and rows would pass under the lights. `shrink-0` (gotcha #10). */}
       <div
         data-tauri-drag-region="deep"
         className="shrink-0"
         style={{ height: "var(--titlebar-height)" }}
       />
-      {/* Only the lists scroll. The budget panel below is pinned: it exists to
-          make background spend impossible to miss, so it must not be the thing
-          that scrolls off the bottom.
-
-          It no longer dims for search or chips. It used to, because a chip
-          REPLACED the view and the nav genuinely wasn't applying; chips refine
-          the view now, so the selected row is exactly as true as it looks. */}
+      {/* Only the lists scroll; the budget panel is pinned so background spend can't scroll out of
+          sight.
+          Chips refine the view, so the nav doesn't dim. */}
       <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-3 pb-3">
       <ul className="flex flex-col gap-px">
         {/* First and fixed: it isn't a list, so it has no place in their order. */}
@@ -1064,10 +951,8 @@ export function Sidebar() {
           <li
             key={v.key}
             onDragOver={(e) => {
-              // Guarded on OUR drag state, not on the event: the sidebar is a
-              // drop target for projects and for task rows too, and without this
-              // a project dragged past the view list would paint insertion lines
-              // through it and then drop into nothing.
+              // Guard on OUR drag state: a project dragged over the view list would otherwise
+              // paint insertion lines and drop into nothing.
               if (!dragView) return;
               e.preventDefault();
               // Which HALF of the row the pointer is in decides above vs below —

@@ -1,11 +1,6 @@
 /**
- * Grouping the task list by project.
- *
- * The point of the feature is Inbox/Today/Upcoming — views that cut across the
- * whole portfolio, where "what's due today" is unreadable as one flat column.
- * What's pinned here is mostly the ways a grouped board can quietly lie:
- * headers in an order nobody chose, a shift-click range that ticks rows the
- * user can't see, and a stored preference that rewrites itself as you navigate.
+ * Pins how a grouped board can lie: headers out of order, ranges ticking unseen rows,
+ * and a stored preference rewriting itself.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
@@ -202,11 +197,8 @@ describe("grouping a view by project", () => {
 
     render(<TaskList />);
 
-    // No header at all, which is the assertion — the rows themselves aren't
-    // checkable here because the ungrouped path is the VIRTUALIZED one, and
-    // jsdom measures its scroll element at zero height, so it yields no items.
-    // Every other test in this file renders through the grouped path, which is
-    // deliberately not virtualized (gotcha #13).
+    // Only headers are asserted: the ungrouped path is virtualized and jsdom yields no rows
+    // (gotcha #13).
     expect(groupLabels()).toEqual([]);
     expect(screen.queryByText("No project")).not.toBeInTheDocument();
   });
@@ -247,10 +239,7 @@ describe("the grouping control", () => {
   });
 
   it("falls back inside a project WITHOUT rewriting the preference", () => {
-    // Every task in a project's list is already in that project, so the mode
-    // can't apply — but storing the fallback would mean the mode never comes
-    // back when you leave, which is a preference that edits itself as you
-    // navigate.
+    // The mode can't apply inside a project, but storing the fallback would lose the preference.
     useTaskStore.setState({
       activeProject: "cxtasks",
       tasks: [task("a", { project: "cxtasks" })],
@@ -267,11 +256,8 @@ describe("the grouping control", () => {
   });
 
   it("comes back to life inside an AREA that holds projects", () => {
-    // An area's list rolls its projects up (`db::projects::expand_scope`), so
-    // there really is more than one project in it — and carving that back apart
-    // is the only way to read an area whose work is spread across three. The
-    // old rule ("inside anything, everything shares a project") predates areas
-    // existing.
+    // An area rolls up its projects (`db::projects::expand_scope`), so grouping by project
+    // applies.
     useTaskStore.setState({
       activeProject: "cxventures",
       tasks: [

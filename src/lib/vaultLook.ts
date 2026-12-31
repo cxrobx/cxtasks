@@ -1,27 +1,8 @@
 /**
- * CXTasks in the Obsidian vault's colours — ported from cxmail's
- * `vaultLook.ts`, which is the reference; keep the two in step.
- *
- * The palette comes from Onyx (`fetch_vault_look` on the Rust side, which
- * validates every value into `[u8; 3]`); this module turns it into CXTasks' own
- * tokens. Onyx derived its palette for an OPAQUE window, and CXTasks' is glass,
- * so two things are re-derived here rather than taken as given:
- *
- * 1. **Text shades, in light mode.** Light glass over a dark desktop composites
- *    grey, and Onyx's muted shade holds 3.2:1 against the vault's
- *    ground — which is 3.2:1 only while nothing shows through. So secondary,
- *    muted and faint are re-mixed from the vault's ink toward its ground until
- *    they hold the same floors the built-in palette is pinned to, measured
- *    against the darkest ground the glass can produce: a black desktop at the
- *    top of the slider (`GLASS_TEXT_FLOORS`).
- * 2. **The glass floor.** If even the vault's ink cannot hold muted's 3:1 there,
- *    the palette gets a higher `paneFloor` — the window goes more opaque for
- *    that palette instead of the text going unreadable.
- *
- * Dark mode takes Onyx's shades as they are. Its failure is the mirror image —
- * light text on a pane washed out by a WHITE wallpaper — and the built-in dark
- * palette has the same open question; answering it for one and not the other
- * would make the vault theme the odd one out.
+ * Vault colours, ported from cxmail's `vaultLook.ts`; keep in step. Onyx's palette assumes an
+ * opaque window.
+ * Light text shades are re-mixed to hold `GLASS_TEXT_FLOORS`, and `paneFloor` rises if ink can't.
+ * Dark takes Onyx's shades as they are, matching the built-in palette's open question.
  */
 
 import { contrast, mix, over, triplet, type RGB } from "@/lib/contrast";
@@ -69,11 +50,8 @@ const COLOUR_KEYS = [
 ] as const;
 
 /**
- * A palette from anywhere untrusted — the IPC result, or the copy persisted in
- * localStorage, which is hand-editable — or `null`.
- *
- * Rust already validated the IPC copy; this is the same check again for the
- * persisted one, because every value here ends up in a CSS custom property.
+ * Validate an untrusted palette (localStorage is hand-editable), since values end up in CSS custom
+ * properties.
  */
 export function parseVaultPalette(value: unknown): VaultPalette | null {
   if (!value || typeof value !== "object") return null;
@@ -136,14 +114,9 @@ export const VAULT_VARS = [
 export type VaultVar = (typeof VAULT_VARS)[number];
 
 /**
- * The contrast each light text shade must hold, as `[slider position, ratio]`
- * pairs, against the vault's sidebar and pane composited over a BLACK desktop.
- *
- * The same floors `glass.test.ts` pins for the built-in palette,
- * so a vault theme is held to exactly what the default is. Position 0 carries
- * Onyx's own opaque targets (`vault_look.SHADES`) so no shade comes out lighter
- * than Onyx itself would have drawn it. Over black the ground only darkens as
- * the slider rises, so the highest position listed covers every one below it.
+ * Contrast floors per light shade as `[slider position, ratio]`, over a BLACK desktop, matching
+ * `glass.test.ts`.
+ * Position 0 is Onyx's opaque targets (`vault_look.SHADES`).
  */
 export const GLASS_TEXT_FLOORS: Record<"secondary" | "muted" | "faint", [number, number][]> = {
   secondary: [
@@ -177,11 +150,8 @@ function holds(colour: RGB, floors: [number, number][], p: ThemePalette, floor: 
 }
 
 /**
- * The lightest mix of ink toward ground that still holds every floor — the
- * vault's own ink when nothing lighter does.
- *
- * Checked on the ROUNDED colour, since that is what reaches CSS; checking the
- * float could pass at 3.001 and ship 2.998.
+ * Lightest ink/ground mix holding every floor. Check the ROUNDED colour, which is what reaches
+ * CSS.
  */
 function shade(p: ThemePalette, floors: [number, number][], floor: number): RGB {
   const round = (c: RGB): RGB => [Math.round(c[0]), Math.round(c[1]), Math.round(c[2])];
@@ -251,11 +221,9 @@ export function deriveVaultTheme(p: ThemePalette): VaultTheme {
     "--selected": `rgb(${triplet(p.ink)} / ${light ? 0.07 : 0.1})`,
   };
 
-  // CXTasks FILLS with its accent (primary buttons, the selected segment of a
-  // switch, the queue) and puts white text on it; Onyx only ever uses it as
-  // text. So the vault's accent is taken only when it can carry white text AND
-  // read on the ground — otherwise the built-in green stays, which is always
-  // legible.
+  // CXTasks fills with its accent under white text, so take the vault's only if it carries white
+  // text and reads
+  // on the ground; else keep green.
   const accentFromVault =
     p.accent !== undefined &&
     contrast(WHITE, p.accent) >= 3 &&

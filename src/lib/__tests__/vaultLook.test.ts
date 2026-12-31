@@ -13,13 +13,9 @@ import { PANE_FLOOR, TRANSPARENCY_DEFAULT } from "@/lib/windowAlpha";
 import { applyTheme, resolveTheme, useUiStore } from "@/stores/uiStore";
 
 /**
- * The vault palette on CXTasks' glass — cxmail's `vaultLook.test.ts`, ported.
- *
- * Onyx mixes its text shades for an opaque window, and CXTasks' is not, so the
- * light shades are re-mixed here to hold the floors the built-in palette is
- * pinned to (`glass.test.ts`). The fixture is what Onyx actually served on
- * 2026-09-25 (and still serves, 2026-09-27) for the AnuPpuccin vault in light
- * mode.
+ * Onyx mixes shades for an opaque window, so light shades are re-mixed to hold the floors in
+ * `glass.test.ts`.
+ * The fixture is real Onyx output for the AnuPpuccin vault, light mode.
  */
 
 const ANUPPUCCIN_LIGHT: VaultPalette = {

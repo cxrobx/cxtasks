@@ -32,22 +32,10 @@ const LABEL = "text-[11px] font-medium uppercase tracking-wide text-content-fain
 type Kind = "none" | "script" | "jev" | "agent";
 
 /**
- * The tripwire editor — a CONDITION the task waits for, beside the date it
- * waits for.
- *
- * Five columns on the task resolve together server-side (the status +
- * blocked_reason shape), so every control here sends exactly the field it
- * owns and lets `db::tasks::update` do the joining: a new spec re-arms, a
- * cleared spec takes the cadence and policy with it, a re-arm is the one
- * state write a client may make. Nothing here evaluates anything — "Check
- * now" stamps a request the runner honours on its next tick, and the outcome
- * arrives back through the live bridge like any other change.
- *
- * The script name is a free-text `Combobox` rather than a picker: the
- * list is what `tripwire_scripts` found on THIS Mac, and a name that isn't in
- * it is still a legal thing to type (a script you are about to write, or one
- * that lives on the machine whose runner will evaluate it). Drafts commit on
- * blur, and the whole field is always mounted (gotcha #24).
+ * Tripwire editor. Each control sends only its field; `db::tasks::update` joins them. Nothing is
+ * evaluated here.
+ * The script name is free text, since it may exist only on the evaluating machine.
+ * Drafts commit on blur and the field stays mounted (gotcha #24).
  */
 export function TripwireField({
   task,

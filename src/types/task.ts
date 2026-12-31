@@ -17,31 +17,22 @@ export interface Task {
   repo_path: string | null;
   prompt: string | null;
   /**
-   * Opted into unattended runs **under `bg_executor`**.
-   *
-   * Computed on the Rust side, not a raw column: the flag is stored per
-   * executor so a pre-v8 runner can't claim a Codex task and run it with
-   * Claude (see `src-tauri/src/executor.rs`). Nothing on this side needs to
-   * know that — set it and read it as one boolean.
+   * Opted into unattended runs **under `bg_executor`**. Computed in Rust from per-executor flags
+   * (`src-tauri/src/executor.rs`); treat as one boolean.
    */
   bg_allowed: boolean;
   /** Which agent runs this in the background. Foreground is always Claude. */
   bg_executor: BackgroundExecutor;
   /**
-   * What the NEXT background dispatch is for.
-   *
-   * A one-shot arming, **not durable user state**: `runner::finish_run` resets
-   * it to `"work"` after a successful run, and the bridge repatches. So any UI
-   * reading it must read it straight off the task — local state would survive
-   * the server's reset and leave the button promising a review already spent.
+   * What the next dispatch is for: one-shot, reset to `"work"` by `runner::finish_run`, so read it
+   * straight off
+   * the task, never local state.
    */
   bg_intent: BackgroundIntent;
   bg_writes_allowed: boolean;
   /**
-   * Let a background run use a shell without granting `Edit`/`Write`. Ignored
-   * when `bg_writes_allowed` is set, which already implies a shell. Like
-   * writes, it makes the run mutation-capable — git repo required, working tree
-   * checkpointed first.
+   * Shell without `Edit`/`Write`; ignored when `bg_writes_allowed`. Mutation-capable, so requires
+   * a git repo and checkpoint.
    */
   bg_shell_allowed: boolean;
   /** May this task run on a host that is not the machine holding its repo?
@@ -74,23 +65,16 @@ export interface Task {
    */
   short_id: number | null;
   /**
-   * The hand-set HOLD: what this task is waiting on, outside CXTasks. Non-null
-   * means held, independent of `status` (v27) — an in-progress task can be
-   * waiting on a key. A held task leaves Open/Today/next_task and sits in
-   * Waiting, exactly like a defer date or an armed tripwire.
-   *
-   * This is the manual (or runner-written) reason only. A task blocked by a
-   * *dependency* is derived from `task_deps` at render time via
-   * `taskStore.blockedIds`, so the two never contend for one field; the row
-   * badge reads both.
+   * Manual or runner-written HOLD, independent of `status` (v27): leaves Open/Today/next_task for
+   * Waiting.
+   * Dependency blocking is derived from `task_deps` (`taskStore.blockedIds`); the badge reads
+   * both.
    */
   blocked_reason: string | null;
   /**
-   * A CONDITION the task waits for, where `defer_until` is a date —
-   * `script:<name> [arg]`, `jev:<condition>`, or `agent:<condition>`. While
-   * `tripwire_state` is `"armed"` the task is
-   * hidden exactly like a deferred one and shows in Waiting with a badge.
-   * `null` = no tripwire.
+   * A condition (`script:<name> [arg]`, `jev:<condition>`, `agent:<condition>`); while
+   * `tripwire_state` is `"armed"`
+   * the task is hidden and in Waiting. `null` = none.
    */
   tripwire: string | null;
   /** Re-check cadence in minutes; `null` = manual (only on "check now"). */
@@ -115,10 +99,8 @@ export type TripwireState = "armed" | "tripped" | "error";
 export type TripwireOnTrip = "surface" | "complete" | "monitor" | "run";
 
 /**
- * The volatile half of a tripwire — mirrors `db::tripwires::Runtime`. A
- * separate row, never fields on `Task`, so an attempt's bookkeeping can't
- * rewrite a task row somebody is editing (invariant 26). Loaded for the whole
- * board by `api.tripwires.runtime()`, the `tagsByTask` shape.
+ * Mirrors `db::tripwires::Runtime`, a separate row so attempts can't rewrite a task being edited
+ * (invariant 26).
  */
 export interface TripwireRuntime {
   task_id: string;
@@ -183,27 +165,16 @@ export const EXECUTOR_LABELS: Record<BackgroundExecutor, string> = {
 };
 
 /**
- * What the next background dispatch is FOR — do the work, or audit the last
- * run's handoff.
- *
- * Continuation is not on this axis: a second run of an already-worked task
- * reframes itself from the presence of history, with no stored state and no
- * user choice. Only a *review* is chosen.
- *
- * `check` is MACHINE-ONLY: it appears on a run row when the runner evaluated
- * an `agent:` tripwire, never on a task. `review` is armed over MCP.
+ * Next dispatch: do the work or audit the last handoff. Continuation is derived from history, not
+ * chosen.
+ * `check` is MACHINE-ONLY (runner's `agent:` tripwire evaluation); `review` is armed over MCP.
  */
 export type BackgroundIntent = "work" | "review" | "check";
 
 /**
- * **Claude's** background model choices. Sonnet is the default — see
- * BudgetSettings. Family aliases, which the `claude` CLI resolves to the newest
- * release, so this list never needs a version bump.
- *
- * There is deliberately no Codex equivalent: pinning an OpenAI model name here
- * ships a value that goes stale on someone else's release schedule, and a stale
- * name is a run that dies at spawn for a reason unrelated to the task. A Codex
- * task with no override uses the CLI's own default.
+ *  *Claude's** background models: family aliases, so no version bumps. Sonnet is default
+ * *(BudgetSettings).
+ * No Codex list: a stale pinned name kills the run at spawn.
  */
 export const BG_MODELS = [
   { value: "sonnet", label: "Sonnet (default)" },
@@ -212,18 +183,9 @@ export const BG_MODELS = [
 ] as const;
 
 /**
- * Every status a task may hold, in lifecycle order — mirroring
- * `db::tasks::STATUSES`.
- *
- * **One axis: how far along is this work.** Before v12 there were eight, and
- * they were not mutually exclusive: `inbox` was about triage, `next` about
- * scheduling, `queued` about the background runner, so a task could be all
- * three at once. `blocked` was worse — it meant two unrelated things *on screen
- * simultaneously*, since the row badge comes from `task_deps` while the status
- * came from the runner refusing a preflight. `inbox` left on 2026-11-14:
- * "untriaged" is the Inbox VIEW's derived predicate (no home, no date), and
- * nothing read the stored value. The server folds any `inbox` it still sees
- * to `todo` on read.
+ * Task statuses in lifecycle order, mirroring `db::tasks::STATUSES`. **One axis: how far along is
+ * the work.**
+ * The server folds any legacy `inbox` to `todo` on read.
  */
 export const TASK_STATUSES = [
   "todo",
@@ -236,13 +198,9 @@ export const TASK_STATUSES = [
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
 /**
- * The subset a human picks from — `TASK_STATUSES` minus the machine-owned ones.
- *
- * `queued` is set by "Run in Background" and cleared by the runner claiming the
- * task. It stays a real status because it is the runner's atomic claim key, but
- * offering it in a dropdown would let a task enter the drain queue past every
- * check `queue_background` runs first. Keep this in step with
- * `db::tasks::USER_STATUSES`, which is what actually enforces it.
+ * Statuses a human picks: excludes `queued`, the runner's claim key, which would bypass
+ * `queue_background`'s checks.
+ * Keep in step with `db::tasks::USER_STATUSES`, which enforces it.
  */
 export const USER_STATUSES: TaskStatus[] = [
   "todo",
@@ -255,10 +213,8 @@ export const USER_STATUSES: TaskStatus[] = [
 export const CLOSED_STATUSES: TaskStatus[] = ["done"];
 
 /**
- * **P0 is the HIGHEST priority, P3 the lowest** — Meta's convention. Inverted
- * from the original schema by the v3 migration, which remapped stored values
- * `new = 3 - old`. Consequences worth remembering: lists sort priority
- * ASCENDING, and a new task defaults to P3, not P0.
+ *  *P0 is the HIGHEST priority, P3 the lowest**. Lists sort priority ASCENDING; new tasks default
+ * *to P3, not P0.
  */
 export const PRIORITY_HIGHEST = 0;
 export const PRIORITY_LOWEST = 3;
@@ -271,12 +227,9 @@ export const PRIORITY_OPTIONS = [
 ] as const;
 
 /**
- * A project's reported health. `null` — never reported — is a distinct and more
- * honest state than `on_track`, and renders as a gray dot.
- *
- * Mirrors `db::project_updates::HEALTHS`. It can only be changed by posting a
- * written update (`api.projects.postUpdate`); there is deliberately no bare
- * setter, because a status with no explanation attached is how a board rots.
+ * Reported health (mirrors `db::project_updates::HEALTHS`); `null` means never reported, a gray
+ * dot.
+ * Changed only by posting a written update (`api.projects.postUpdate`), never a bare setter.
  */
 export type ProjectHealth = "on_track" | "at_risk" | "off_track" | "paused";
 
@@ -288,15 +241,9 @@ export const HEALTH_OPTIONS = [
 ] as const satisfies readonly { value: ProjectHealth; label: string }[];
 
 /**
- * PARA: is this thing allowed to END?
- *
- * An **area** is a standing responsibility — CXVentures, Artist Advisory, the
- * music. No finish line, so a quiet month is a lull and nothing to fix.
- * A **project** is finite: a certification wave, a launch, a migration. It can
- * carry a target date, it gets closed when it's done, and a quiet month in one
- * is worth saying out loud.
- *
- * Nesting is exactly one level: area → project → section.
+ * An **area** is a standing responsibility with no end; a **project** is finite, can have a target
+ * date and is closed.
+ * Nesting is exactly one level: area, project, section.
  */
 export type ProjectKind = "area" | "project";
 
@@ -311,26 +258,17 @@ export interface Project {
   sort_order: number;
   archived: boolean;
   /**
-   * **Rolls up.** For an area this counts its own open tasks PLUS every open
-   * task in the live projects nested under it — because the badge is a claim
-   * about the list clicking it opens, and that list rolls up too. Both come
-   * from `db::projects::expand_scope`; never re-derive the roll-up here.
-   *
-   * Open work of ANY kind — held rows included. This is what decides whether
-   * the sidebar DRAWS the row; the number it prints is `badge_count`.
+   *  *Rolls up**: an area counts its own and nested live projects' open tasks
+   * *(`db::projects::expand_scope`);
+   * never re-derive here. Includes held rows and decides whether the sidebar DRAWS the row;
+   * `badge_count` is the printed number.
    */
   open_count: number;
   /**
-   * **The number the sidebar prints**: how many rows clicking the node shows
-   * under its own chips — saved, inherited from its area, or the baseline —
-   * through the same `FilterSpec` the list runs (`count_filtered`). Filled by
-   * the store after `list_all_projects`, never by the server, because saved
-   * chips live in this window's localStorage. Absent when the count failed;
-   * render `open_count` then.
-   *
-   * Kept apart from `open_count` on purpose: an area whose every task is held
-   * reads "0" here yet must stay on screen, or its held rows become
-   * unreachable from the sidebar.
+   *  *The number the sidebar prints**: rows the node shows under its own chips, filled by the
+   * *store
+   * (`count_filtered`) since saved chips are in localStorage. Render `open_count` if absent.
+   * Kept separate so an area with only held rows reads "0" but stays on screen.
    */
   badge_count?: number;
   /** null = never reported. */
@@ -345,12 +283,9 @@ export interface Project {
 }
 
 /**
- * One repository owned by a project.
- *
- * A project NAME and a repo DIRECTORY are different things and neither is
- * derivable from the other — `pocketbuddy` lives at `~/Projects/finance-app`.
- * Many repos per project (the web+iOS pairs); at most one project per repo, so
- * a filed task can resolve its project from the directory it came from.
+ * A repo owned by a project. Name and directory differ (`pocketbuddy` is
+ * `~/Projects/finance-app`).
+ * Many repos per project, at most one project per repo.
  */
 export interface ProjectRepo {
   id: string;
@@ -402,12 +337,9 @@ export interface BoardMilestone {
 }
 
 /**
- * How alive a project is, derived from the clock by `db::projects`.
- *
- * **Resolved in Rust on purpose** — the thresholds live in exactly one place
- * (`ActivityState::from_idle_days`), so this file styles the state and never
- * re-derives it from `idle_days`. Adding a `days > 3` test here is how the app
- * and the MCP start disagreeing about the same project.
+ * Resolved in Rust from thresholds in one place (`ActivityState::from_idle_days`); never re-derive
+ * from `idle_days`
+ * here, or app and MCP disagree.
  */
 export type ActivityState = "active" | "idle" | "dormant" | "empty";
 
@@ -591,10 +523,7 @@ export type ViewName =
   | "gsd"
   | "inbox"
   | "today"
-  /** Held back by something that has to happen first — a start date, an armed
-   * tripwire, an open blocker, or a written blocked reason. Oldest first: the
-   * question is "what am I waiting on, and since when". The one "not yet"
-   * list since Upcoming was retired. */
+  /** Held by a start date, armed tripwire, open blocker or written reason. Oldest first. */
   | "waiting"
   /** Actionable right now: open and not held. The sidebar's main list. A
    * future DUE date does not hide a task from it — a deadline says when work
@@ -612,16 +541,9 @@ export type ViewName =
   | "archive";
 
 /**
- * The views the **backend** knows about. `gsd` is deliberately excluded: it is a
- * frontend-only name with its own renderer, and Rust's `db::tasks::View` has no
- * such variant, so sending it makes `list_tasks` reject the whole call with
- * "unknown variant `gsd`".
- *
- * Typing `ListFilters.view` with this rather than `ViewName` is what turns that
- * into a compile error at the call site instead of a runtime one — the previous
- * shape let `view` flow straight through from the store, and because the list is
- * the first `await` in `refresh()`, the throw took the board fetch down with it
- * and rendered "No projects yet" on a board that had projects.
+ * Views the **backend** knows; `gsd` is frontend-only, and sending it makes `list_tasks` reject
+ * the call
+ * ("unknown variant `gsd`"). Type `ListFilters.view` with this so it is a compile error.
  */
 export type ListView = Exclude<ViewName, "gsd">;
 
@@ -687,10 +609,10 @@ export type WaitingKind = "deferred" | "tripwire" | "blocked" | "*";
 export type SortKey = "default" | "due" | "priority" | "created" | "updated" | "title";
 export type SortDir = "asc" | "desc";
 
-/** How the list is ordered. `default` is each view's own order — board order,
- * Waiting oldest-first, Trash/Archive by when things were set aside — and is
- * the only sort under which a manual drag means anything, since `sort_order`
- * is merely a tiebreaker. */
+/**
+ * `default` is each view's own order and the only sort where manual drag means anything
+ * (`sort_order` is a tiebreaker).
+ */
 export interface Sort {
   key: SortKey;
   dir: SortDir;
@@ -720,11 +642,8 @@ export type FilterFacet =
 export type FilterOp = "is" | "is_not" | "before" | "after";
 
 /**
- * One bubble in the filter strip.
- *
- * Stored as a flat list rather than pre-grouped into a `FilterSpec` so the UI
- * can render and remove chips one at a time; `compileFilters` folds the list
- * into the spec at query time.
+ * One filter chip, stored flat so chips can be removed singly; `compileFilters` folds them into
+ * the spec.
  */
 export interface ActiveFilter {
   facet: FilterFacet;
@@ -828,21 +747,12 @@ export interface TaskRun {
   task_id: string;
   mode: "foreground" | "background";
   /**
-   * `budget_stopped`/`turns_exhausted`/`timeout` are all "one of OUR guards
-   * stopped a run that was working" rather than "the run broke" — see
-   * `RUN_STATUS_LABELS` in `lib/format.ts`, which is the one place any of these
-   * get a name and a colour.
-   *
-   * The last two are about what the app can HONESTLY claim to know.
-   * `dispatched` is every foreground run: a Ghostty session was opened and the
-   * app has no visibility into it after that, so it never claims one is
-   * running. `abandoned` is a background run whose process vanished without
-   * recording an outcome — distinct from `failed`, which asserts the work
-   * broke, and from `timeout`, which asserts our own guard fired.
-   *
-   * `requested` is a foreground session another device (the phone) asked the
-   * machine in `host` to open in Herdr; that machine's runner moves it to
-   * `dispatched` or `failed` (`runner::session`).
+   * `budget_stopped`/`turns_exhausted`/`timeout` mean our guard stopped a working run
+   * (`RUN_STATUS_LABELS`).
+   * `dispatched`: a foreground session the app can't see into. `abandoned`: background process
+   * vanished (not `failed`).
+   * `requested`: another device asked `host` to open a session; its runner moves it
+   * (`runner::session`).
    */
   status:
     | "requested"
@@ -898,12 +808,8 @@ export interface RunEvent {
 }
 
 /**
- * A run plus the task it belongs to — what Mission Control renders. Mirrors
- * `db::runs::RunWithTask`, whose run fields are `#[serde(flatten)]`ed, so this
- * is a genuine superset of `TaskRun` on the wire.
- *
- * Already filtered to live tasks by the query: a trashed or archived task's runs
- * never appear here (invariant 13).
+ * A run plus its task (`db::runs::RunWithTask`, flattened). Already excludes trashed and archived
+ * (invariant 13).
  */
 export interface RunWithTask extends TaskRun {
   task_title: string;
@@ -921,12 +827,7 @@ export interface ProjectSummary {
 }
 
 export interface ViewCounts {
-  /**
-   * **The Inbox view's length** — what is left to file: no project, no
-   * section, no due date, not held. It used to count only the project-less
-   * subset of a view that held every undated task, so the badge and the
-   * header disagreed; the view now holds exactly what the badge counted.
-   */
+  /** **The Inbox view's length**: no project, no section, no due date, not held. */
   inbox: number;
   today: number;
   /** **Legacy.** The Upcoming view is gone and the backend now sends a copy of
@@ -946,19 +847,13 @@ export interface BudgetSettings {
   daily_run_cap: number;
   daily_token_cap: number;
   /**
-   * Ceiling on what ONE run may touch, polled while it is alive and enforced
-   * by killing it. Covers **both** agents — unlike `max_turns`, because it
-   * lives in the provider-neutral poll loop.
-   *
-   * This is the real per-run cost bound. `0` disables it.
+   * Per-run token ceiling for **both** agents, polled and enforced by killing. The real cost
+   * bound; `0` disables.
    */
   run_token_cap: number;
   /**
-   * **Claude only** — its per-run turn ceiling, and since the ceiling above
-   * exists, a *loop detector* rather than a cost guard: turns correlate with
-   * spend far too loosely to be one (every turn re-sends the whole accumulated
-   * conversation, so late turns cost several times what early ones do). Codex
-   * has no equivalent.
+   *  *Claude only** turn ceiling: a loop detector, not a cost guard, since turns correlate loosely
+   * *with spend.
    */
   max_turns: number;
   /**

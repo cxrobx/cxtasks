@@ -46,15 +46,9 @@ import { cn } from "@/lib/utils";
 import { hueStyle, HUES, type Hue } from "@/lib/hues";
 
 /**
- * The built-in icons a project, area or tag can wear, keyed by the name stored
- * after `lucide:` in its `icon` column.
- *
- * A CURATED set, not all of lucide: a picker of 1,500 glyphs is a search box,
- * and these cover what the portfolio actually is (products, music, clients,
- * money, writing, teaching). The keys are lucide's own kebab-case names so a
- * stored value stays meaningful if the set grows. A name this build does not
- * know — written by a newer one, synced over — falls back to the row's default
- * glyph rather than rendering nothing.
+ * Curated built-in icons, keyed by lucide's kebab-case name (stored after `lucide:`). Unknown
+ * names
+ * fall back to the default glyph.
  */
 export const BUILTIN_ICONS: Record<string, LucideIcon> = {
   folder: Folder,
@@ -113,15 +107,8 @@ export function storedHue(color: string | null | undefined): Hue | null {
 }
 
 /**
- * One sidebar icon, whatever it is.
- *
- * - An **image** (an app's own icon) draws as-is — colour never touches it.
- * - A **built-in** glyph, or the row's `fallback` when nothing is chosen, takes
- *   the stored colour; failing that `autoHue`; failing that it is ink, in
- *   `inkClass`. So an area with nothing chosen stays ink, exactly as before.
- *
- * `dim` is a closed project: the glyph goes back to ink and an image fades,
- * because colour is how the live rows are told apart.
+ * One sidebar icon. Images draw as-is; glyphs take the stored colour, else `autoHue`, else ink.
+ * `dim` is a closed project: ink glyph, faded image.
  */
 export function NodeIcon({
   icon,

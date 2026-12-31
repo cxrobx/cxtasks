@@ -1,23 +1,9 @@
 #!/usr/bin/env bash
-# Two hosts draining one queue, on this Mac, with no network and no tokens.
-#
+# Two hosts draining one queue on this Mac, to catch multi-host bugs.
 #   ./scripts/two-host-sim.sh
-#
-# WHAT THIS IS FOR
-#
-# Phase 3 turns one runner into several, and almost everything that can go
-# wrong needs two of them at once: the claim race, a cancel crossing hosts, a
-# host pausing without pausing the others, a read-only host refusing work it
-# must not take. None of that is reachable from a unit test, and all of it is
-# expensive to discover in production — the cheapest failure is two unattended
-# agents in one repo, and the dearest is one of them writing.
-#
-# So: two `cxtasks-runner` processes against a THROWAWAY database, in a
-# throwaway repo, with a mirror pushed to a local bare repo. Zero network (the
-# "remote" is a path), zero tokens (nothing is ever spawned — every assertion is
-# about what the two hosts CLAIM, which is where the interesting bugs are).
-#
-# Nothing here touches ~/Library/Application Support/com.cxtasks.app.
+# Two `cxtasks-runner` processes, a THROWAWAY database and repo, a local mirror: zero network and
+# tokens, asserting on what hosts CLAIM.
+# Nothing touches ~/Library/Application Support/com.cxtasks.app.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -45,10 +31,8 @@ cp "$MAC_HOME/.claude/settings.json" "$NAS_HOME/.claude/settings.json"
 
 RUNNER="target/debug/cxtasks-runner"
 
-# Every host here has a fake $HOME, so a real install under the real one can't be
-# found, and a host with no executor reports HostDisabled before any gate this
-# script is testing. It never runs an agent, so a stub that answers --version is
-# all it needs, and the result doesn't depend on what this machine has installed.
+# Fake $HOME hides real installs, and a host with no executor is HostDisabled, so stub one that
+# answers --version.
 mkdir -p "$ROOT/bin"
 printf '%s\n' '#!/bin/sh' 'echo "2.0.0 (stub)"' > "$ROOT/bin/claude"
 chmod +x "$ROOT/bin/claude"
@@ -60,13 +44,8 @@ pass() { printf '    \033[32mok\033[0m  %s\n' "$1"; }
 fail() { printf '    \033[31mFAIL\033[0m %s\n' "$1" >&2; FAILURES=$((FAILURES+1)); }
 FAILURES=0
 
-# Capture into a variable rather than piping into `grep -q`.
-#
-# `grep -q` exits at the FIRST match and closes the pipe, so the producer takes
-# SIGPIPE and reports failure — and under `set -o pipefail` that makes the whole
-# pipeline non-zero. Every successful assertion would read as a failed one, which
-# is exactly what the first version of this script did. Capturing also means a
-# failure can print what it actually saw.
+# Capture into a variable, not a pipe to `grep -q`: under `set -o pipefail` the producer's SIGPIPE
+# makes successful matches read as failures.
 LAST_OUT=""
 capture() { LAST_OUT="$("$@" 2>/dev/null || true)"; }
 
@@ -144,9 +123,7 @@ expect "the NAS denies a shell in its own SQL" "bg_shell_allowed = 0"
 expect "the NAS reads the remote opt-in column" "bg_remote_allowed = 1"
 
 # the tasks
-# Written with the sqlite3 CLI on purpose: it is the same skew a leftover
-# binary produces, and it is how these rows would look to a runner that has
-# never heard of the columns being tested.
+# Written with the sqlite3 CLI on purpose, matching the skew a leftover binary produces.
 new_task() { # id title bg_allowed bg_remote writes shell
   # A remote-eligible task here is one assigned to the NAS: a host that isn't the
   # default claims only what names it, so that no task ever has two claimants.
@@ -196,15 +173,9 @@ expect "the NAS's SQL admits it" "investigate the failure"
 capture mac --dry-run
 expect "and the Mac cannot see it — it is not local-eligible" "nothing queued"
 
-# Run a host's full loop — control thread included — for a few seconds.
-#
-# No `timeout(1)`: it is GNU coreutils and is NOT on a stock macOS, so the whole
-# command silently did nothing and every check that depended on it failed as if
-# the feature were broken. `kill` after a `sleep` needs no dependency.
-#
-# Backgrounding `env` directly rather than a wrapper matters too — `$!` has to
-# be the process actually holding the runner, or the kill lands on a parent and
-# leaves the runner behind.
+# Run a host's full loop for a few seconds.
+# No `timeout(1)`: it isn't on stock macOS. Background `env` directly, so `$!` is the runner
+# process.
 run_for() { # seconds  env-assignments... -- (uses the caller's host vars)
   local secs="$1"; shift
   "$@" >/dev/null 2>&1 &

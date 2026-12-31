@@ -30,16 +30,9 @@ const SECONDARY =
   "border border-border bg-surface text-content-secondary hover:bg-content/8 hover:text-content";
 
 /**
- * Hand the task to an agent: the iPhone's CX Code block, on the Mac.
- *
- * Two ways in, named for where YOU end up. "Start & stay" starts the thread and
- * leaves you here; "Start & open" also shows it. Once a task has a thread, the
- * main button returns to it and a new one is the menu beside it, because the
- * second click on a task is nearly always a return.
- *
- * With Herdr chosen in Settings, the button opens Claude there (or in Ghostty)
- * the way it always did. There is no background run here: the phone dropped it
- * and Chris asked for the same (2026-12-29). Agents still queue them over MCP.
+ * Hand the task to an agent: the iPhone's CX Code block on the Mac. With Herdr chosen in Settings
+ * it opens
+ * Claude there or in Ghostty. No background run here; agents still queue them over MCP.
  */
 export function CodeSession({ task, children }: { task: Task; children?: ReactNode }) {
   const target = useUiStore((s) => s.sessionTarget);

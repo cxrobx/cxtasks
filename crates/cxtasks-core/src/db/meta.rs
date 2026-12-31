@@ -1,12 +1,6 @@
-//! `app_meta` key/value store: schema version (owned by `schema.rs`) plus the
-//! background-runner budget settings.
-//!
-//! The defaults here are the Phase-4 guards. They are conservative on purpose:
-//! per `feedback_subscription_not_api`, background runs burn Chris's Claude
-//! **subscription** rate limit rather than metered API, and per
-//! `reference_headless_claude_cost_overhead` every `claude -p` reloads the root
-//! + repo `CLAUDE.md` (~41.5k tokens floor) before it does any work. Two prior
-//! agent-swarm runs were aborted for burn — these counters are what stop a third.
+//! `app_meta` store: schema version and runner budget settings. Defaults are conservative because
+//! runs burn Chris's Claude subscription limit, and each `claude -p` reloads `CLAUDE.md` (~41.5k
+//! tokens).
 
 use crate::error::AppError;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -19,45 +13,24 @@ pub const KEY_MODEL: &str = "bg_model";
 pub const KEY_DAILY_TOKEN_CAP: &str = "bg_daily_token_cap";
 pub const KEY_MAX_TURNS: &str = "bg_max_turns";
 pub const KEY_RUN_TOKEN_CAP: &str = "bg_run_token_cap";
-/// The daily sub-cap on agent tripwire CHECKS, in total tokens.
-///
-/// A sub-cap, not a second budget: check tokens land on `task_runs` like any
-/// other background run and so count against `bg_daily_token_cap` too. This
-/// key only bounds how much of that day a set of hourly checks may quietly
-/// eat before the runner stops admitting them — the failure it exists for is
-/// twenty armed `agent:` tripwires spending the whole budget before the one
-/// real task of the day gets a slot.
+/// Daily token sub-cap for agent tripwire checks (also counted in `bg_daily_token_cap`), so hourly
+/// checks can't spend the budget before a real task runs.
 pub const KEY_TRIPWIRE_DAILY_TOKEN_CAP: &str = "bg_tripwire_daily_token_cap";
 
-/// When the daily counters were last manually zeroed — the **manual reset**.
-///
-/// Holds a `datetime('now')` stamp (UTC, space-separated) or is absent. Read
-/// only through [`WINDOW_START_SQL`] / [`window_start`], never on its own: what
-/// it means is "the window starts later than midnight today", and a stamp from
-/// yesterday means nothing at all.
+/// Manual budget reset stamp (UTC, space-separated). Read only via [`WINDOW_START_SQL`] /
+/// [`window_start`]; a stamp from yesterday means nothing.
 pub const KEY_BUDGET_RESET_AT: &str = "bg_budget_reset_at";
 
 /// The T-number counter. Monotonic and **never** rewound — see [`claim_short_id`].
 pub const KEY_NEXT_SHORT_ID: &str = "next_short_id";
 
-/// Background runs default to **Sonnet**, not the session default.
-///
-/// The token floor per run is model-independent (~40-55k, dominated by the
-/// reloaded `CLAUDE.md`), but subscription rate limits are weighted by model —
-/// Opus drains the allowance far faster for the same work. Unattended runs are
-/// exactly the case where you want the cheaper model: nobody is watching, the
-/// task is usually mechanical, and the result gets human review anyway.
-/// Override per task, or globally here.
-///
-/// A family alias, never a versioned id: the `claude` CLI resolves it to the
-/// newest release, so a new model needs no change here.
+/// Default to Sonnet: subscription limits are weighted by model and unattended work is mostly
+/// mechanical and reviewed. Use a family alias, never a versioned id, so new releases need no
+/// change.
 pub const DEFAULT_MODEL: &str = "sonnet";
 
-/// Moves a model id this app once wrote itself onto its family alias, so a
-/// default or per-task override saved back when the picker held versioned ids
-/// follows new releases instead of staying behind. Those stop at 5.5; anything
-/// newer was typed on purpose and runs as written, as do aliases, Fable and
-/// custom ids. OpenAI `gpt-5*` ids move to the gpt-6 tier (Codex has no alias).
+/// Moves versioned ids this app once wrote onto family aliases (only through 5.5; newer ones were
+/// typed on purpose). OpenAI `gpt-5*` moves to the gpt-6 tier.
 pub fn current_model_id(model: &str) -> String {
     let m = model.trim();
     if m.starts_with("gpt-5") { // model-pin-ok: migration map from the retired generation
@@ -94,13 +67,8 @@ pub const DEFAULT_MAX_CONCURRENT: i64 = 2;
 pub const DEFAULT_TIMEOUT_MINUTES: i64 = 20;
 pub const DEFAULT_DAILY_RUN_CAP: i64 = 20;
 
-/// The legal range for a wall clock, global or per-task.
-///
-/// Named rather than repeated as literals because since v18 there are now
-/// THREE places that clamp a timeout — `budget_settings`, `save_budget_settings`
-/// and a task's own `bg_timeout_minutes` — and a per-task bound that drifted
-/// above the global one would let a task store a number the sweep's own clamp
-/// then disagrees with, which is invariant 20's failure with extra steps.
+/// Wall-clock range shared by `budget_settings`, `save_budget_settings` and per-task
+/// `bg_timeout_minutes`, so they can't disagree (invariant 20).
 pub const MIN_TIMEOUT_MINUTES: i64 = 1;
 pub const MAX_TIMEOUT_MINUTES: i64 = 120;
 
@@ -109,48 +77,18 @@ pub const MAX_TIMEOUT_MINUTES: i64 = 120;
 pub const MIN_RUN_TOKEN_CAP: i64 = 0;
 pub const MAX_RUN_TOKEN_CAP: i64 = 100_000_000;
 
-/// Daily ceiling on tokens touched by background runs.
-///
-/// A run *count* is a poor proxy for cost: measured runs range from ~46k tokens
-/// (single turn, no tools) to ~234k (a few tool-using turns, because each turn
-/// re-sends the reloaded `CLAUDE.md` context and the cache reads accumulate).
-/// This cap is the one that actually bounds subscription burn; the run cap
-/// stays as a secondary guard against runaway loops.
-///
-/// **The first number here was an order of magnitude too small, and the way it
-/// failed is the reason it's worth writing down.** It was set from those
-/// early measurements, whose top end was ~234k. A real agentic run on a real
-/// repo — 4 minutes, Sonnet 5, one task — touched **14.6M**: 13.3M of it cache
-/// *reads*, because every turn re-reads the whole accumulated conversation
-/// (invariant 5) and a run that works for minutes accumulates a lot of it. So a
-/// 2M cap could not fit a single honest run, and the symptom was the cap
-/// tripping on the very first task of the day with the meter reading 14.6M/2.0M
-/// — a guard that only ever fires *after* the spend it was meant to prevent
-/// says nothing about the day's remaining budget.
-///
-/// Sized in units of that measurement instead: ~3 substantial runs. Note the
-/// gate is checked **before** a run starts and never during one, so this is the
-/// point where the day *stops*, not a ceiling on where it lands — one run can
-/// begin at 49M and finish the day north of 60M.
+/// Daily token ceiling for background runs, since run counts are a poor cost proxy. One real
+/// agentic run touched 14.6M (mostly cache reads, invariant 5), so smaller caps can't fit a run;
+/// sized for ~3 substantial runs.
+/// Checked only before a run starts, so the day can finish well over.
 pub const DEFAULT_DAILY_TOKEN_CAP: i64 = 50_000_000;
 
 /// The pre-v15 default, kept solely so the v15 migration can recognise a stored
 /// cap nobody chose. **Not** a fallback — see `schema::create_tables_v15`.
 pub const LEGACY_DAILY_TOKEN_CAP: i64 = 2_000_000;
 
-/// Per-run turn ceiling — a **loop detector**, no longer the cost guard.
-///
-/// It was 30, and 30 was chosen as a proxy for spend. Two things were wrong
-/// with that, and both showed up on the same day: cost per turn is not flat
-/// (every turn re-sends the whole accumulated conversation, so one run's
-/// context grew 93k → 149k *within* the run and another's 75k → 260k), and 30
-/// sat **below** the cost of an honest run — both of that day's background runs
-/// died at turn 31 with zero output and ~10M tokens each already spent. A guard
-/// that fires on healthy runs is a tax, not a guard.
-///
-/// So the real per-run bound is [`DEFAULT_RUN_TOKEN_CAP`], measured in the unit
-/// that actually matters, and this rises to a number you only reach by
-/// genuinely looping.
+/// Turn ceiling as a loop detector only; 30 killed honest runs after ~10M tokens. The real bound is
+/// [`DEFAULT_RUN_TOKEN_CAP`].
 pub const DEFAULT_MAX_TURNS: i64 = 150;
 
 /// The pre-v17 default, kept solely so the v17 migration can recognise a stored
@@ -196,10 +134,7 @@ pub const LEGACY_MAX_TURNS: i64 = 30;
 /// [`crate::runner::providers::Provider::live_total`].
 pub const DEFAULT_RUN_TOKEN_CAP: i64 = 25_000_000;
 
-/// 5M a day for agent checks: at the ~100k a bounded check is expected to
-/// touch, that is ~50 checks — a dozen hourly tripwires with room to spare —
-/// and a tenth of the default daily budget, so checks can never be what
-/// spends the day.
+/// 5M a day is ~50 checks at ~100k each, a tenth of the daily budget.
 pub const DEFAULT_TRIPWIRE_DAILY_TOKEN_CAP: i64 = 5_000_000;
 
 pub fn get(conn: &Connection, key: &str) -> Result<Option<String>, AppError> {
@@ -222,13 +157,8 @@ pub fn set(conn: &Connection, key: &str, value: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// The SSH target of the Mac whose Herdr opens this Mac's foreground sessions.
-/// Absent means this Mac.
-///
-/// One build runs on both ends and only the client names a host, so the value
-/// has to stay on the machine that set it: it is deliberately not in
-/// `sync::tables::SYNCED_META_KEYS`. A synced value would send the host's own
-/// sessions back to itself.
+/// SSH target of the Mac whose Herdr opens this Mac's foreground sessions (absent: this Mac).
+/// Deliberately not in `sync::tables::SYNCED_META_KEYS`, or the host would send sessions to itself.
 pub const KEY_HERDR_HOST: &str = "herdr_host";
 
 pub fn herdr_host(conn: &Connection) -> Result<Option<String>, AppError> {
@@ -297,10 +227,8 @@ pub fn claim_short_id(conn: &Connection) -> Result<Option<i64>, AppError> {
          SELECT ?1, CAST(COALESCE(MAX(short_id), 0) + 1 AS TEXT) FROM tasks",
         params![KEY_NEXT_SHORT_ID],
     )?;
-    // The ceiling is part of the SAME statement, deliberately. Checking it
-    // first and updating second reopens the exact read-then-write window this
-    // function's `RETURNING` form was written to close — two processes would
-    // both see one remaining number and both take it.
+    // The ceiling is in the SAME statement; a separate check lets two processes take the last
+    // remaining one.
     let claimed: Option<i64> = conn
         .query_row(
             "UPDATE app_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
@@ -321,56 +249,21 @@ pub fn claim_short_id(conn: &Connection) -> Result<Option<i64>, AppError> {
     Ok(claimed)
 }
 
-/// The lower bound of the current budget window, as a SQL expression.
-///
-/// Local midnight — unless [`KEY_BUDGET_RESET_AT`] holds a *later* stamp, which
-/// is the manual reset. `MAX` with two arguments is SQLite's **scalar** max, and
-/// both operands are fixed-width `YYYY-MM-DD HH:MM:SS` UTC strings, so the
-/// lexical comparison it performs is also the chronological one. The `COALESCE`
-/// to `''` is what makes an absent key sort below midnight rather than
-/// poisoning the comparison with NULL.
-///
-/// **Interpolated into every counter rather than retyped in each**, for the same
-/// reason [`crate::db::tasks::LIVE`] is one constant: three near-identical WHERE
-/// clauses are three chances for the token counter and the run counter to
-/// disagree about what "today" means, and that disagreement would show up as a
-/// cap that reopened for one of them and not the other.
-///
-/// A stale stamp needs no cleanup job: tomorrow's midnight is later than
-/// today's reset, so the window heals itself at the next local midnight.
+/// Budget window start: local midnight or a later [`KEY_BUDGET_RESET_AT`] (scalar `MAX`; `COALESCE`
+/// to '' so absence sorts below). One constant for all counters so they agree on "today"; stale
+/// stamps heal at midnight.
 pub const WINDOW_START_SQL: &str = "datetime(MAX(
         datetime(date('now','localtime'), 'utc'),
         COALESCE((SELECT value FROM app_meta WHERE key = 'bg_budget_reset_at'), '')
     ))";
 
-/// Which timezone decides when "today" starts, for the budget only.
-///
-/// # Why this is a property of the DATABASE and not of each process
-///
-/// `date('now','localtime')` asks the C library, which asks `TZ`. That is
-/// exactly right on a Mac and exactly wrong the moment a second host exists: a
-/// container defaults to UTC, so its day rolls over at 6 or 7pm Central and its
-/// counters reset while the Mac's are still counting. Two hosts then enforce
-/// one shared daily cap against two different days, and the failure is
-/// *silent* — the budget simply admits more work than it should, on a schedule
-/// nobody would connect to a timezone.
-///
-/// Setting `TZ` in the container fixes it too, and is one forgotten line in a
-/// compose file away from being wrong again with no symptom. Storing the answer
-/// where both hosts read it makes there be one answer.
-///
-/// Unset falls back to this process's own local zone, which is what every
-/// existing database does and is correct on the machine that has always been
-/// the only host. [`crate::api`]'s settings write pins it the first time
-/// somebody looks at the budget.
+/// Budget timezone is stored in the DATABASE: a UTC container and a Central Mac would otherwise
+/// enforce one cap against different days, silently over-admitting.
+/// Unset uses local zone; [`crate::api`]'s settings write pins it.
 pub const KEY_BUDGET_TZ: &str = "bg_budget_tz";
 
-/// Local midnight in the budget's timezone, expressed as a UTC stamp in
-/// SQLite's own `YYYY-MM-DD HH:MM:SS` form.
-///
-/// DST-safe: on a spring-forward day midnight may not exist in a given zone, so
-/// this walks forward to the first hour that does rather than unwrapping a
-/// `LocalResult::None` and panicking one morning a year in one timezone.
+/// Budget-zone local midnight as a UTC `YYYY-MM-DD HH:MM:SS` stamp. DST-safe: walks to the first
+/// existing hour.
 fn local_midnight_utc(conn: &Connection) -> Result<String, AppError> {
     use chrono::TimeZone;
 
@@ -418,13 +311,8 @@ fn local_midnight_utc(conn: &Connection) -> Result<String, AppError> {
         .to_string())
 }
 
-/// The current budget window's start, resolved in Rust, plus whether a manual
-/// reset is what moved it.
-///
-/// Bound as a PARAMETER by the three counters rather than interpolated, which
-/// is what makes the timezone a single computed value shared by all of them —
-/// see [`KEY_BUDGET_TZ`] for why SQLite's `localtime` cannot be that value once
-/// there are two hosts.
+/// Window start computed in Rust (plus reset flag) and bound as a parameter so all counters share
+/// one timezone (see [`KEY_BUDGET_TZ`]).
 pub fn window_start_utc(conn: &Connection) -> Result<(String, bool), AppError> {
     let midnight = local_midnight_utc(conn)?;
     let reset = get(conn, KEY_BUDGET_RESET_AT)?.filter(|v| !v.trim().is_empty());
@@ -436,35 +324,14 @@ pub fn window_start_utc(conn: &Connection) -> Result<(String, bool), AppError> {
     })
 }
 
-/// The same boundary as [`WINDOW_START_SQL`], resolved, plus whether a manual
-/// reset is what moved it.
-///
-/// The flag exists so the UI can stop calling the number "today". After a reset
-/// the counter genuinely is not today's spend — it reads 0 on a day that has
-/// already burned 14.6M — and a spend guard that mislabels its own scope is
-/// worse than one that isn't there.
+/// The reset flag stops the UI calling a post-reset number "today".
 pub fn window_start(conn: &Connection) -> Result<(String, bool), AppError> {
     window_start_utc(conn)
 }
 
-/// Zero the daily counters by moving the window start to now.
-///
-/// Non-destructive on purpose: `task_runs` keeps every row and every token
-/// count, so the history and the per-run figures are untouched — only the
-/// question "how much since when" changes. Zeroing the columns instead would
-/// make the runs themselves lie about what they cost.
-///
-/// **One sharp edge:** the window filters on `started_at`, so resetting while a
-/// run is in flight drops that run's entire spend from the counter, including
-/// the part it hasn't spent yet. That is the honest reading of "forgive what's
-/// been spent" — but it means a reset issued mid-run undercounts the day by up
-/// to one full run, which is currently ~15M.
-///
-/// Binary skew fails in the safe direction, as usual here: a leftover pre-v15
-/// `cxtasks-runner` counts from midnight and has never heard of this key, so it
-/// goes on refusing to start work the reset just re-authorised. "Doesn't run
-/// until the new runner ships" is recoverable; the opposite would be a reset
-/// that half-applied.
+/// Zero counters by moving the window start; `task_runs` history is untouched. Resetting mid-run
+/// drops that run's whole spend (up to ~15M).
+/// Old pre-v15 runners ignore the key and keep refusing, the safe direction.
 pub fn reset_budget_window(conn: &Connection) -> Result<(), AppError> {
     let now: String = conn.query_row("SELECT datetime('now')", [], |r| r.get(0))?;
     set(conn, KEY_BUDGET_RESET_AT, &now)
@@ -828,10 +695,8 @@ mod tests {
         }
     }
 
-    /// The counters read the key through raw SQL, so the constant and the
-    /// string in [`WINDOW_START_SQL`] are two independent spellings of one
-    /// name. Renaming the constant alone would leave a reset that writes a key
-    /// nothing reads — the button would appear to work and change nothing.
+    /// The constant and the string in [`WINDOW_START_SQL`] are independent spellings; renaming one
+    /// would make the reset button silently do nothing.
     #[test]
     fn the_window_expression_reads_the_key_the_reset_writes() {
         assert!(
@@ -878,10 +743,8 @@ mod tests {
     fn schema_version_key_is_untouched_by_settings_writes() {
         let conn = test_conn();
         save_budget_settings(&conn, &BudgetSettings::default()).unwrap();
-        // Compare against the constant, not a literal — hardcoding the number
-        // here made this test fail on every single migration, which is noise
-        // rather than signal. What it actually guards is that writing settings
-        // doesn't clobber the version key.
+        // Compare against the constant, not a literal; this guards that writing settings doesn't
+        // clobber the version key.
         let v = get(&conn, "schema_version").unwrap();
         assert_eq!(
             v.as_deref(),
@@ -890,15 +753,8 @@ mod tests {
     }
     // the budget window's timezone
 
-    /// **The multi-host property.** The window is decided by a value in the
-    /// DATABASE, so two processes compute the same instant whatever their own
-    /// environments say — which is the whole reason it stopped being
-    /// `date('now','localtime')`.
-    ///
-    /// Discriminating because it asserts the two settings produce DIFFERENT
-    /// answers as well as that each is right: a `window_start_utc` that ignored
-    /// the key and returned process-local midnight would pass the first half
-    /// and fail here.
+    /// Multi-host property: the window comes from the DATABASE. Asserting different settings give
+    /// different answers catches code that ignores the key.
     #[test]
     fn the_budget_window_is_decided_by_the_stored_zone_not_the_process() {
         use chrono::TimeZone;
@@ -950,10 +806,7 @@ mod tests {
         assert_eq!(window_start_utc(&conn).unwrap().0, expected);
     }
 
-    /// Junk must not take the budget guard offline. A zone name from a newer
-    /// build, or a typo, falls back rather than erroring — an unreadable
-    /// setting that made every counter fail would disable the cap entirely,
-    /// which is the wrong direction to be wrong in.
+    /// A junk zone name falls back rather than erroring, which would disable the cap.
     #[test]
     fn an_unparseable_zone_falls_back_instead_of_failing_the_counters() {
         let conn = crate::db::schema::test_conn();

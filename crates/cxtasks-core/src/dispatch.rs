@@ -1,10 +1,6 @@
-//! Shared dispatch plumbing: finding the tools, and building the per-task
-//! scratch directory that a dispatched session reads from.
-//!
-//! Used by the foreground path (`commands/dispatch.rs`, spawns Ghostty) and
-//! the background runner, so a task's context block is byte-identical however
-//! it is dispatched — only the closing instructions differ, by
-//! [`PromptTarget`].
+//! Shared dispatch plumbing for the foreground path (`commands/dispatch.rs`) and the background
+//! runner, so a task's context block is byte-identical either way; only the closing instructions
+//! differ, by [`PromptTarget`].
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -16,13 +12,8 @@ use crate::error::AppError;
 use crate::executor::BackgroundExecutor;
 use crate::intent::BackgroundIntent;
 
-/// Who the seed prompt is being written for.
-///
-/// Foreground is always Claude and carries no executor: it opens a Ghostty
-/// window the user watches, and a second interactive agent there is something
-/// they can already get by typing `codex` themselves. Adding one would also
-/// break the write-back loop — `complete_task` is a CXTasks MCP tool, and the
-/// foreground prompt's whole closing instruction is to call it.
+/// Foreground is always Claude: a second interactive agent would break write-back, since the
+/// foreground prompt closes by calling the CXTasks MCP tool `complete_task`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptTarget {
     Foreground,
@@ -39,11 +30,8 @@ impl PromptTarget {
     }
 }
 
-/// Points `find_claude_cli` at a specific binary, skipping discovery.
-///
-/// Two callers need this and neither can use the search chain below: a Linux
-/// container, where none of those paths exist, and a test that wants to drive
-/// the runner against a fake CLI without spending a token.
+/// Points `find_claude_cli` at a specific binary, skipping discovery, for a Linux container or a
+/// test with a fake CLI.
 pub const ENV_CLAUDE_CLI: &str = "CXTASKS_CLAUDE_CLI";
 
 /// Locate the `claude` CLI.
@@ -191,16 +179,9 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Validate a task's `repo_path` at dispatch time. A path can go stale between
-/// filing and running (repo moved, external drive unmounted), and a bad `cd`
-/// inside the launch script would strand the user in a terminal with a cryptic
-/// error instead of a clear one here.
-///
-/// STRICT: errors when `repo_path` is unset. Used by every background/
-/// checkpoint path (`queue_background`, `preflight`, `run_diff`,
-/// `restore_checkpoint`) — those must keep failing loudly on a missing repo
-/// rather than silently operating on `$HOME`. Foreground dispatch uses
-/// `resolve_repo_or_home` instead.
+/// Validates `repo_path` at dispatch time, since a path can go stale.
+/// STRICT: errors when unset. Background and checkpoint paths must fail loudly rather than use
+/// `$HOME`; foreground uses `resolve_repo_or_home`.
 pub fn resolve_repo(task: &Task) -> Result<PathBuf, AppError> {
     let raw = non_empty_repo_path(task).ok_or_else(|| {
         AppError::Dispatch(
@@ -296,10 +277,7 @@ pub fn write_scratch(
         scratch.join("task.json"),
         serde_json::to_string_pretty(&task_json).unwrap_or_default(),
     )?;
-    // Best-effort history: a task that has been worked before carries what was
-    // learned into the next session. If the DB can't be read the dispatch still
-    // happens — losing context is a worse prompt, refusing to dispatch is a
-    // broken feature.
+    // Best-effort history: if the DB can't be read, dispatch still happens with less context.
     let prompt = rusqlite::Connection::open(crate::paths::db_path())
         .map(|conn| build_prompt_with_context(&conn, task, repo, target, mirror))
         .unwrap_or_else(|_| build_prompt_full(task, repo, target, "", mirror));
@@ -310,56 +288,25 @@ pub fn write_scratch(
     Ok(scratch)
 }
 
-/// The seed prompt handed to the dispatched session.
-///
-/// Three pieces, in order: the **task context** (identical everywhere, so a
-/// task reads the same to whoever picks it up), the **work** itself, and a
-/// **tail** that depends entirely on who is reading. The tail is where the two
-/// halves of the system disagree, and they disagree completely — foreground is
-/// told to call `complete_task`, background is told never to.
-///
-/// The foreground closing instruction is load-bearing: calling `complete_task`
-/// is what closes the loop back to the app (via the MCP → bridge →
-/// `mcp-activity` path), so the result lands on the task instead of dying with
-/// the session.
+/// The seed prompt: task context (identical everywhere), the work, and a tail that depends on the
+/// reader: foreground is told to call `complete_task`, background never to.
+/// That foreground instruction is load-bearing: it is what gets the result onto the task.
 pub fn build_prompt(task: &Task, repo: &Path, target: PromptTarget) -> String {
     build_prompt_with_history(task, repo, target, "")
 }
 
-/// How much of a task's history to carry into the next dispatch.
-///
-/// Bounded, and the bound is the point. Cost scales with TURNS, not context
-/// size (invariant 5) — this lands in the one-time `cache_write`, so a few
-/// hundred tokens of history that saves a single tool-using turn has already
-/// paid for itself several times over. What it must not become is a task whose
-/// prompt grows without limit as it accumulates comments, because that cost is
-/// then re-read on every turn of every future run.
+/// History carried into the next dispatch. The bound is the point: an unbounded prompt is re-read
+/// on every turn of every future run (invariant 5).
 const HISTORY_COMMENTS: usize = 6;
 const HISTORY_COMMENT_CHARS: usize = 1200;
 
-/// The most recent finished run's FULL handoff, replayed verbatim up to this
-/// bound.
-///
-/// This is the load-bearing half of the split `runner::finish_run` performs: the
-/// comment log gets a one-line summary a human can scan, and the detail stays on
-/// the run row. Nothing else replays a run's `result_text`, so without this the
-/// next delegated agent would receive only that summary and re-derive
-/// everything the previous run learned — which is the exact failure the handoff
-/// was written to prevent, one level down.
-///
-/// ~4k chars is roughly a thousand tokens. Per invariant 5 it lands in the
-/// one-time `cache_write` rather than being re-read every turn, so it is
-/// comfortably cheaper than the single tool-using turn it saves.
+/// The latest finished run's full handoff is replayed up to this bound. The comment log holds only
+/// a one-line summary and nothing else replays `result_text`, so without this the next agent
+/// re-derives everything.
 const HISTORY_RUN_CHARS: usize = 4000;
 
-/// How much of a run's handoff to look for in the comment log before deciding
-/// it is already there.
-///
-/// Tasks worked before the split have the WHOLE handoff mirrored into a
-/// comment, so replaying both would send it twice in one prompt. New-style
-/// comments carry a summary with markdown stripped and so never match this
-/// probe, which is what keeps the guard from suppressing the replay it exists
-/// to protect.
+/// How much of a handoff to probe for in the comment log: older tasks mirrored the WHOLE handoff
+/// into a comment. New summaries have markdown stripped, so they never match.
 const HISTORY_DEDUP_PROBE: usize = 200;
 
 /// The "what happened before" block, assembled from the task's own record.
@@ -452,12 +399,8 @@ pub fn history_block(conn: &rusqlite::Connection, task: &Task) -> String {
     let newest = finished.first().copied();
     if let Some(run) = newest {
         push_handoff(&mut s, run, &comments[skip..], "the most recent run");
-        // **A reply is an instruction, and it reads like a note.** A run leaves a
-        // summary comment when it finishes, so when the newest comment is
-        // Chris's it was written AFTER the last run — it is what this run is
-        // being asked to do. Without this line it sits among the history as one
-        // more thing that happened, and a continuation "picks up where the
-        // previous run left off" without noticing it was asked something.
+        //  *A reply is an instruction, and it reads like a note.** If the newest comment is
+        // *Chris's, it was written AFTER the last run and is what this run is being asked to do.
         if comments.last().is_some_and(|c| c.author == crate::db::comments::AUTHOR_ME) {
             s.push_str(
                 "\n  The newest comment above is from Chris and came AFTER that run finished. \
@@ -467,12 +410,9 @@ pub fn history_block(conn: &rusqlite::Connection, task: &Task) -> String {
         }
     }
 
-    // **A review must not displace the work handoff it is about.** Once a review
-    // is the newest finished run, the block above replays a VERDICT — and the
-    // next continuation would read a critique of an artifact it was never shown.
-    // So when the newest run was a review, the most recent WORK handoff is
-    // replayed too, under its own label. `finished` is newest-first already, so
-    // this is a `find`, never a `rev().find()`.
+    //  *A review must not displace the work handoff it is about**: if the newest run was a review,
+    //  replay the latest WORK handoff too. `finished` is newest-first, so use `find`, never
+    // *`rev().find()`.
     if newest.is_some_and(|r| r.intent.is_review()) {
         if let Some(work) = finished.iter().find(|r| !r.intent.is_review()) {
             push_handoff(
@@ -488,14 +428,8 @@ pub fn history_block(conn: &rusqlite::Connection, task: &Task) -> String {
     s
 }
 
-/// Append one run's full handoff, bounded and deduplicated against the comments
-/// already replayed.
-///
-/// The dedup guard exists for tasks worked before `finish_run` split the summary
-/// from the artifact, whose comment holds the ENTIRE handoff — replaying both
-/// would send it twice in one prompt. New-style summaries have their markdown
-/// stripped, so they never match the probe, which is what stops the guard
-/// suppressing the replay it exists to protect.
+/// Appends one run's handoff, bounded and deduplicated: older tasks' comments hold the ENTIRE
+/// handoff. New summaries have markdown stripped, so they never match the probe.
 fn push_handoff(
     s: &mut String,
     run: &crate::db::runs::TaskRun,
@@ -529,14 +463,9 @@ fn push_handoff(
 /// One function so the three strings cannot drift apart.
 fn brief_label(intent: BackgroundIntent, has_history: bool) -> &'static str {
     match (intent, has_history) {
-        // Byte-identical to the pre-continuations prompt. A FIRST dispatch —
-        // the majority path — must not change at all.
-        //
-        // `Check` and `Interpret` are unreachable here in practice — a task row
-        // never carries either (`db::tasks::update` refuses them) and their
-        // prompts are built by `check_prompt` / `interpret_prompt`, not this —
-        // so an impossible row degrades to a plain dispatch rather than to a
-        // panic.
+        // A FIRST dispatch must stay byte-identical. `Check` and `Interpret` are unreachable here
+        // (their prompts are `check_prompt` / `interpret_prompt`), so they degrade to a plain
+        // dispatch rather than panic.
         (
             BackgroundIntent::Work | BackgroundIntent::Check | BackgroundIntent::Interpret,
             false,
@@ -604,11 +533,8 @@ fn framing_block(intent: BackgroundIntent, has_history: bool) -> String {
              worth less than no verdict.\n\n"
             .to_string(),
 
-        // Reachable, not hypothetical: `write_scratch` swallows a DB read
-        // failure into an empty history, and `history_block` `unwrap_or_default`s
-        // both of its queries. The queue-time guard ran minutes earlier and
-        // cannot cover this. Without this branch the run silently degrades into
-        // doing the task from scratch — read-only, unattended, and nobody asked.
+        // Reachable: `write_scratch` and `history_block` swallow DB read failures. Without this
+        // branch a REVIEW silently becomes doing the task from scratch, unattended.
         (BackgroundIntent::Review, false) => "This run was dispatched as a REVIEW, but the handoff \
              it was meant to audit could not be read — nothing from the previous run reached \
              this prompt.\n\
@@ -691,13 +617,9 @@ fn context_block(task: &Task, repo: &Path, agent: &str, doing: &str) -> String {
 /// and where to look; a check without them answers a different question.
 const CHECK_NOTES_CHARS: usize = 3000;
 
-/// The prompt for an `agent:` tripwire check: task context, the notes, the
-/// condition, and the verdict tail. **No history and no seed prompt** — the
-/// seed prompt is the WORK, and a check that reads it starts doing the task.
-///
-/// Built here rather than in a provider because a check is Claude-only and
-/// the verdict grammar it asks for is `tripwire::parse_verdict`'s, quoted
-/// from the same constants so the two cannot drift.
+/// The prompt for an `agent:` tripwire check: context, notes, condition and verdict tail. **No
+/// history and no seed prompt**, or the check starts doing the task.
+/// The verdict grammar is quoted from `tripwire::parse_verdict`'s constants so the two can't drift.
 pub fn check_prompt(task: &Task, repo: &Path) -> Result<String, AppError> {
     let spec = task.tripwire.as_deref().ok_or_else(|| {
         AppError::Dispatch("this task has no tripwire, so there is nothing to check".into())
@@ -746,11 +668,8 @@ pub fn check_prompt(task: &Task, repo: &Path) -> Result<String, AppError> {
     Ok(s)
 }
 
-/// Write `check-prompt.txt` into the task's scratch dir. Returns the dir.
-///
-/// Beside `prompt.txt`, never over it: the two are different questions about
-/// one task, and a check must not leave the work's prompt reading as a
-/// verdict request the next time the task is dispatched.
+/// Writes `check-prompt.txt` beside `prompt.txt`, never over it, so the next work dispatch doesn't
+/// read as a verdict request. Returns the dir.
 pub fn write_check_scratch(task: &Task, repo: &Path) -> Result<PathBuf, AppError> {
     let scratch = scratch_dir_for(task);
     fs::create_dir_all(&scratch)?;
@@ -781,16 +700,9 @@ pub fn write_interpret_evidence(task: &Task, evidence: &str) -> Result<PathBuf, 
     Ok(scratch)
 }
 
-/// The prompt for an interpretation: task context, the notes, the evidence, and
-/// what to say about it. **No history, no seed prompt and no condition** — the
-/// seed prompt is the work, and an interpretation that reads it starts doing
-/// the task (`check_prompt`'s reason, unchanged).
-///
-/// It tells the agent it has no tools, which is not decoration: a model that
-/// believes it can look will spend its two turns trying, and the run is over
-/// before it says anything. The honest framing — *everything you can know is
-/// below* — is what makes a tool-less run produce an answer instead of an
-/// apology.
+/// The prompt for an interpretation: context, notes and evidence. **No history, seed prompt or
+/// condition**, or it starts doing the task.
+/// It says the agent has no tools, so it doesn't spend its two turns trying to look.
 pub fn interpret_prompt(task: &Task, repo: &Path) -> Result<String, AppError> {
     let evidence = fs::read_to_string(scratch_dir_for(task).join(INTERPRET_EVIDENCE_FILE))
         .map_err(|e| {
@@ -861,12 +773,10 @@ pub fn write_interpret_scratch(task: &Task, repo: &Path) -> Result<PathBuf, AppE
 /// The file `run_one_inner` reads a brief's prompt from.
 pub const BRIEF_PROMPT_FILE: &str = "brief-prompt.txt";
 
-/// The prompt for a brief ([`crate::tripwire::Brief`]): the trip in two lines for
-/// a phone notification. Reads the evidence [`write_interpret_evidence`] staged.
-///
-/// `task` must be the row as it is AFTER the trip: its status is what says
-/// whether anything already happens by itself, and a push asking Chris to start
-/// work an agent has already started is worse than none.
+/// The prompt for a brief ([`crate::tripwire::Brief`]): the trip in two lines for a phone
+/// notification, from [`write_interpret_evidence`]'s evidence.
+/// `task` must be the row AFTER the trip, so the push never asks Chris to start work an agent
+/// already started.
 pub fn brief_prompt(task: &Task) -> Result<String, AppError> {
     let evidence = fs::read_to_string(scratch_dir_for(task).join(INTERPRET_EVIDENCE_FILE))
         .map_err(|e| AppError::Dispatch(format!("no staged evidence to brief on ({e})")))?;
@@ -916,14 +826,8 @@ pub fn write_brief_scratch(task: &Task) -> Result<PathBuf, AppError> {
     Ok(scratch)
 }
 
-/// The full builder, including what to say when the tree is a mirror.
-///
-/// `mirror` is `Some` only on a host executing against a materialized
-/// snapshot. It is a parameter rather than something inferred from `repo`
-/// because inferring it means a path-shape heuristic deciding whether an
-/// unattended agent is told the truth about its own filesystem — and the day
-/// that heuristic is wrong, the agent reports the absence of `.env` as a
-/// finding and nobody can see why.
+/// `mirror` is `Some` only on a host running a materialized snapshot. It is a parameter because
+/// guessing from the path's shape could leave an unattended agent misinformed about its filesystem.
 pub fn build_prompt_full(
     task: &Task,
     repo: &Path,
@@ -994,10 +898,8 @@ fn build_prompt_scoped(
     }
     s.push_str(scope);
 
-    // AFTER the instruction, before the tail. The seed prompt is the definition
-    // of the work and has to be read as such; history is context that qualifies
-    // it. Putting history first would bury the actual instruction under a
-    // transcript that grows every run.
+    // History goes AFTER the instruction, so the actual instruction isn't buried under a growing
+    // transcript.
     s.push_str(history);
 
     // Between the history and the tail, so "the handoff above" refers to
@@ -1129,12 +1031,8 @@ pub struct QueueOutcome {
     pub runner_installed: bool,
     /// Is the `STOP_BACKGROUND` kill switch tripped?
     pub paused: bool,
-    /// Every registered host, and what it made of this task.
-    ///
-    /// **Every entry point renders this.** A queue that succeeded but whose
-    /// only capable host has been asleep for a day is indistinguishable from a
-    /// healthy one otherwise, and it stays that way forever — the same failure
-    /// gotcha #18 names for a missing runner, one host up.
+    /// Every registered host and what it made of this task. **Every entry point renders this**, or
+    /// a queue whose only capable host is asleep looks healthy forever (gotcha #18).
     pub hosts: Vec<HostReadiness>,
 }
 
@@ -1323,20 +1221,10 @@ where
         let task = crate::db::tasks::get(conn, task_ref)?
             .ok_or_else(|| AppError::NotFound(format!("task {task_ref} not found")))?;
 
-        // The ONE queue-time repo refusal in the workspace, and it grows an
-        // explicit `Detached` branch rather than losing the check.
-        //
-        // Invariant 12 is satisfied differently, not weakened: background
-        // execution is refused outside a DECLARED workspace. A repo is one. A
-        // container mount set the app authored is another. `$HOME` is neither,
-        // which is exactly why the MacBook does not declare `Detached` — an
-        // unattended run there would get unsupervised Read/Glob/Grep over every
-        // client repo, ~/.ssh and the notes vault.
-        //
-        // `admit` below is what actually enforces that, by asking every
-        // registered host. This check stays because its message is better: "add
-        // a repo path" is the remedy nineteen times in twenty, and a capability
-        // refusal naming three hosts would bury it.
+        // Background execution is refused outside a DECLARED workspace (invariant 12): a repo or
+        // an app-authored container mount set, never `$HOME`.
+        // `admit` below does the enforcing; this check stays because "add a repo path" is a better
+        // message than a capability refusal.
         if task.repo_path.is_none() && !any_host_offers_detached(conn) {
             return Err(AppError::Dispatch(
                 "Add a repo path first — unattended runs need a bounded workspace. \
@@ -1350,10 +1238,8 @@ where
         ) {
             return Err(AppError::Dispatch(e.to_string()));
         }
-        // An armed tripwire is a task that is WAITING, and the drain query
-        // skips it for the same reason it skips a deferred one — so queueing
-        // it would park it at `queued` where nothing will ever claim it.
-        // Named, rather than left to sit: the remedy is on the task.
+        // The drain query skips an armed tripwire, so queueing it would park it at `queued`
+        // forever. Refuse by name instead.
         if task.tripwire_armed() {
             return Err(AppError::Dispatch(format!(
                 "This task is waiting on its tripwire ({}) and is hidden until it trips, so \
@@ -1361,10 +1247,8 @@ where
                 task.tripwire.as_deref().unwrap_or("?")
             )));
         }
-        // A decision is a question for Chris, not work for an agent — the
-        // drain queries skip it for the same reason next_task does, so queueing
-        // it would park it at `queued` where nothing will ever claim it. Same
-        // shape as the tripwire refusal above: name the remedy, on the task.
+        // A decision is a question for Chris, and the drain queries skip it, so queueing would
+        // park it at `queued` forever.
         if crate::db::tags::has(conn, &task.id, crate::db::tasks::DECISION_TAG)? {
             return Err(AppError::Dispatch(
                 "This task is tagged `decision` — a call only Chris can make, which no agent \
@@ -1403,21 +1287,10 @@ where
         Ok(task)
     })?;
 
-    // Queueing is the opt-in. The stored flag stays because the runner still
-    // needs a durable permission gate, but it is set in the same operation
-    // that records the explicit queue action — asking for the same decision
-    // twice is the old UI this replaced.
-    //
-    // Mutate the in-memory copy before preflight so it sees the state that
-    // will be persisted. The SAME check the runner makes immediately before
-    // spawning — called rather than re-implemented — which also covers "is
-    // the agent's CLI installed and logged in": a missing Codex install
-    // becomes an error the caller sees now, not a task that silently sits at
-    // `queued`.
-    //
-    // Only when THIS machine is the one that will run it. Another machine's
-    // login and repos aren't visible from here, and its own preflight is the
-    // one that counts.
+    // Queueing is the opt-in; the stored flag stays as the runner's durable permission gate. Set
+    // it in memory before preflight, the same check the runner makes before spawning.
+    // Preflight only when THIS machine will run it: another machine's login and repos aren't
+    // visible here.
     task.bg_allowed = true;
     let here = crate::host::host_id();
     if hosts.is_empty() || hosts.iter().any(|h| h.host_id == here) {
@@ -1451,12 +1324,8 @@ where
     })
 }
 
-/// Is `repo` a git worktree with no uncommitted changes?
-///
-/// The gate for a write-capable background run: an unattended agent editing
-/// files on top of work in progress makes the damage impossible to separate
-/// from the user's own edits. Clean tree ⇒ `git diff` after the run is exactly
-/// what the agent did.
+/// The gate for a write-capable background run: on a clean tree, `git diff` afterwards is exactly
+/// what the agent did, never mixed with work in progress.
 pub fn git_tree_is_clean(repo: &Path) -> Result<bool, AppError> {
     let output = Command::new("git")
         .arg("-C")
@@ -1573,14 +1442,8 @@ mod tests {
 
     // the CLI override
 
-    /// A set-but-missing override must NOT read as "unset".
-    ///
-    /// The two outcomes look alike from the outside — both end with
-    /// `find_claude_cli` not returning that path — but they mean opposite
-    /// things. `NotSet` says "go and look"; `Missing` says "the binary you
-    /// named isn't there, and I am not going to quietly run a different one."
-    /// Collapsing them is how a container pointed at a bad path ends up
-    /// executing whatever `claude` happens to be on the image instead.
+    /// A set-but-missing override must NOT read as "unset": `Missing` must never fall back to a
+    /// different `claude` binary.
     #[test]
     fn a_missing_override_is_not_the_same_as_an_absent_one() {
         let ghost = std::path::PathBuf::from("/nonexistent/claude-that-is-not-there");
@@ -1611,10 +1474,8 @@ mod tests {
 
     // the one queue path
 
-    /// The guards fire BEFORE anything is written. A task queued without the
-    /// opt-in never matches the drain query (`enabled_sql` filters on it), so
-    /// the failure this prevents is a task sitting at "Queued" forever with
-    /// nothing on screen to explain why.
+    /// The guards fire BEFORE anything is written: a task queued without the opt-in never matches
+    /// the drain query (`enabled_sql`) and sits at "Queued" forever.
     #[test]
     fn queue_for_background_refuses_a_task_without_a_repo_and_writes_nothing() {
         let conn = crate::db::schema::test_conn();
@@ -1635,11 +1496,9 @@ mod tests {
         assert!(!after.bg_allowed, "a refused queue must not opt the task in");
     }
 
-    /// An armed review with no finished handoff is refused — the queue guard
-    /// and `history_block`'s replay must name the same run (invariant 19), and
-    /// this guard exists ONLY at queue time: the runner's claim-time preflight
-    /// never re-checks it, so an entry point that skips it dispatches a review
-    /// of an artifact the prompt can't show.
+    /// An armed review with no finished handoff is refused (invariant 19). This guard exists ONLY
+    /// at queue time, so an entry point that skips it dispatches a review of an artifact the prompt
+    /// can't show.
     #[test]
     fn queue_for_background_refuses_a_review_with_nothing_to_review() {
         let conn = crate::db::schema::test_conn();
@@ -1744,10 +1603,8 @@ mod tests {
 
     // ── prior context (the handoff being READ, not written) ───────────────
 
-    /// The half that makes a handoff worth writing. Before this, a delegated
-    /// run's findings went onto the run row, the task went to `in_review`, and
-    /// a second delegate was handed the ORIGINAL seed prompt — so it re-derived
-    /// everything at full cost and the summary was read by nobody.
+    /// A second delegate must be handed the previous run's findings, not just the original seed
+    /// prompt.
     #[test]
     fn a_second_dispatch_is_handed_what_the_first_one_learned() {
         let conn = crate::db::schema::test_conn();
@@ -1791,10 +1648,8 @@ mod tests {
         );
     }
 
-    /// Bounded, because this lands in the prompt of every FUTURE run of the
-    /// task. Unbounded history is a task whose cost grows with how often it has
-    /// been worked — and per invariant 5 that cost is then re-read on every
-    /// turn of every subsequent run.
+    /// History is bounded because it is in every future run's prompt and re-read on every turn
+    /// (invariant 5).
     #[test]
     fn history_keeps_the_newest_comments_and_says_what_it_dropped() {
         let conn = crate::db::schema::test_conn();
@@ -2000,10 +1855,8 @@ mod tests {
         // The `result` is the handoff channel, not a caption on one — it is
         // kept in full on the run row and replayed to the next session.
         assert!(p.contains("Write the `result` as a HANDOFF"), "{p}");
-        // **A confirmed stale instruction, fixed.** The tail used to say to put
-        // a blocker's reason "in the body", and `db::tasks::update` REFUSES
-        // `blocked` without `blocked_reason` (invariant 16) — so following the
-        // prompt produced a rejected call with nothing explaining it.
+        // The tail once said to put a blocker's reason "in the body", but `db::tasks::update`
+        // REFUSES `blocked` without `blocked_reason` (invariant 16).
         assert!(p.contains("blocked_reason"), "{p}");
         assert!(
             !p.contains("put the reason in the body"),
@@ -2079,10 +1932,8 @@ mod tests {
         assert!(!p.contains("Do not edit, create or delete files"));
     }
 
-    /// The context block is what makes a task mean the same thing to whoever
-    /// picks it up. Only the tail may differ between executors — if the two
-    /// prompts diverged above the tail, a task would quietly behave differently
-    /// depending on which agent happened to be selected.
+    /// Only the tail may differ between executors, or a task behaves differently depending on the
+    /// agent.
     #[test]
     fn both_executors_get_an_identical_task_context_block() {
         let t = task("fix the retry", Some("look at backoff.rs"), None);
@@ -2174,11 +2025,8 @@ mod tests {
         }
     }
 
-    /// **The label is the fix, not decoration on it.** The cheap version adds
-    /// the continuation block and leaves `What to do:` alone — and a test that
-    /// only checks for the new block is green against exactly that bug, while
-    /// the agent goes on reading the one line that survives skimming and
-    /// starting the task over.
+    ///  *The label is the fix**: checking only for the new continuation block passes while `What to
+    /// *do:` still leads the agent to start the task over.
     #[test]
     fn prior_work_reframes_the_seed_prompt_as_the_original_brief_rather_than_a_fresh_assignment() {
         let t = task("x", None, None);
@@ -2253,10 +2101,8 @@ mod tests {
         assert!(block.contains("work · Claude Code · succeeded"), "{block}");
     }
 
-    /// **Green today — the regression arrives with this feature**, which is why
-    /// it has to be written now. Once a review is the newest finished run,
-    /// `finished.first()` replays a VERDICT and the work handoff it is about
-    /// silently stops reaching the next continuation.
+    /// Once a review is the newest finished run, `finished.first()` replays a VERDICT and the work
+    /// handoff silently stops reaching the next continuation.
     #[test]
     fn a_review_verdict_never_replaces_the_work_handoff_it_is_about() {
         let conn = crate::db::schema::test_conn();
@@ -2281,10 +2127,8 @@ mod tests {
         );
     }
 
-    /// One function backs both the queue guard and the replay, so this covers
-    /// both. The two ways it drifts are a `succeeded` filter (which refuses a
-    /// genuinely reviewable partial) and an intent filter (which refuses a
-    /// second opinion).
+    /// One function backs both the queue guard and the replay. It drifts via a `succeeded` filter
+    /// (refuses a reviewable partial) or an intent filter (refuses a second opinion).
     #[test]
     fn a_review_is_refused_until_a_run_has_left_something_to_review() {
         let conn = crate::db::schema::test_conn();
@@ -2467,11 +2311,8 @@ mod tests {
         .unwrap();
     }
 
-    /// **The half that makes shortening the comment safe.** `finish_run` puts
-    /// only a one-line summary in the comment log, so if this block stops
-    /// replaying the run's own `result_text` the next delegate is handed a
-    /// sentence and re-derives everything — the exact regression the handoff
-    /// exists to prevent.
+    /// `finish_run` logs only a one-line summary, so this block must keep replaying the run's
+    /// `result_text`.
     #[test]
     fn the_most_recent_runs_full_handoff_is_replayed_not_just_its_summary() {
         let conn = crate::db::schema::test_conn();
@@ -2581,17 +2422,11 @@ mod tests {
         assert!(block.len() < huge.len(), "it has to actually shrink");
     }
 
-    /// **The foreground half of the same loop.** A watched session's handoff now
-    /// takes the run-row split too (`db::runs::record_foreground_handoff`), and
-    /// the whole point of moving it there is that this block replays a run's
-    /// `result_text` in FULL while truncating a comment at 1200 chars.
-    ///
-    /// Written with the production-shaped summary comment beside it, because
-    /// that is what could break it: `push_handoff` suppresses a replay whose
-    /// first 200 chars already appear in a replayed comment, so a summary that
-    /// happened to match would silently drop the artifact it points at. It
-    /// cannot, since `handoff_summary` strips markdown and joins whitespace —
-    /// and this asserts that rather than assuming it.
+    /// A watched session's handoff also goes on the run row
+    /// (`db::runs::record_foreground_handoff`), replayed in FULL while comments truncate at 1200
+    /// chars.
+    /// The summary comment must not trigger `push_handoff`'s 200-char dedup; `handoff_summary`
+    /// strips markdown and joins whitespace, and this asserts it.
     #[test]
     fn a_foreground_handoff_is_replayed_into_the_next_dispatch() {
         let conn = crate::db::schema::test_conn();
@@ -2719,14 +2554,9 @@ mod tests {
             crate::db::hosts::register_self(conn, &c).unwrap();
         }
 
-        /// A machine that has never registered must still be able to queue —
-        /// the runner writes the row on its first tick, which may not have
-        /// happened yet. **And it must not write one on the way.**
-        ///
-        /// Both halves are load-bearing. `cxtasks-server` calls `admit` too,
-        /// and it cannot execute anything: a row from it would claim to do
-        /// everything and drain nothing, so a task only IT could run would be
-        /// admitted and then sit forever.
+        /// An unregistered machine must still be able to queue, **and must not write a host row on
+        /// the way**: `cxtasks-server` calls `admit` too, and a row from it would admit tasks
+        /// nothing ever drains.
         #[test]
         fn an_empty_registry_falls_back_to_this_machine_without_writing_a_row() {
             let conn = test_conn();

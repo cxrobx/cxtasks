@@ -1,9 +1,5 @@
-//! Read-only episodic recall over closed and superseded work.
-//!
-//! This module does not ask a model to invent a summary. It returns bounded,
-//! cited evidence from run handoffs and comments, grouped into the three
-//! questions a retrospective needs to answer. The calling agent may synthesize
-//! prose, but every claim has a task and stored source behind it.
+//! Read-only recall over closed and superseded work: bounded, cited evidence from handoffs and
+//! comments, no model-invented summary.
 
 use crate::error::AppError;
 use rusqlite::{params_from_iter, types::Value, Connection};
@@ -47,12 +43,8 @@ pub struct PersonCount {
     pub task_count: usize,
 }
 
-/// The October check as a count rather than a feeling: of the closed work in
-/// scope, how much had a person on it (an introduction, a client, a
-/// follow-up) and how much had nobody — which, in a portfolio where nearly
-/// every task carries a repo, means code. The Focus Map's builder-reflex tell
-/// is "is the quarter's output code, or introductions, cases and channels?";
-/// this is the number that answers it, and `people` is the who.
+/// Of closed work in scope, how much had a person on it (`people`) versus nobody (likely code),
+/// measuring the Focus Map's builder reflex.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OutputMix {
     pub with_people: usize,

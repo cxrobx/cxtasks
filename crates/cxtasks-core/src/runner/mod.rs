@@ -78,12 +78,8 @@ pub const TICK_SECONDS: u64 = 20;
 
 pub fn open_db() -> Result<Connection, AppError> {
     let path = crate::paths::db_path();
-    // Create the root if it isn't there. Under the default path it always is,
-    // because `~/Library/Application Support` exists and the app made the rest.
-    // Under `CXTASKS_DATA_DIR` — a container volume — it may be genuinely empty
-    // on first start, and SQLite reports that as "unable to open database
-    // file", which reads like a permissions problem rather than a missing
-    // directory. `bin/mcp.rs` already did this for itself; the runner did not.
+    // Create the root if missing: a fresh `CXTASKS_DATA_DIR` volume may be empty, and SQLite
+    // reports that as "unable to open database file".
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             log::warn!("could not create data dir {}: {e}", parent.display());
@@ -100,10 +96,8 @@ pub fn open_db() -> Result<Connection, AppError> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Gate {
     Paused,
-    /// This host in particular was paused, from the app, without touching the
-    /// others. A separate variant from [`Gate::Paused`] because gotcha #31 —
-    /// a stopped runner must say WHICH guard fired — and "paused" on a machine
-    /// where the global switch is plainly off is otherwise unexplainable.
+    /// This host alone was paused from the app. Separate from [`Gate::Paused`] so a stopped runner
+    /// says WHICH guard fired (gotcha #31).
     HostPaused,
     /// The host is switched off in the registry, or declares no usable
     /// executor. Distinct from `HostPaused`: paused is a temporary decision,
@@ -133,11 +127,8 @@ pub enum Gate {
 }
 
 impl Gate {
-    /// The three SWITCHES — the kill-switch file, a host paused from the app,
-    /// a host disabled in the registry. These stop everything the runner does,
-    /// including the zero-cost script lane. The budget gates below them do
-    /// not: a spent token budget is a reason not to start an agent, and no
-    /// reason at all not to run a shell script (gotcha #42).
+    /// The three SWITCHES stop everything, including the script lane. Budget gates do not: a spent
+    /// budget is no reason not to run a shell script (gotcha #42).
     pub fn is_switched_off(&self) -> bool {
         matches!(self, Gate::Paused | Gate::HostPaused | Gate::HostDisabled)
     }
@@ -207,10 +198,7 @@ pub fn gate(
         return Gate::HostDisabled;
     }
     if !cap.is_scripts_only() && cap.effective_executors().is_empty() {
-        // Declared ∩ observed is empty: either nothing was declared, or
-        // everything declared reported itself missing. Either way this host
-        // cannot spawn anything, and saying so is better than an empty drain
-        // nobody can account for.
+        // Nothing declared, or all of it missing: this host can spawn nothing, so say so.
         return Gate::HostDisabled;
     }
     if cap.paused {
@@ -274,13 +262,8 @@ pub fn preflight(task: &Task) -> Result<std::path::PathBuf, String> {
     preflight_for(task, RunKind::Work)
 }
 
-/// [`preflight`] with the purpose stated.
-///
-/// A CHECK skips the `bg_allowed` opt-in — that flag says "this task's WORK
-/// may run unattended", and arming an `agent:` tripwire is its own, separate
-/// opt-in to a read-only run that does nothing to the tree. It also never
-/// needs a git repo, because a check is pinned read-only and there is nothing
-/// to checkpoint.
+/// [`preflight`] with the purpose stated. A CHECK skips the `bg_allowed` opt-in (arming `agent:` is
+/// its own) and needs no git repo, being read-only.
 pub fn preflight_for(task: &Task, kind: RunKind) -> Result<std::path::PathBuf, String> {
     if kind == RunKind::Work && !task.bg_allowed {
         return Err("task is not opted into background runs".into());
@@ -308,11 +291,8 @@ pub fn preflight_for(task: &Task, kind: RunKind) -> Result<std::path::PathBuf, S
             repo.display()
         ));
     }
-    // Last, because it can shell out. A missing or logged-out CLI is checked at
-    // queue time too, where the user is looking; this is the same check at the
-    // other end of the wait, for the case where it stopped being true in
-    // between. Parking the task with the concrete reason beats burning a run
-    // slot to discover the binary is gone.
+    // Last, because it can shell out. Repeats the queue-time CLI check in case it stopped being
+    // true.
     Provider::for_task(task).preflight()?;
     Ok(repo)
 }
@@ -322,10 +302,7 @@ pub fn preflight_for(task: &Task, kind: RunKind) -> Result<std::path::PathBuf, S
 pub struct Workspace {
     pub path: std::path::PathBuf,
     pub kind: crate::routing::WorkspaceKind,
-    /// Set for a mirror: which snapshot, taken when, how much was uncommitted.
-    /// Reported to the agent, because "executing against a snapshot from 14:20
-    /// with 7 uncommitted files" is the difference between trusting the tree
-    /// and wondering about it.
+    /// Set for a mirror, and reported to the agent so it can judge how far to trust the tree.
     pub snapshot: Option<crate::mirror::Snapshot>,
 }
 
@@ -406,18 +383,10 @@ pub fn ready_for(
         }
     }
 
-    // Belt and braces. `admit` checked this at queue time and the drain query
-    // checked it again at claim time, and this is the last moment before an
-    // unattended agent starts — by which point the capability may have been
-    // narrowed from the app, which neither of the other two would have seen.
-    // EVERY run, not only a detached one. The grant is "extra MCP servers for
-    // this run" — a repo-bound task can be told to search the notes vault too —
-    // and it lives here rather than in the `Detached` arm because a run that
-    // silently proceeds with a smaller tool surface than it was given reports
-    // confidently on what it could not see, and the only evidence is an
-    // absence. That is the same argument `mcp_registry::parse_list` makes for
-    // refusing an unknown NAME; this is the other half, for a name this
-    // particular host cannot resolve.
+    // Last check before an unattended agent starts, in case the capability was narrowed since
+    // claim.
+    // EVERY run: an extra MCP server this host can't resolve must refuse the run, or it reports
+    // confidently on what it couldn't see.
     let (_, missing) =
         crate::mcp_registry::resolve_all(task.bg_mcp_servers.as_deref().unwrap_or_default())
             .map_err(|e| e.to_string())?;
@@ -475,12 +444,8 @@ pub fn ready_for(
             if kind == RunKind::Work && !task.bg_allowed {
                 return Err("task is not opted into background runs".into());
             }
-            // A scratch directory under the DATA DIR, which keeps "the mount
-            // set is the filesystem guard" true: it is inside a directory the
-            // container was given, so nothing about a detached run reaches
-            // outside the mounts the app authored. Not `$HOME` — that is the
-            // whole thing this kind exists to avoid — and not a repo, because
-            // there is not one.
+            // A scratch directory under the DATA DIR, inside the container's mounts. Not `$HOME`,
+            // which this kind exists to avoid.
             let path = crate::paths::run_workspace(run_id);
             std::fs::create_dir_all(&path)
                 .map_err(|e| format!("could not create {}: {e}", path.display()))?;
@@ -504,12 +469,8 @@ pub fn provider_for(task: &Task, kind: RunKind) -> Provider {
     }
 }
 
-/// Throw away a run's materialized workspace.
-///
-/// Best-effort and never fatal: a leftover directory costs disk, and refusing
-/// to record a finished run because a `rm -rf` failed would cost the run.
-/// Only ever called for a `Mirror` workspace — deleting a `Live` one would
-/// delete the user's repo.
+/// Best-effort removal of a materialized workspace. Only ever for `Mirror`: deleting a `Live` one
+/// would delete the user's repo.
 pub fn release(ws: &Workspace) {
     if ws.kind == crate::routing::WorkspaceKind::Live {
         return;
@@ -550,14 +511,8 @@ const DANGEROUS_TOOLS: &[&str] = &[
     "Skill",
 ];
 
-/// The read tools every tier above nothing grants.
-///
-/// Named here as a **deny** list, which is the only place in this module where
-/// reading has to be forbidden: [`ToolTier::denied_for_interpret`] is the
-/// complement of the empty grant, and these are not in `DANGEROUS_TOOLS`
-/// because every tier that exists allows them. A run with no repo on this Mac
-/// is the one case where they are the hazard — `Read` takes an absolute path,
-/// so a workspace is no boundary for it, and `~/.ssh` is one `Read` away.
+/// Read tools, as a **deny** list for [`ToolTier::denied_for_interpret`]: with no repo, `Read`
+/// takes absolute paths and could reach `~/.ssh`.
 const READ_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
 
 /// What a background run is allowed to touch.
@@ -634,19 +589,9 @@ impl ToolTier {
         }
     }
 
-    /// `--allowedTools` including the write-back tools, for the Claude side.
-    ///
-    /// **These have to be named or the run hangs.** `--allowedTools` is additive
-    /// over the user's settings, but an MCP tool that appears in neither is a
-    /// permission *prompt* — and there is nobody to answer it in an unattended
-    /// run, so the tool silently never works. The tier grant above is about the
-    /// repo; this is about the task's own record, which every tier may write:
-    /// leaving a handoff is not a capability that should depend on whether the
-    /// agent was allowed to edit files.
-    ///
-    /// Codex has no `--allowedTools` equivalent. Its provider puts the same
-    /// three names in `mcp_servers.cxtasks.enabled_tools` and pre-approves that
-    /// reduced server instead (see [`providers::codex`]).
+    /// `--allowedTools` plus the write-back tools. **They must be named**: an unlisted MCP tool is
+    /// a permission prompt nobody answers. Every tier may leave a handoff.
+    /// Codex pre-approves them via `mcp_servers.cxtasks.enabled_tools` (see [`providers::codex`]).
     pub fn allowed_with_writeback(self) -> String {
         format!(
             "{},{}",
@@ -655,14 +600,8 @@ impl ToolTier {
         )
     }
 
-    /// `--allowedTools` for an agent tripwire CHECK: the read tools plus ONE
-    /// MCP tool. Not a tier — a check is not a level a task can be granted,
-    /// it is what the runner's own lane hands out, so it is an associated
-    /// function rather than a variant nobody may store on a row.
-    ///
-    /// Same reason `allowed_with_writeback` names the MCP tool: a tool in
-    /// neither the grant nor the user's settings is a permission PROMPT, and a
-    /// check has nobody to answer it.
+    /// `--allowedTools` for an agent tripwire CHECK: read tools plus ONE MCP tool, which must be
+    /// named or it prompts. Not a tier, so nothing can store it on a row.
     pub fn allowed_for_check() -> String {
         format!(
             "{},{}",
@@ -678,25 +617,15 @@ impl ToolTier {
         Self::ReadOnly.denied()
     }
 
-    /// `--allowedTools` for an INTERPRETATION run: nothing at all.
-    ///
-    /// Empty is a real answer, not a missing one, and the caller omits the flag
-    /// rather than passing `""`. An interpretation's whole input is the
-    /// evidence already in its prompt, so a tool would only let it go looking
-    /// for something nobody bounded.
+    /// Nothing at all for an INTERPRETATION; the caller omits the flag rather than passing `""`.
     pub fn allowed_for_interpret() -> &'static str {
         ""
     }
 
-    /// `--disallowedTools` for an interpretation: the whole dangerous list
-    /// **plus the read tools**.
-    ///
-    /// This is the function the safety argument rests on. An interpretation is
-    /// the one run that happens with **no repo on the Mac**, where invariant 12
-    /// has no workspace to point at — so instead of bounding where it can
-    /// reach, nothing is reachable. `--allowedTools` could never achieve that
-    /// (it is additive over the user's `permissions.allow`, invariant 7), which
-    /// is why `Read`/`Glob`/`Grep` are *named* here and not merely left out.
+    /// The dangerous list **plus the read tools**, which the safety argument rests on: an
+    /// interpretation runs with **no repo on the Mac**, so nothing may be reachable.
+    /// `--allowedTools` is additive over `permissions.allow` (invariant 7), so `Read`/`Glob`/`Grep`
+    /// must be *named* here.
     pub fn denied_for_interpret() -> String {
         DANGEROUS_TOOLS
             .iter()
@@ -706,15 +635,10 @@ impl ToolTier {
             .join(",")
     }
 
-    /// `--disallowedTools`: everything dangerous this tier does not allow.
-    ///
-    /// Note `WebFetch`/`WebSearch` are denied by **every** tier — an unattended
-    /// run is told nobody is watching, and has no legitimate need for network
-    /// egress. (It is not a complete egress guard: a `Shell`/`Write` run still
-    /// has `curl`. Denying the two tools is worth doing; believing it seals the
-    /// network is how the first version of this went wrong. Codex's sandbox
-    /// gets closer, but see [`providers::codex::NETWORK_OFF`] for exactly how
-    /// far that claim can honestly be pushed.)
+    /// `--disallowedTools`: everything dangerous this tier doesn't allow. `WebFetch`/`WebSearch`
+    /// are denied by **every** tier.
+    /// Not a complete egress guard: `Shell`/`Write` runs still have `curl` (see
+    /// [`providers::codex::NETWORK_OFF`]).
     pub fn denied(self) -> String {
         let allowed: Vec<&str> = self.allowed().split(',').collect();
         DANGEROUS_TOOLS
@@ -725,12 +649,8 @@ impl ToolTier {
             .join(",")
     }
 
-    /// Whether a run at this tier must be snapshotted first (invariant 7).
-    ///
-    /// True for anything that can mutate the tree — which includes `Shell`,
-    /// because a shell can write. Gating the checkpoint on "has Edit/Write"
-    /// rather than "can mutate" is the bug this replaces. Provider-independent:
-    /// Codex's `workspace-write` sandbox is exactly as mutation-capable.
+    /// Whether a run must be snapshotted first (invariant 7): true for anything that can mutate the
+    /// tree, including `Shell`, not just Edit/Write. Applies to Codex too.
     pub fn needs_checkpoint(self) -> bool {
         !matches!(self, Self::ReadOnly)
     }
@@ -756,13 +676,8 @@ impl ToolTier {
         }
     }
 
-    /// How much reach a tier grants, low to high.
-    ///
-    /// Written out rather than taken from `derive(Ord)`, which would key the
-    /// ordering to *declaration order* — so reordering the variants for
-    /// readability would silently invert every ceiling comparison in
-    /// [`crate::routing`], with nothing failing to compile. A tier ordering is
-    /// a security boundary; it should cost a deliberate edit to change.
+    /// Tier reach, low to high. Written out, not `derive(Ord)`: reordering variants would silently
+    /// invert the ceiling checks in [`crate::routing`], a security boundary.
     pub fn rank(self) -> u8 {
         match self {
             Self::ReadOnly => 0,
@@ -780,11 +695,8 @@ impl ToolTier {
 /// passing `timeout` where `model` was meant, silently.
 #[derive(Debug, Clone)]
 pub struct RunLimits {
-    /// The snapshot this run is executing against, when the workspace is a
-    /// mirror. Carried here rather than re-derived inside `run_one_inner`
-    /// because that function cannot see the host registry and must not learn
-    /// to — see `build_prompt_full` for why the alternative (guessing from the
-    /// path) is worse than a parameter.
+    /// The mirror snapshot, passed in because `run_one_inner` must not learn about the host
+    /// registry (see `build_prompt_full`).
     pub mirror: Option<crate::mirror::Snapshot>,
     /// MCP servers this run was granted, already resolved on this host.
     pub extra_mcp: Vec<crate::mcp_registry::ResolvedServer>,
@@ -797,38 +709,18 @@ pub struct RunLimits {
     pub token_ceiling: i64,
 }
 
-/// How long the one-turn handoff salvage gets.
-///
-/// Short on purpose: it has one turn and no tools, so anything past a couple of
-/// minutes is the CLI failing to resume rather than an agent thinking. The whole
-/// point is to rescue value from a run that already ended, and it must not
-/// become a second way to hold a concurrency slot.
+/// Timeout for the one-turn, tool-less handoff salvage. Short so it can't hold a concurrency slot.
 const SALVAGE_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// Whether a stopped run should spend one more turn rescuing its handoff.
-///
-/// Pure, and split out because both of its `false` cases are **omissions** —
-/// invisible to a reader, and each guarding a stated decision:
-///
-/// * A run **we killed** never salvages. After a wall-clock kill the transcript
-///   can hold a `tool_use` with no matching `tool_result`, which makes
-///   `--resume` a 400 — not worth discovering at the end of a twenty-minute
-///   run. After the *token* ceiling it is worse than useless: spending another
-///   turn immediately after a spend guard fires is incoherent.
-/// * A run that ended on its own never salvages either, because it already said
-///   whatever it had to say.
+/// Whether a stopped run spends one more turn rescuing its handoff.
+/// A run **we killed** never salvages: the transcript may make `--resume` a 400, and after the
+/// token ceiling more spend is incoherent. Nor does one that ended on its own.
 fn should_salvage(kill: Option<process::KillReason>, stop: Option<providers::StopReason>) -> bool {
     kill.is_none() && matches!(stop, Some(providers::StopReason::MaxTurns { .. }))
 }
 
-/// One agent invocation. Blocking; the caller runs it on its own thread.
-///
-/// Returns the outcome to record. Never panics on a malformed stream — a run
-/// that produces garbage is a failed run, not a crashed runner.
-///
-/// The CLI path is passed in rather than resolved here, which is what lets a
-/// test drive the whole spawn/drain/parse path against a fake executable
-/// without touching the real one or spending a single token.
+/// One agent invocation, blocking. Never panics on a malformed stream. The CLI path is passed in so
+/// tests can use a fake executable.
 pub fn run_one(
     task: &Task,
     repo: &std::path::Path,
@@ -858,13 +750,8 @@ pub fn run_one_check(
     )
 }
 
-/// [`run_one`] for an INTERPRETATION — the un-recorded path, for tests that
-/// drive the tool-less grant and the prompt against a fake CLI.
-///
-/// The evidence must already be on disk (`dispatch::write_interpret_evidence`):
-/// the prompt builder reads it from the scratch dir rather than taking it as a
-/// parameter, so the same bytes an operator can `cat` afterwards are the bytes
-/// the run was given.
+/// [`run_one`] for an INTERPRETATION, unrecorded, for tests. Evidence must already be on disk
+/// (`dispatch::write_interpret_evidence`).
 pub fn run_one_interpret(
     task: &Task,
     repo: &std::path::Path,
@@ -882,10 +769,8 @@ pub fn run_one_interpret(
     )
 }
 
-/// The production path: same execution contract as [`run_one`], plus a run id
-/// whose trace can be committed while the process is still alive. Keeping the
-/// unrecorded wrapper makes provider/process tests independent of the user's
-/// on-disk application database.
+/// The production path: [`run_one`] plus a run id for live trace commits. The unrecorded wrapper
+/// keeps tests off the user's database.
 pub(crate) fn run_one_recorded(
     task: &Task,
     repo: &std::path::Path,
@@ -924,21 +809,13 @@ fn run_one_inner(
     // different run with a different question and never inherits it.
     let tier = match kind {
         RunKind::Work => ToolTier::for_task(task),
-        // `Interpret` is BELOW `ReadOnly` and there is no variant for it: a
-        // tier is a level a task can be granted, and nothing may store "no
-        // tools". The grant is pinned in `claude::command` off the KIND, and
-        // this value only names the ceiling it is under.
+        // There is no variant for `Interpret`, since nothing may store "no tools";
+        // `claude::command` pins the grant from the KIND, and this is only the ceiling.
         RunKind::Check | RunKind::Interpret | RunKind::Brief => ToolTier::ReadOnly,
     };
-    // Starts before scratch preparation so even a run that fails before spawn
-    // produces its run-started hint. Drop closes and joins the writer on every
-    // return path; trace persistence can never outlive final run recording.
-    // Fatal if it cannot start, NOT best-effort. The writer's connection carries
-    // the heartbeat, so a run that proceeds without one stops reporting
-    // liveness and gets reclaimed as `abandoned` while it is still working —
-    // and the reclaim would land mid-flight, with the work unreported. Refusing
-    // up front costs nothing by comparison: a run that cannot reach the DB
-    // could not have recorded its outcome anyway.
+    // Starts before scratch preparation; Drop joins the writer on every return path.
+    // Fatal if it can't start: it carries the heartbeat, so a run without it gets reclaimed as
+    // `abandoned` mid-flight.
     let progress = match run_id {
         Some(run_id) => {
             match progress::ProgressReporter::start(run_id, &task.id, repo.to_path_buf()) {
@@ -1035,10 +912,8 @@ fn run_one_inner(
     };
 
     let mut summary = process::take_summary(&summary);
-    // On EVERY exit path, timeout included: finalize is where Codex reads its
-    // result file and where its token buckets are de-duplicated. Skipping it on
-    // the timeout branch would silently double-count the cached prefix into the
-    // daily budget for exactly the runs that already cost the most.
+    // On EVERY exit path, timeout included: finalize de-duplicates Codex's token buckets, or the
+    // cached prefix is double-counted in the daily budget.
     provider.finalize(&mut summary, &req);
 
     // The event states the turn it died on; the ceiling is ours, so fill it in
@@ -1073,10 +948,7 @@ fn run_one_inner(
             };
         }
         Some(process::KillReason::Cancelled) => {
-            // NOT a failure, and the wording matters: this run did what it was
-            // told. `best_text()` is still carried so whatever it had already
-            // produced survives being stopped — a cancel that also discards the
-            // work done so far is a worse answer than letting it finish.
+            // NOT a failure; keep `best_text()` so work done before the cancel survives.
             return RunOutcome {
                 status: "cancelled".into(),
                 exit_code: None,
@@ -1089,20 +961,10 @@ fn run_one_inner(
     }
 
     if let Some(stop) = stop {
-        // 30 turns of genuine repo understanding, ~10M tokens, and a byte-
-        // identical working tree is what a cutoff used to cost. One more turn
-        // — no tools, so it can only write — turns that into a handoff the next
-        // dispatch replays (invariant 18) and a review can audit (invariant 19).
-        // Both of those already key on `finished_at` + a non-empty
-        // `result_text` rather than on status, so nothing downstream needs to
-        // learn about this state.
-        // `outcome.kill` is already `None` here — the match above returned on
-        // both of its arms. Asking anyway keeps the rule in one place, so
-        // reordering these branches later cannot quietly enable a salvage after
-        // a kill.
-        // A check never salvages: its final message is a VERDICT line, and a
-        // check that ran out of turns without reaching one is a failed check,
-        // not a handoff worth another turn's tokens.
+        // A cut-off run gets one tool-less turn to write its handoff (invariants 18 and 19 key on
+        // `finished_at` and `result_text`, not status).
+        // `outcome.kill` is already `None` here, but asking keeps reordering from enabling a
+        // salvage after a kill. A check never salvages: it failed without a VERDICT.
         let salvaged = kind == RunKind::Work
             && should_salvage(outcome.kill, Some(stop))
             && salvage_handoff(provider, cli, &req, task, &mut summary);
@@ -1154,16 +1016,8 @@ fn run_one_inner(
     }
 }
 
-/// Spend one more turn asking a cut-off run to write its handoff, and fold the
-/// result back into `summary`. Returns whether it produced anything.
-///
-/// **Fails open.** Every failure here — no session id, no salvage command for
-/// this provider, a spawn error, a nonzero exit, an empty answer — leaves the
-/// summary exactly as it was, so the run still reports the narration it already
-/// had. The salvage can only add.
-///
-/// Its tokens are folded in regardless of whether it produced text, because
-/// they were spent either way and the budget has to say so.
+/// One more turn for a cut-off run's handoff; returns whether it produced anything. **Fails open**:
+/// any failure leaves `summary` as it was. Its tokens are counted regardless.
 fn salvage_handoff(
     provider: Provider,
     cli: &std::path::Path,
@@ -1180,12 +1034,8 @@ fn salvage_handoff(
     };
 
     let salvaged = Arc::new(std::sync::Mutex::new(RunSummary::default()));
-    // No token ceiling: the run being rescued has already tripped a guard, and
-    // a second one firing inside a single tool-less turn could only cost the
-    // handoff we came here for.
-    // No cancel check either: this is one tool-less turn rescuing the handoff
-    // from a run that has ALREADY stopped, so there is nothing left to cancel
-    // and a stale flag must not kill the rescue.
+    // No token ceiling and no cancel check: the run has already stopped, and neither a second
+    // guard nor a stale flag may kill the rescue.
     let outcome =
         process::run_to_completion(cmd, provider, SALVAGE_TIMEOUT, 0, &salvaged, None, None);
     let salvaged = process::take_summary(&salvaged);
@@ -1276,31 +1126,18 @@ pub fn model_for(task: &Task, settings: &BudgetSettings) -> Option<String> {
     }
 }
 
-/// The wall clock for a run: the task's own override, else the global setting.
-///
-/// Same shape as [`model_for`], and clamped to the same bounds the global
-/// setting is, so a stored value can never mean one thing here and another in
-/// `budget_settings`.
-///
-/// **Whatever this returns must be recorded on the run row**
-/// (`db::runs::start`), because [`crate::db::runs::sweep_abandoned`] reclaims
-/// stranded runs by comparing age against the clock the run was started with.
-/// Resolve it here and forget to persist it and the sweep falls back to the
-/// global cutoff, which reclaims a healthy long run while its process is still
-/// executing — invariant 20's failure, inverted.
+/// Task override, else global setting, clamped to the same bounds.
+///  *Must be recorded on the run row** (`db::runs::start`), or [`crate::db::runs::sweep_abandoned`]
+/// *uses the global cutoff and reclaims a healthy long run (invariant 20).
 pub fn timeout_for(task: &Task, settings: &BudgetSettings) -> i64 {
     task.bg_timeout_minutes
         .unwrap_or(settings.timeout_minutes)
         .clamp(db::meta::MIN_TIMEOUT_MINUTES, db::meta::MAX_TIMEOUT_MINUTES)
 }
 
-/// The per-run token ceiling: the task's own override, else the global setting.
-/// `0` disables the ceiling, which is why this is not filtered for non-zero.
-///
-/// Raised alongside the clock or it does nothing useful: a measured Opus run
-/// touched 24.6M in 14 minutes, so a 60-minute task left on the 25M default
-/// dies on tokens long before its new clock matters. Bounds ONE run — the
-/// daily cap is a separate, deliberately un-overridable guard (invariant 6).
+/// Per-run token ceiling: task override, else global; `0` disables it. A longer clock needs a
+/// higher cap or the run dies on tokens first. The daily cap is separate and un-overridable
+/// (invariant 6).
 pub fn token_cap_for(task: &Task, settings: &BudgetSettings) -> i64 {
     task.bg_run_token_cap
         .unwrap_or(settings.run_token_cap)
@@ -1317,20 +1154,9 @@ pub fn host_max_concurrent(settings: &BudgetSettings, cap: &crate::routing::Host
     }
 }
 
-/// Keep every remote host's mirrors warm.
-///
-/// # Why this runs on a timer at all
-///
-/// A run could push its own mirror at queue time and nothing else would be
-/// needed — correctness does not depend on this loop. What it buys is that the
-/// push has usually already happened when a run starts, so dispatch is fast
-/// instead of stalling on a transfer. The tradeoff is stated in
-/// [`crate::mirror::fingerprint`]: the trigger may miss a change, and missing
-/// one only costs a refresh nobody was waiting on.
-///
+/// Keeps remote mirrors warm so dispatch doesn't stall; correctness doesn't depend on it (see
+/// [`crate::mirror::fingerprint`]).
 /// Only repos with a queued or in-flight remote-eligible task are mirrored.
-/// Mirroring all 25 repos on a timer would be a lot of ssh for trees nothing is
-/// going to ask about.
 pub fn mirror_pass(conn: &Connection) -> Result<usize, AppError> {
     // A mirror is fed by the machine that owns the repo, and a scripts-only
     // host owns none of what it can see.
@@ -1375,12 +1201,8 @@ fn repos_wanting_a_mirror(conn: &Connection) -> Result<Vec<String>, AppError> {
     Ok(rows)
 }
 
-/// Push one repo to one host if anything has changed since last time.
-///
-/// Returns whether it actually pushed. The fingerprint is cached in `app_meta`
-/// keyed by (host, repo) rather than held in memory, so a runner restart does
-/// not re-push every mirror — which on a cold morning would be every repo at
-/// once, over ssh, before any work started.
+/// Push if changed; returns whether it did. The fingerprint is cached in `app_meta` so a restart
+/// doesn't re-push every mirror.
 pub fn sync_one_mirror(
     conn: &Connection,
     host_id: &str,
@@ -1415,32 +1237,15 @@ pub fn sync_one_mirror(
     Ok(true)
 }
 
-/// How often the control loop looks for things it must react to promptly.
-///
-/// Much faster than [`TICK_SECONDS`] because it answers a different question.
-/// The drain tick asks "is there work", which can wait; this asks "was I told
-/// to stop", which cannot — a Stop button that takes 20 seconds to do anything
-/// gets pressed again, and then a third time.
+/// The control loop asks "was I told to stop", so it runs much faster than [`TICK_SECONDS`].
 pub const CONTROL_TICK_SECONDS: u64 = 3;
 
-/// How often this host writes down that it is alive.
-///
-/// Deliberately NOT the control tick. A heartbeat moves `hosts.updated_at`,
-/// which puts the row on the wire (see [`crate::sync::sweep::SWEEP`]), so
-/// beating every 3 seconds would push a row across the network twenty times
-/// for every one thing it told anybody. Liveness is judged in minutes
-/// ([`crate::db::hosts::HOST_STALE_MINUTES`]), so a minute is ample.
+/// Deliberately NOT the control tick: a heartbeat puts the `hosts` row on the sync wire (see
+/// [`crate::sync::sweep::SWEEP`]), and liveness is judged in minutes.
 pub const HEARTBEAT_SECONDS: u64 = 60;
 
-/// One pass of the control loop: react to anything addressed to this host, then
-/// say that it is alive.
-///
-/// Returns whether a heartbeat was written, so the caller can pace them without
-/// this function owning a clock.
-///
-/// Everything here is deliberately cheap and side-effect-light. It runs four
-/// times a minute on a box that is also executing agents, and a control loop
-/// that competes with the work it is supervising is its own outage.
+/// React to anything addressed to this host, then heartbeat if `beat`; returns whether one was
+/// written. Keep it cheap: it runs beside agents.
 pub fn control_pass(conn: &Connection, beat: bool) -> Result<bool, AppError> {
     let cap = db::hosts::local(
         conn,
@@ -1454,11 +1259,8 @@ pub fn control_pass(conn: &Connection, beat: bool) -> Result<bool, AppError> {
         }
     }
 
-    // `hosts.paused` is a per-host switch, and it lands in the same file the
-    // global kill switch uses — so there is ONE thing the drain loop consults,
-    // and pausing a host from the app behaves identically to touching the file
-    // by hand. The global switch stays a file too, which is why pausing works
-    // even when this loop is not running.
+    // `hosts.paused` lands in the global kill-switch file, so the drain loop consults ONE thing
+    // and pausing works even when this loop isn't running.
     let switch = crate::paths::kill_switch_path();
     // Only a pause requested since this host's last beat, never an echo of
     // that beat: otherwise lowering the switch by hand or from the app's
@@ -1506,22 +1308,14 @@ pub fn control_pass(conn: &Connection, beat: bool) -> Result<bool, AppError> {
 pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
     let mut conn = open_db()?;
     let settings = db::meta::budget_settings(&conn);
-    // Register before anything else reads the registry, so a machine appears in
-    // it by virtue of running the software rather than by somebody remembering
-    // to add it. Re-registering is a no-op on the declared half (see
-    // `db::hosts`), so this is safe on every tick and not only at startup.
+    // Register before anything reads the registry. Re-registering never changes the declared half
+    // (see `db::hosts`), so it is safe every tick.
     let cap = db::hosts::local(
         &conn,
         &crate::routing::HostCapability::declared_for_this_host(),
     )?;
-    // BEFORE the gate is computed, on every tick, and not only at startup.
-    //
-    // `initialize` already sweeps, but a runner that has been up for days never
-    // calls it again — and the crash that strands a run is most likely to
-    // happen to a *previous* runner process while this one is the replacement.
-    // Sweeping here is what makes the recovery self-inflicted rather than
-    // waiting on the user to relaunch the app: the very next tick after a
-    // stranded row ages past the cutoff gives the slot back.
+    // Sweep BEFORE the gate on every tick, not only at startup, so a stranded run's slot comes
+    // back without relaunching the app.
     if let Err(e) = db::runs::sweep_abandoned(&conn) {
         // Never fatal to a tick. A tick that refuses to run because the
         // cleanup failed is strictly worse than one that runs with a slot
@@ -1547,12 +1341,9 @@ pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
         tokens_today,
     );
     let Lanes { scripts, slots } = lanes(&decision);
-    // The SESSION lane, above every return below. A session another device
-    // asked this machine for is a person's own interactive Claude, not the
-    // runner spending the background budget, so a spent cap or two busy slots
-    // must not stop it (gotcha #42's rule: what costs the budget nothing goes
-    // above the budget return). The switches still stop it, by refusing each
-    // waiting request with the reason; expiry runs regardless.
+    // The SESSION lane sits above every return below: a requested interactive session doesn't
+    // spend the background budget (gotcha #42). The switches still refuse it; expiry runs
+    // regardless.
     let refusal = session::refusal_for(&decision, &cap.label);
     let label = cap.label.clone();
     match session::session_pass(
@@ -1571,13 +1362,9 @@ pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
         log::debug!("runner: switched off ({decision:?})");
         return Ok(0);
     }
-    // The free lane, BEFORE the budget gate's early return below. A script
-    // costs neither tokens nor a slot, so a day whose budget is spent must
-    // still evaluate its tripwires — otherwise a spent budget silently stops
-    // zero-token checks (gotcha #42).
-    // A monitor completed somewhere that didn't re-arm it (a synced post-image
-    // from an older build) is re-armed here, before `list_due` looks — so it
-    // is checked on THIS tick, like one completed in the app.
+    // The free script lane, BEFORE the budget return, or a spent budget silently stops zero-token
+    // checks (gotcha #42).
+    // Re-arm monitors completed elsewhere first, so they are checked on THIS tick.
     match db::tripwires::rearm_handled_monitors(&conn) {
         Ok(ids) if !ids.is_empty() => {
             log::info!(
@@ -1604,10 +1391,8 @@ pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
         return Ok(0);
     }
 
-    // The AGENT-CHECK lane: at most ONE slot, taken before the drain so a
-    // queue of work cannot starve the tripwires, and only one so the
-    // tripwires cannot starve the work. It sits BELOW the budget return on
-    // purpose — unlike a script, a check costs tokens and a slot.
+    // At most ONE agent-check slot, before the drain, so neither work nor tripwires starve the
+    // other. Below the budget return because a check costs tokens.
     let checks = match tripwire::agent_pass(&mut conn, in_flight, &settings, &cap, slots.min(1)) {
         Ok(n) => n,
         Err(e) => {
@@ -1632,10 +1417,8 @@ pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
         }
 
         let provider = Provider::for_task(&task);
-        // A CHEAP pre-claim check, so an unrunnable task is parked without
-        // burning a claim. On a mirror host it deliberately does not touch the
-        // filesystem — the tree does not exist yet, and building it before the
-        // claim would materialize a workspace for a run that may lose the race.
+        // Cheap pre-claim check. On a mirror host it doesn't touch the filesystem, so no workspace
+        // is built for a claim that may be lost.
         let precheck = if cap.is_local() {
             preflight(&task).map(|_| ())
         } else {
@@ -1671,10 +1454,8 @@ pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
             continue;
         };
 
-        // Resolved BEFORE the run row is written, because the row has to record
-        // the clock this run is actually being given — `sweep_abandoned` reads
-        // it back to decide whether a still-`running` row is late or merely
-        // long (invariant 20).
+        // Resolved BEFORE the run row is written, which must record the clock for
+        // `sweep_abandoned` (invariant 20).
         let timeout_minutes = timeout_for(&task, &settings);
 
         // Claim and record in ONE write transaction, which re-checks the
@@ -1727,14 +1508,9 @@ pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
         };
         let repo = workspace.path.clone();
 
-        // A mirror run's tree is a disposable clone, so there is nothing to
-        // undo and `can_checkpoint` is false on such a host — which is what
-        // makes this branch unreachable there rather than merely skipped.
-        //
-        // Snapshot BEFORE the agent touches anything, and AFTER the run row so
-        // the ref can be named for the RUN. Keyed on `task.id` this used to
-        // give two runs of one task the same ref name, so the second silently
-        // overwrote the first's snapshot.
+        // Snapshot BEFORE the agent touches anything and AFTER the run row, so the ref is named
+        // per RUN; keyed on `task.id`, a second run overwrote the first. Mirror hosts never reach
+        // this.
         if ToolTier::for_task(&task).needs_checkpoint() {
             match crate::checkpoint::capture(&repo, &run.id) {
                 Ok(r) => {
@@ -1779,10 +1555,8 @@ pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
 
         let limits = RunLimits {
             mirror: workspace.snapshot.clone(),
-            // Resolved from the registry, and only ever what the task named.
-            // `ready` already refused the run if this host could not provide
-            // one of them, so an error here is unreachable rather than merely
-            // unlikely — an empty grant is the right thing to fall back to.
+            // Only what the task named. `ready` already refused unresolvable servers, so the empty
+            // fallback is unreachable.
             extra_mcp: crate::mcp_registry::resolve_all(
                 task.bg_mcp_servers.as_deref().unwrap_or_default(),
             )
@@ -1853,10 +1627,8 @@ pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
                     log::warn!("runner: could not record the commit as a comment: {e}");
                 }
             }
-            // AFTER recording, and only for a mirror — `release` is a no-op on a
-            // live workspace, which is the only thing standing between this
-            // line and `rm -rf` on the user's repo. Recording first because a
-            // failure to clean up must never cost the run's result.
+            // AFTER recording, so a failed cleanup never costs the result. `release` is a no-op on
+            // a live workspace, which is all that stops an `rm -rf` of the user's repo.
             release(&workspace);
         });
     }
@@ -1864,12 +1636,8 @@ pub fn tick(in_flight: &Arc<AtomicUsize>) -> Result<usize, AppError> {
     Ok(started)
 }
 
-/// The only runs whose work is committed: finished and verified, in a real tree.
-///
-/// READY alone would not do: a mirror has no tree to keep, and a read-only tier
-/// has no checkpoint to compare against. Keyed on the outcome, not the task,
-/// because `needs_action`, `unverified` and every kind of stop mean the work
-/// isn't a claim anyone is making yet.
+/// Only finished, verified runs in a real tree are committed. Keyed on the outcome: `needs_action`,
+/// `unverified` and stops aren't claims the work holds.
 fn commits_its_work(task: &Task, workspace: &Workspace, outcome_status: &str) -> bool {
     outcome_status == completion::READY
         && workspace.snapshot.is_none()
@@ -2022,31 +1790,11 @@ fn strip_markdown(line: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// What a finished run does to its task's row. `None` = leave it alone.
-///
-/// Pure, and split out of [`finish_run`] for the reason `gate` and
-/// [`handoff_summary`] already are: `finish_run` opens the real database, so the
-/// decision inside it is otherwise untestable — and two of the three rules
-/// below look like omissions rather than choices.
-///
-/// **Only advance a task that's still mid-run.** If a human (or an agent that
-/// ignored its instructions) already moved it, that decision wins — silently
-/// reopening a task someone just closed is worse than a stale status.
-///
-/// **The intent reset lives INSIDE that guard.** `bg_intent` is the field a
-/// human is most likely to have just changed, so a reset that fired regardless
-/// would override exactly the mid-run decision the guard exists to protect.
-///
-/// **And only on success.** A review that dies at spawn must leave the arming
-/// in place: consuming it would send the user back to re-queue a review they
-/// never got, and the failure branch parks the task under a hold, so a
-/// still-armed review cannot surprise anyone in the meantime.
-///
-/// `stop_detail` is the clause naming whichever of our own guards stopped the
-/// run, when one did. It is what turns "Background run failed — see the latest
-/// run for details" into something that answers the question, and the absence
-/// of it is what once cost a dig through a session transcript to find a
-/// `max_turns_reached` line.
+/// What a finished run does to its task row; `None` = leave it. Pure for testing.
+/// Only advance a task still mid-run: a human's decision wins.
+/// The `bg_intent` reset lives INSIDE that guard and happens only on success, so a failed review
+/// stays armed.
+/// `stop_detail` names which of our guards stopped the run.
 fn after_run_patch(
     current_status: Option<&str>,
     outcome_status: &str,
@@ -2088,15 +1836,9 @@ fn after_run_patch(
     })
 }
 
-/// A run watch's run succeeded: re-arm its tripwire so the next event is
-/// noticed while the result waits for review, or retire it when the run says
-/// nothing is left to watch. A run that did NOT succeed never reaches here, so
-/// its tripwire stays tripped under the run's hold — no re-check, no second
-/// run on the same event — until a person completes the task, which re-arms
-/// it the way it re-arms a monitor.
-///
-/// Read off the row as it is now, not the task the run started with: a watch
-/// whose tripwire was changed or removed mid-run belongs to whoever did that.
+/// A successful watch run re-arms or retires its tripwire. A failed one never reaches here, so it
+/// stays tripped until a person completes the task.
+/// Read the current row: a tripwire changed mid-run belongs to whoever changed it.
 fn settle_watch(conn: &Connection, task: &Task, outcome: &RunOutcome) -> Result<(), AppError> {
     if task.bg_intent != crate::intent::BackgroundIntent::Work {
         return Ok(());
@@ -2151,27 +1893,10 @@ fn finish_run_with_conn(
 ) -> Result<(), AppError> {
     db::runs::finish(conn, run_id, outcome)?;
 
-    // Note the task's comment log that a run happened, and what came of it.
-    //
-    // **A summary, not the handoff.** Both used to hold the full text, which
-    // meant the same several-thousand-character brief was rendered twice in one
-    // pane. The two records answer different questions, so they now carry
-    // different things: the run row is the artifact — machine bookkeeping
-    // (tokens, exit code, session id, checkpoint ref) plus the complete handoff
-    // — and the comment is the task's readable history, one line saying a run
-    // happened and how it went.
-    //
-    // The comment must still exist. Without any entry a delegated run's
-    // findings were reachable only by opening the run list, and the task's own
-    // history read as though nothing had been done to it.
-    //
-    // What this does NOT do any more is carry the detail to the next agent:
-    // `dispatch::history_block` replays the run's `result_text` directly for
-    // that. Shortening this without that replay in place puts a second delegate
-    // back to re-deriving everything the first one learned.
-    //
-    // Best-effort: a failure to record history must never turn a completed run
-    // into a failed one. Logged, not propagated.
+    // A **one-line summary**, not the handoff; the run row holds the full artifact. The comment
+    // must still exist for the task's history.
+    // `dispatch::history_block` replays `result_text`, so don't shorten without that.
+    // Best-effort: never turn a completed run into a failed one.
     if let Some(text) = outcome
         .result_text
         .as_deref()
@@ -2265,12 +1990,8 @@ fn finish_run_with_conn(
         .take(120)
         .collect::<String>();
 
-    // Hand the app the envelope first. If it's running it both live-refreshes
-    // AND posts the notification, so the banner is worded by the side that
-    // knows what the user is looking at. Only when nothing is listening do we
-    // post from here — which is equally well branded, since this binary also
-    // lives inside the bundle (`CXTasks.app/Contents/MacOS/cxtasks-runner`);
-    // what it loses is the app's phrasing, not the icon.
+    // Offer the app the envelope first so it words the banner; post from here only if nothing is
+    // listening.
     let env = Envelope::new("run-finished", &task.id)
         .with_tool("runner")
         .with_run_id(run_id)
@@ -2283,10 +2004,7 @@ fn finish_run_with_conn(
         .unwrap_or(false);
 
     if !delivered {
-        // Through the hook, not `notify_macos` directly: this module has to
-        // build for Linux, where there is no NSUserNotificationCenter and
-        // nobody standing at the machine to see one. An uninstalled notifier
-        // drops the banner and records the outcome regardless.
+        // Through the hook, not `notify_macos`: this module must build for Linux.
         crate::notify::post(
             &task.id,
             &format!(

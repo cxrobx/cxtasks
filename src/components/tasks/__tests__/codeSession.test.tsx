@@ -1,9 +1,6 @@
 /**
- * Starting a task in CX Code, and getting back to it.
- *
- * What a glance at the buttons can't tell you: "stay" must not pull CX Code to
- * the front, a refusal has to say why in the machine's own words, and a request
- * for ANOTHER Mac only goes up early if this one pushes it.
+ * Pins that "stay" doesn't raise CX Code, a refusal says why, and a request for another Mac is
+ * pushed early.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";

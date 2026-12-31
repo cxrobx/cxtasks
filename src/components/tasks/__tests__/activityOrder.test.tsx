@@ -1,17 +1,9 @@
 /**
- * The Activity feed: comments and runs on ONE timeline, newest first.
- *
- * The pane is read for "what happened last", so the newest entry sits at the
- * top where a glance finds it. The DB is the opposite on purpose — every
- * agent-facing consumer (`dispatch::history_block`, the MCP's `get_task`)
- * takes the newest N and prints them oldest-first inside that window, so a
- * run reads a transcript in the order it happened. That split is why this is
- * asserted against a *chronological* store array: a future "simplification"
- * that flips `db::comments::for_task` instead would leave this test green
- * while quietly handing every dispatched agent a backwards history.
- *
- * Runs arrive in the OPPOSITE order (newest-first, `db::runs::list_for_task`),
- * which is what the interleaving cases pin.
+ * The feed is newest first but agent consumers (`dispatch::history_block`, `get_task`) need the DB
+ * chronological,
+ * so this asserts against a chronological store array. It cannot catch flipping
+ * `db::comments::for_task`.
+ * Runs arrive newest-first, which the interleaving cases pin.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";

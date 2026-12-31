@@ -37,14 +37,9 @@ import type {
 } from "@/types/task";
 
 /**
- * One reversible action.
- *
- * The inverse is a closure, not a description of a diff, because the two
- * actions that most need undoing can't be expressed as one: completing a
- * recurring task also *creates* its next instance, and a bulk action is N
- * calls whose before-states differ per row. A closure captured at the moment
- * the action fired knows all of that; a generic patch-reverser would have to
- * guess.
+ * One reversible action. The inverse is a closure, since recurring completion creates a row and
+ * bulk actions
+ * have per-row before-states.
  */
 export interface UndoEntry {
   /** Monotonic. Identifies the entry to the toast timer, which must only ever
@@ -74,11 +69,9 @@ interface TaskState {
   runsFor: string | null;
   projects: ProjectSummary[];
   /**
-   * Directory names under ~/Projects — candidates for the WORKSPACE picker.
-   *
-   * Deliberately not the project autocomplete any more: feeding this to the
-   * Project field is what taught the app that `finance-app` was a project, when
-   * it is the directory pocketbuddy happens to live in.
+   * ~/Projects directory names for the WORKSPACE picker only; not project autocomplete, since
+   * directories
+   * aren't projects.
    */
   repos: RepoSuggestion[];
   /** Real project records — a project can exist with zero tasks. */
@@ -95,16 +88,9 @@ interface TaskState {
   allTags: TagWithCount[];
   /** Tags of the selected task. */
   tags: Tag[];
-  /** Every task's tag names, keyed by task id — what the rows render.
-   *
-   * Derived and fetched alongside the tasks rather than being a field on
-   * `Task`, exactly like `blockedIds`: asking per row is N+1, and the list can
-   * hold hundreds of rows. */
+  /** Tag names by task id, fetched with the tasks to avoid N+1 (like `blockedIds`). */
   tagsByTask: Record<string, string[]>;
-  /** Every live tripwire task's volatile row, keyed by task id — what the
-   * badge and the detail pane read. Same shape and reason as `tagsByTask`:
-   * attempt bookkeeping is its own row (invariant 26), fetched once for the
-   * whole board. */
+  /** Live tripwire rows by task id, fetched once for the board (invariant 26). */
   tripwireByTask: Record<string, TripwireRuntime>;
   relations: TaskRelations;
   comments: Comment[];
@@ -116,23 +102,15 @@ interface TaskState {
   /** Non-null when the sidebar has a project selected rather than a view. */
   activeProject: string | null;
   selectedId: string | null;
-  /**
-   * Ids ticked in the list's leading checkboxes — the set the bulk bar acts on.
-   *
-   * Deliberately separate from `selectedId`, which is the *focused* row the
-   * detail pane is showing. The two are independent: ticking six rows to act on
-   * them together shouldn't drag the detail pane along, and reading one task's
-   * details shouldn't disturb a set you've spent six clicks building.
-   */
+  /** Ids ticked for the bulk bar, deliberately independent of `selectedId`, the focused row. */
   checkedIds: string[];
   /** Anchor for shift-click ranges — the last row ticked by a plain click. */
   lastCheckedId: string | null;
   query: string;
   /**
-   * The filter bar's chips. Non-empty = filter mode: `refresh` queries the
-   * whole search scope (trashed out, archived in) and the sidebar's view stops
-   * applying — the same contract text search has always had, made visible.
-   * Cleared by every navigation that already clears `query`.
+   * Filter chips. Non-empty means filter mode: `refresh` queries the whole search scope (trashed
+   * out, archived in)
+   * instead of the view. Every navigation that clears `query` clears these.
    */
   filters: ActiveFilter[];
   loading: boolean;
@@ -151,20 +129,9 @@ interface TaskState {
   /** Days left before purge, per trashed task id. Only fetched for the Trash. */
   countdowns: Record<string, number>;
   /**
-   * The undo history, oldest first. ⌘Z pops the last entry and runs its
-   * inverse.
-   *
-   * This is a STACK rather than the single armed trash it replaced, and the
-   * stack outliving the toast is the whole point. The old shape tied "can I
-   * undo this" to "is the toast still on screen", so eight seconds after a
-   * mis-click there was no way back except finding the task in the Trash — and
-   * only a trash was reversible at all, which meant the most common mis-click
-   * in the app (closing the wrong row) had no undo whatsoever.
-   *
-   * Every entry carries its own inverse as a closure over the state it
-   * captured BEFORE the action ran, so undo never has to re-derive what
-   * changed. `ids` is what the entry depends on, which is how a hard delete
-   * prunes the entries it would otherwise strand.
+   * Undo stack, oldest first, outliving the toast. Each entry's inverse closes over the
+   * before-state;
+   * `ids` lets a hard delete prune stranded entries.
    */
   undoStack: UndoEntry[];
   /** The entry the toast is currently offering, or null once it has timed out.
@@ -183,11 +150,8 @@ interface TaskState {
   removeProjectRepo: (id: string) => Promise<void>;
   setPrimaryProjectRepo: (id: string) => Promise<void>;
   /**
-   * Create an area or project and SCOPE THE LIST TO IT. A new node has no
-   * open work, and the sidebar only draws a node with open work (or the one
-   * you are standing in) — so without this the row you just typed would not
-   * appear anywhere. Landing in it also means the next capture files there.
-   * Returns an error message on failure.
+   * Create a node and scope the list to it, or the empty node isn't drawn. Returns an error
+   * message on failure.
    */
   createProject: (
     name: string,
@@ -224,14 +188,7 @@ interface TaskState {
   deleteSection: (id: string) => Promise<void>;
   reorderSections: (ids: string[]) => Promise<void>;
   moveTaskToSection: (taskId: string, sectionId: string | null) => Promise<void>;
-  /**
-   * File a SET of tasks into a section, or (with `null`) out of one.
-   *
-   * The board's drop targets go through this rather than through
-   * `moveTaskToSection` in a loop: a drop is ONE action, so it has to leave one
-   * undo entry. N entries would mean N ⌘Zs to take back a single gesture, with
-   * the board half-moved in between.
-   */
+  /** File a set into or out of (`null`) a section as ONE action, so one undo entry. */
   moveTasksToSection: (ids: string[], sectionId: string | null) => Promise<void>;
   /** The same, for the project grouping's drop targets. Both groupings are one
    * descriptor in `TaskList`, so a drop that moved six rows into a section and
@@ -283,51 +240,22 @@ interface TaskState {
   clearSearch: () => Promise<void>;
   select: (id: string | null) => Promise<void>;
   /**
-   * Select a task AND make sure it is actually on screen.
-   *
-   * `select` alone is not enough for anything arriving from outside the list.
-   * The detail pane resolves its task out of `tasks` — the rows the *current
-   * view* loaded — so selecting one the view doesn't hold sets `selectedId` to
-   * an id nothing renders and leaves the pane blank. That is what a
-   * notification click used to do: a finished background run lands in
-   * `in_review`, and clicking its banner while sitting on Today looked
-   * completely inert.
-   *
-   * So this navigates first: it fetches the task by id (`get` is deliberately
-   * unfiltered, so it finds trashed and archived ones too), and only if the
-   * task is missing from the current list does it move to a view that holds it,
-   * dropping the search and tag filters that would hide it there. Already
-   * visible → nothing moves, because yanking someone out of their view to show
-   * them a row they can already see is its own bug.
+   * Select and ensure visible. Fetches via `get` (unfiltered) and, only if the task isn't listed,
+   * moves to a view
+   * that holds it and drops search and tag filters. Already visible means nothing moves.
    */
   reveal: (id: string) => Promise<void>;
-  /**
-   * Bumped by `reveal`, and by nothing else.
-   *
-   * The list scrolls to the selected row on a change of THIS, never on a change
-   * of `selectedId` — scrolling on every selection would fight the user every
-   * time they clicked a row that was already partly off-screen.
-   */
+  /** Bumped only by `reveal`; the list scrolls on this, never on `selectedId`. */
   revealTick: number;
   toggleChecked: (id: string) => void;
   /**
-   * Shift-click: tick everything between the anchor and `id`, inclusive.
-   *
-   * `order` is the ids in RENDER order, supplied by the caller because the
-   * grouped list doesn't render `tasks` in array order — deriving the range
-   * from `tasks` would tick rows that aren't visually between the two clicks,
-   * which is the one thing a range selection must never do.
+   * Shift-click range, inclusive. `order` is RENDER order, since the grouped list isn't in `tasks`
+   * order.
    */
   checkRange: (id: string, order: string[]) => void;
   /**
-   * A click on a task row, modifiers and all — the *only* way a mouse builds a
-   * selection now that the leading box completes the task instead.
-   *
-   * Plain click focuses one row and drops whatever set was open; ⌘-click adds
-   * or removes one row; ⇧-click takes the range. The seeding matters as much
-   * as the ranging: the first ⌘-click has to extend the row already focused,
-   * or a two-row selection takes three clicks and the first one silently
-   * doesn't count.
+   * The only mouse path to a selection: plain click focuses one, ⌘-click toggles, ⇧-click ranges.
+   * The first ⌘-click must extend the focused row.
    */
   rowClick: (
     id: string,
@@ -378,26 +306,16 @@ const EMPTY_COUNTS: ViewCounts = {
 };
 
 /**
- * Map a sidebar selection onto a view the backend actually has.
- *
- * `gsd` renders the project board instead of a task list, so it never became a
- * `db::tasks::View` variant. `all` is the right substitute in both cases: at the
- * top level the board is what's on screen and the task list is unused, and after
- * drilling into a project from the board `view` STAYS `"gsd"` while
- * `activeProject` carries the filter — so the list wants that project's open
- * tasks, which is exactly `all` plus the project filter already being sent.
+ * `gsd` is a board, not a `db::tasks::View`, so use `all`; after drilling in, `activeProject`
+ * carries the filter.
  */
 function listView(view: ViewName): ListView {
   return view === "gsd" ? "all" : view;
 }
 
 /**
- * Reset fields for the multi-select set, spread into every filter change.
- *
- * A tick means "this row". Once the list underneath it changes — a different
- * view, project, tag filter or search — the set no longer refers to anything
- * the user pointed at, and a bulk bar still reading "3 selected" over a list
- * that never showed those three is a way to act on the wrong tasks.
+ * Spread into every filter change: ticks mean nothing once the list changes, and could act on the
+ * wrong tasks.
  */
 const CLEAR_CHECKED = () => ({ checkedIds: [] as string[], lastCheckedId: null });
 
@@ -428,12 +346,8 @@ async function projectMutation(
 }
 
 /**
- * Fold the chip list (plus any free text) into the backend's `FilterSpec`.
- *
- * Pure and exported for tests. The grouping rules live here and nowhere else:
- * values within a facet collect into one OR list (`tags` keeps its ALL
- * semantics — the backend narrows), and the four date slots are single-valued
- * because `upsertFilter` already guarantees at most one chip per slot.
+ * Chips plus text into `FilterSpec`; the grouping rules live only here. Facet values OR together
+ * (`tags` is ALL); date slots are single-valued.
  */
 export function compileFilters(filters: ActiveFilter[], query: string): FilterSpec {
   const spec: FilterSpec = {};
@@ -474,23 +388,14 @@ export function compileFilters(filters: ActiveFilter[], query: string): FilterSp
   return spec;
 }
 
-/** The tag names the chips are narrowing by — what the sidebar highlights.
- *
- * Derived rather than stored: `activeTags` used to be a second place a tag
- * filter could live, so a tag picked in the sidebar and one picked in the
- * filter strip were two different things that cleared each other. */
+/** Tags the chips narrow by, derived so the sidebar and filter strip share one state. */
 export function activeTagsOf(filters: ActiveFilter[]): string[] {
   return filters.filter((f) => f.facet === "tag" && f.op === "is").map((f) => f.value);
 }
 
 /**
- * Add a chip to the list, resolving collisions by facet.
- *
- * Value facets treat an exact duplicate as a no-op — two `Status: Done` chips
- * would be one filter rendered twice. A date facet REPLACES the chip holding
- * the same slot (`due before`, `created after`, …): two "due before" bounds
- * can only mean the tighter one, and keeping both would render a filter half
- * of which does nothing.
+ * Add a chip: an exact value duplicate is a no-op; a date chip REPLACES the one in its slot (`due
+ * before`, …).
  */
 export function upsertFilter(filters: ActiveFilter[], f: ActiveFilter): ActiveFilter[] {
   if (f.facet === "due" || f.facet === "created") {
@@ -529,17 +434,9 @@ export function nodeSpec(
 }
 
 /**
- * Attach `badge_count` to every node: the length of the list clicking it
- * opens, counted server-side under the node's own chips.
- *
- * `open_count` alone was the badge until 2026-09-22, and it counted "open
- * and top-level" while the list applied the area's saved `Waiting is not …`
- * chip — so pocketbuddy read "8" over "Nothing here". One `count_filtered`
- * call for all nodes, in order, because the saved chips are this window's and
- * the server cannot know them.
- *
- * A failed count leaves the field absent rather than failing the refresh: a
- * wrong badge is a smaller defect than an empty list.
+ * Set `badge_count` to the length of the list a node opens, under its own saved chips, which only
+ * this window knows.
+ * A failed count leaves it absent rather than failing the refresh.
  */
 async function withBadgeCounts(projectRecords: Project[]): Promise<Project[]> {
   if (projectRecords.length === 0) return projectRecords;
@@ -557,15 +454,9 @@ async function withBadgeCounts(projectRecords: Project[]): Promise<Project[]> {
 }
 
 /**
- * The state every navigation lands in: a new scope, its own filters, nothing
- * carried over.
- *
- * Chips used to be cleared outright here, because a chip REPLACED the view and
- * a stale one would sit above a list it no longer described. Now that they
- * refine it, "no chips" is not a neutral state — every open view applies
- * `not Done`, and arriving with none would show a year of finished work under
- * a title that says Today. So navigation resets to what this scope means,
- * which is its saved filters, or its baseline when it has none.
+ * Every navigation resets to the scope's saved filters or baseline, never to none: every open view
+ * applies
+ * `not Done`.
  */
 function enterScope(
   view: ViewName,
@@ -588,16 +479,9 @@ function enterScope(
 }
 
 /**
- * Go to a scope and make sure ONE task is actually on screen there.
- *
- * Every "we took you to it" path — reveal, a capture that lands outside the
- * current list — promises a row the user can see. Saved default filters can
- * break that promise silently: land in an area that remembers "not blocked",
- * reveal a blocked task, and the app scrolls to nothing. So the scope's
- * filters are tried first (they are what you asked that view to mean) and
- * dropped to the baseline only when the row is genuinely missing. Falling
- * straight to the baseline would be worse in the common case: it would throw
- * away a preference every time you clicked a notification.
+ * Go to a scope with one task on screen. Try the saved default filters first and drop to baseline
+ * only if the
+ * row is missing, so preferences aren't discarded every time.
  */
 async function landOn(
   view: ViewName,
@@ -660,10 +544,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   checkedIds: [],
   lastCheckedId: null,
   query: "",
-  // The launch view's own filters, NOT an empty list. Every navigation resets
-  // to a scope's defaults, and the first paint is a navigation too — starting
-  // empty meant Today opened with a year of finished work in it, under a
-  // header count that disagreed with the sidebar badge beside it.
+  // The launch view's own filters, NOT an empty list, or Today opens full of finished work.
   filters: defaultsFor(
     listView(INITIAL_VIEW),
     null,
@@ -691,13 +572,8 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     const { view, activeProject, query, filters, selectedId } = get();
     set({ loading: true, error: null });
     try {
-      // ONE query, always (invariant 21). The view, the node, the chips and
-      // the text all ride on one `FilterSpec`, because chips REFINE the view
-      // now rather than replacing it — and the moment they compose, two query
-      // builders would have to agree about every facet forever.
-      //
-      // `exclude_closed: false` because this caller states its own closure
-      // rule as a chip; the server's default-true is for view-less callers.
+      // ONE query (invariant 21): view, node, chips and text in one `FilterSpec`.
+      // `exclude_closed: false` because closure is stated as a chip here.
       const tasks = await api.tasks.filter({
         view: listView(view),
         project: activeProject,
@@ -741,11 +617,8 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       // view ignores it.
       set({ board: view === "gsd" ? await api.projects.board() : [] });
       const nextSelected = keepSelection(tasks, selectedId);
-      // Prune the checked set to what's actually on screen. Without this a
-      // bulk action can fire at a task the list no longer shows — completed
-      // out of Today, filtered away by a tag, trashed by the runner — and the
-      // user's only evidence of what they hit is the row count in a bar that
-      // was already stale when they read it.
+      // Prune the checked set to visible tasks, or a bulk action hits a task the list no longer
+      // shows.
       const visible = new Set(tasks.map((t) => t.id));
       const checkedIds = get().checkedIds.filter((id) => visible.has(id));
       const lastCheckedId = get().lastCheckedId;
@@ -863,10 +736,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   async reorderProjects(names) {
-    // Optimistic, same as `reorder` for tasks: the drop must not visibly snap
-    // back to the old order for the length of a round-trip. `refresh` isn't
-    // called on success either — nothing else about the projects changed, and
-    // re-reading would only reintroduce the snap it just avoided.
+    // Optimistic, like task `reorder`; no `refresh` on success, which would reintroduce the snap.
     const byName = new Map(get().projectRecords.map((p) => [p.name, p]));
     const reordered = names.map((n) => byName.get(n)).filter(Boolean) as Project[];
     set({ projectRecords: reordered });
@@ -975,15 +845,9 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   async moveTasksToSection(ids, sectionId) {
-    // Per-row before-states, for `bulkPriority`'s reason inverted: a set dragged
-    // out of three different sections has three different origins, and filing
-    // them all back into whichever one came first would look like the undo
-    // worked.
+    // Per-row before-states, since dragged rows can come from different sections.
     const before = new Map(get().tasks.map((t) => [t.id, t.section_id]));
-    // Only the rows that actually change. A set dropped onto a group that
-    // already holds some of them would otherwise re-file those too — a write
-    // that changes nothing, bumps `updated_at`, and resets every draft in the
-    // detail pane for it (gotcha #24).
+    // Only rows that change: a no-op write bumps `updated_at` and resets drafts (gotcha #24).
     const moving = ids.filter((id) => before.get(id) !== sectionId);
     if (moving.length === 0) return;
     const label = bulkLabel(get, moving);
@@ -1006,11 +870,8 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     const moving = ids.filter((id) => before.get(id)?.project !== project);
     if (moving.length === 0) return;
     const label = bulkLabel(get, moving);
-    // Diffed against what the server RETURNED, never against the patch we sent:
-    // moving a task between projects also re-points `repo_path` (invariant 17's
-    // prefill), and an inverse blind to that restores the project name while
-    // leaving the workspace pointing into the project you just left. Same trap
-    // `patch` documents; this is the multi-row copy of it.
+    // Diff against what the server RETURNED: changing project also re-points `repo_path`
+    // (invariant 17).
     const inverses = new Map<string, TaskPatch>();
     await runOnMany(get, set, moving, async (id) => {
       const after = await api.tasks.update(id, { project });
@@ -1105,15 +966,10 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     }
   },
 
-  /** Delete a tag from every task carrying it.
-   *
-   * Only ever reached for a tag that IS in use — an unused one is collected by
-   * the backend and never appears in the sidebar to be right-clicked. The
-   * confirm naming the task count is raised by the caller, before this runs.
-   *
-   * No undo entry, matching `deleteProject`: the undo stack is task-patch
-   * shaped and this spans an arbitrary set of tasks the caller never
-   * enumerated — the same reason `empty_trash` clears the stack outright. */
+  /**
+   * Delete a tag from every task. The caller raises the confirm.
+   * No undo entry (like `deleteProject`): it spans tasks the caller never enumerated.
+   */
   async deleteTag(name) {
     try {
       await api.tags.remove(name);
@@ -1389,12 +1245,8 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     // guessing something to show instead would be worse than doing nothing.
     if (!target) return;
 
-    // A subtask is not a row while its parent is open: `list_tasks` leaves it
-    // out because it renders nested in the parent's pane. (Open under a parent
-    // that is finished, it IS a row — `own_row_sql` — and is revealed itself.) `list_due_for_reminder` has no such filter, though, so a
-    // subtask with a due date really does fire a banner — and selecting it
-    // would render nothing at all in any view. Reveal the parent instead;
-    // that's the row that exists, and the subtask is listed inside it.
+    // A subtask under an open parent isn't a row (under a finished one it is, `own_row_sql`), but
+    // `list_due_for_reminder` can still fire its banner, so reveal the parent.
     if (target.parent_id) {
       const parent = await lookup(target.parent_id);
       const parentOpen =
@@ -1403,10 +1255,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     }
 
     if (!get().tasks.some((t) => t.id === target!.id)) {
-      // Trash before Archive, matching the backend: something both archived
-      // and trashed is *in the Trash*, on the purge clock. `all` is the
-      // catch-all for anything open — it is the only view with no date or
-      // status narrowing beyond "not closed".
+      // Trash before Archive, matching the backend. `all` catches anything not closed.
       const home: ViewName = target.deleted_at
         ? "trash"
         : target.archived_at
@@ -1465,40 +1314,23 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     // sets the anchor, so the very next ⇧-click ranges from the row you just
     // clicked rather than from whatever was ticked several gestures ago.
     if (!mods.meta && !mods.shift) {
-      // Captured BEFORE `select` runs, because `select` is precisely what makes
-      // the answer yes. The question is "was I already reading this row" — both
-      // halves of it, since a click on the selected row while the pane is shut
-      // has to OPEN rather than toggle back to shut.
+      // Captured BEFORE `select`; a click on the selected row with the pane shut must open, not
+      // toggle shut.
       const wasReading =
         get().selectedId === id && !useUiStore.getState().detailCollapsed;
       set({ checkedIds: [], lastCheckedId: id });
       void get().select(id);
-      // Opening a task IS the point of clicking one, so a collapsed pane gets
-      // out of the way rather than making you reach for ⌘\ first — and clicking
-      // the row you are already reading puts it back. One gesture, both
-      // directions, which is what makes the pane feel like part of the row
-      // instead of a separate thing to manage.
-      //
-      // Deliberately only on the PLAIN branch. ⌘- and ⇧-click build a set, and
-      // a pane that sprang open on the first row of a six-row selection would
-      // take 300px away from the list you are still picking from.
-      //
-      // `toggleOpen` is what keeps this to a real CLICK. `TaskContextMenu`'s
-      // `onOpen` routes through here too — it takes the selection so the menu
-      // acts on the row you right-clicked (gotcha #9) — and without the flag,
-      // right-clicking the row you are reading would close the pane underneath
-      // the menu you just opened. `showDetail` is idempotent, so the menu path
-      // still lands on "open" and never fights it.
+      // Plain click opens a collapsed pane, or closes it on the row being read; ⌘/⇧-click build a
+      // set and never do.
+      // `toggleOpen` limits this to real clicks: `TaskContextMenu`'s `onOpen` also routes here
+      // (gotcha #9).
       const ui = useUiStore.getState();
       if (mods.toggleOpen && wasReading) ui.toggleDetail();
       else ui.showDetail();
       return;
     }
 
-    // Seed from the focused row. Without this the first ⌘-click starts from an
-    // empty set, so clicking row A then ⌘-clicking row B selects only B — the
-    // row already highlighted quietly drops out of a gesture whose entire
-    // meaning is "and this one too".
+    // Seed from the focused row, or the first ⌘-click drops the highlighted row from the set.
     const { checkedIds, selectedId, lastCheckedId } = get();
     if (checkedIds.length === 0 && selectedId && selectedId !== id) {
       set({ checkedIds: [selectedId], lastCheckedId: lastCheckedId ?? selectedId });
@@ -1624,10 +1456,8 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   async quickAdd(input, suggestion) {
-    // Capture is contextual: from a project, a task belongs to that project
-    // unless the user explicitly types another #project. Filing it into Inbox
-    // while immediately refreshing the project made a successful create look
-    // exactly like data loss.
+    // Capture from a project files there unless another #project is typed; filing to Inbox looked
+    // like data loss.
     const parsed = parseQuickAdd(input, get().activeProject);
     if (!parsed) return null;
     try {
@@ -1645,16 +1475,10 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       // are many-to-many and `create_task` takes the row alone.
       if (tags.length > 0) await api.tags.setForTask(task.id, tags);
       await get().refresh();
-      // A modifier can deliberately send the task somewhere other than the
-      // current list (and capture is also available from views such as Today).
-      // In that case, take the user to the destination instead of claiming the
-      // details opened while the new row is still invisible.
+      // If the new task isn't in the current list, go to it rather than leave it invisible.
       if (!get().tasks.some((candidate) => candidate.id === task.id)) {
-        // `all` rather than `inbox`, because Inbox is now every UNSCHEDULED
-        // task — so a project-less capture carrying an `@today` token isn't in
-        // it, and sending the user there would reproduce the exact
-        // looks-like-data-loss bug this block exists to prevent. `all` is the
-        // only view that holds any open task whatever its date.
+        // `all`, not `inbox`: Inbox holds only unscheduled tasks, so an `@today` capture would
+        // look lost.
         await landOn("all", task.project ?? null, task.id, set, get);
       }
       await get().select(task.id);
@@ -1683,10 +1507,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       // `after`, not `patch` — the server writes fields the caller never sent,
       // and only a before/after diff sees them. See `inversePatch`.
       const inverse = before ? inversePatch(before, after) : null;
-      // No inverse means nothing measurably changed — a detail-pane field
-      // committed on blur with the value it already had. Recording those would
-      // fill the stack with entries whose undo is a no-op, so ⌘Z would appear
-      // to do nothing several times before reaching the edit you meant.
+      // No inverse means nothing changed; don't record it, or ⌘Z appears dead.
       if (inverse) {
         get().pushUndo({
           label: after.title,
@@ -1707,10 +1528,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   async complete(id, answer) {
     const before = findLoaded(get, id);
     try {
-      // `answer` is the Decide strip's one line. It rides `complete_task`'s
-      // `result`, which is the same handoff a session leaves (invariant 18):
-      // full text onto a run row, a derived line into the comment log — so
-      // the call Chris made is recorded where the next session will read it.
+      // `answer` rides `complete_task`'s `result`, the handoff a session leaves (invariant 18).
       const result = await api.tasks.complete(id, answer);
       const previous = before?.status ?? "todo";
       get().pushUndo({
@@ -1718,10 +1536,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         verb: "completed",
         ids: [id, ...(result.next ? [result.next.id] : [])],
         run: async () => {
-          // Completing a recurring task also MATERIALIZES its next instance,
-          // so putting the completion back has to take that instance away —
-          // otherwise every undo of a recurring task leaves a duplicate behind
-          // and the list grows by one each time.
+          // Recurring completion materializes the next instance, so undo must trash it too.
           if (result.next) await api.tasks.trash(result.next.id);
           await api.tasks.update(id, { status: previous });
           await get().refresh();
@@ -1759,10 +1574,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   pushUndo(entry) {
-    // Suppressed while an inverse is running. Without this the undo's own
-    // `restore`/`update` calls would push an entry of their own, and a second
-    // ⌘Z would redo the thing the first one just took back — which is not what
-    // ⌘Z means anywhere, and is indistinguishable from the undo having failed.
+    // Suppressed while an inverse runs, or a second ⌘Z would redo.
     if (undoSuppressed) return;
     const armed: UndoEntry = { ...entry, key: ++undoKeySeq };
     set({
@@ -1873,11 +1685,8 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   async emptyTrash() {
     try {
       await api.tasks.emptyTrash();
-      // The whole stack, not the entries naming trashed rows — this destroys an
-      // unbounded set the caller never enumerated, so there is no honest way to
-      // say which entries survived. Clearing all of them costs an undo that
-      // might still have worked; keeping any of them offers one that silently
-      // won't.
+      // Clear the whole stack: this destroys an unbounded set, so no entry can be trusted to
+      // survive.
       set({ selectedId: null, undoStack: [], undoToastKey: null });
       await get().refresh();
     } catch (e) {
@@ -1935,25 +1744,10 @@ type StoreGet = () => TaskState;
 type StoreSet = (partial: Partial<TaskState>) => void;
 
 /**
- * Run a per-task IPC call across a set of tasks, then refresh ONCE.
- *
- * Sequential rather than `Promise.all`: the three binaries share one SQLite
- * file behind a mutex, so twenty concurrent writes buy lock contention and
- * nothing else. It also means a failure stops the sweep with the remainder
- * untouched instead of scattering half of it.
- *
- * There is deliberately NO bulk command behind this. Every action calls the
- * same command the single-task path already uses, so recurrence, subtree
- * stamping and batch keys behave identically whether you acted on one task or
- * nine — a bulk endpoint would be a second implementation of invariant 13's
- * rules, sitting exactly where it would be least likely to be kept in step.
- *
- * `ids` is a PARAMETER rather than `get().checkedIds` read in here, because the
- * checked set is not the only set the app acts on: a drag carries whatever the
- * grabbed row carries, which is the checked set when the row is part of it and
- * that row alone when it isn't. Reading the store here would have silently made
- * every drag act on the checkboxes instead — moving a set nobody dragged, or
- * nothing at all.
+ * Per-task IPC across a set, one refresh. Sequential (shared SQLite), so a failure stops the
+ * sweep.
+ * Deliberately no bulk command, which would duplicate invariant 13's rules.
+ * `ids` is a PARAMETER because a drag of an unchecked row must not act on the checked set.
  */
 async function runOnMany(
   get: StoreGet,
@@ -1971,16 +1765,9 @@ async function runOnMany(
   } catch (e) {
     set({ error: String(e) });
   }
-  // The set this action CONSUMED leaves the selection — everything else stays
-  // exactly as the user built it. For every bulk-bar verb that is the whole
-  // checked set and the outcome is unchanged, but a drag of an UNCHECKED row
-  // acts on one task that was never in the set, and clearing there would throw
-  // away a selection the gesture never touched.
-  //
-  // Subtracting `ids` rather than the ids that actually landed is deliberate:
-  // on a failure part-way through, the remainder is still gone. A half-applied
-  // sweep that left the rest ticked would sit there looking like a selection
-  // the user made, one click away from being run a second time.
+  // Remove only the consumed ids from the selection, so dragging an unchecked row leaves it
+  // intact.
+  // Subtract `ids` even on partial failure, so the rest doesn't sit ticked to be run again.
   const { checkedIds, lastCheckedId } = get();
   const consumed = new Set(ids);
   const remaining = checkedIds.filter((id) => !consumed.has(id));
@@ -2059,16 +1846,9 @@ function showNotice(set: StoreSet, text: string): void {
 }
 
 /**
- * Every field a `TaskPatch` can carry — and therefore everything an undo is
- * allowed to put back.
- *
- * `satisfies` is doing real work: it fails to compile if a name here is not on
- * BOTH `Task` and `TaskPatch`. The reverse direction — a patchable field
- * *missing* from this list — is caught by the assertion below.
- *
- * Deliberately excludes the read-only fields, `updated_at` above all: it moves
- * on EVERY write, so diffing it would make every patch look like a change and
- * fill the stack with entries whose undo does nothing.
+ * Every `TaskPatch` field undo may restore; `satisfies` checks names are on `Task` and
+ * `TaskPatch`.
+ * Read-only fields are excluded, `updated_at` above all, since it moves on every write.
  */
 const UNDOABLE_FIELDS = [
   "title",
@@ -2103,24 +1883,18 @@ const UNDOABLE_FIELDS = [
 ] as const satisfies readonly (keyof TaskPatch & keyof Task)[];
 
 /**
- * `TaskPatch` keys that are ACTIONS rather than fields, and so have no
- * before-state to put back. Named here explicitly — an omission from
+ * `TaskPatch` keys that are ACTIONS, with no before-state to put back. List them here explicitly:
+ * an omission from
  * `UNDOABLE_FIELDS` must be a decision with a reason, never a forgotten key.
- *
- * - `tripwire_check_requested` stamps a request the runner consumes; there is
- *   nothing on the task to restore.
- * - `tripwire_state` accepts exactly one value (`"armed"`, a re-arm) and the
- *   server refuses the others, so an inverse of `tripped → armed` could not be
- *   written. A re-arm is not undoable; the task simply trips again.
+ * `tripwire_check_requested` is a request the runner consumes. `tripwire_state` only accepts
+ * `"armed"`,
+ * so a re-arm is not undoable.
  */
 type PatchActions = "tripwire_check_requested" | "tripwire_state";
 
 /**
- * Compile-time proof that the list above covers **every** `TaskPatch` key.
- *
- * `satisfies` only checks the keys that ARE listed; it cannot notice one that
- * is missing, and a missing key is silent — that field simply stops being
- * undoable, with every test still green. This errors instead, naming the key.
+ * Compile-time check that the list covers **every** `TaskPatch` key, or a field silently stops
+ * being undoable.
  */
 type MissingFromUndoable = Exclude<
   keyof TaskPatch,
@@ -2132,30 +1906,10 @@ const _undoableCoversEveryPatchField: [MissingFromUndoable] extends [never]
 void _undoableCoversEveryPatchField;
 
 /**
- * The patch that puts `before` back — derived by diffing the task **as it came
- * back from the server**, not by walking the keys the caller sent.
- *
- * **That distinction is the whole point.** `db::tasks::update` writes fields
- * the caller never mentioned, and an inverse built from the applied patch is
- * blind to every one of them:
- *
- * - Changing `project` rewrites `repo_path` (invariant 17's prefill). Undoing
- *   from the applied keys restored the project name and left the workspace
- *   pointing into the project you just left — which is the stale-workspace
- *   dispatch footgun that prefill exists to PREVENT, recreated by the undo,
- *   with the launch console showing the wrong repo as if you had chosen it.
- * - Switching `bg_executor` clears `model` (invariant 15).
- *
- * `reminded_at` is a side effect too (a `due_at` change re-arms it) but is not
- * patchable, so it stays un-restored — re-arming a reminder is the safe
- * direction to fail in.
- *
- * Returns null when nothing in the list moved, which is the common case for a
- * commit-on-blur field re-committing its own value — recording those would make
- * ⌘Z appear dead for several presses before reaching the edit you meant.
- *
- * `blocked_reason` is an ordinary field here: a HOLD independent of `status`
- * (v27), so the diff sends it on its own and undoing a release re-holds.
+ * Inverse diffed from the task the server returned: `db::tasks::update` writes unmentioned fields
+ * (`project` rewrites `repo_path`; `bg_executor` clears `model`). `reminded_at` is deliberately
+ * not restored.
+ * Returns null if nothing moved. `blocked_reason` is an ordinary field (v27).
  */
 function inversePatch(before: Task, after: Task): TaskPatch | null {
   const inverse: Record<string, unknown> = {};
@@ -2168,14 +1922,7 @@ function inversePatch(before: Task, after: Task): TaskPatch | null {
   return inverse as TaskPatch;
 }
 
-/**
- * A past-tense phrase for what a patch did, for the toast.
- *
- * Only the single-key cases get a real sentence, because those are the ones a
- * click produces — a priority key, a status dropdown, a drag onto a project.
- * A multi-key patch comes from a form and "edited" is all that can honestly be
- * said about it.
- */
+/** Toast phrase for a patch; only single-key patches get a real sentence, the rest say "edited". */
 function describePatch(patch: TaskPatch): string {
   const keys = Object.keys(patch);
   if (keys.length !== 1) return "edited";
@@ -2210,15 +1957,10 @@ function describePatch(patch: TaskPatch): string {
 // quick-add parsing
 
 /**
- * Minimal inline syntax for the quick-add bar:
- *   `#project`  `!0..!3` priority  `@today` `@tomorrow` `@fri` due date
- *   `@name` — any other `@word` is a PERSON tag (`@sam`), see `isPersonTag`.
- *   The date words win the `@`: nobody is called Today, and a person who is
- *   is one more `@` away (`@@fri` is not supported; use the tag editor).
- *
- * Deliberately small. Full natural-language date parsing was explicitly cut
- * from v1 — it's a bottomless pit of ambiguity ("next friday", "in 2 weeks",
- * "the 3rd") and the detail pane has a real date field.
+ * Quick-add syntax: `#project` `!0..!3` priority `@today` `@tomorrow` `@fri` due date
+ *   `@name` (any other `@word`) is a PERSON tag (`isPersonTag`); date words win the `@`, and
+ *   `@@fri` is unsupported.
+ * Full natural-language date parsing was deliberately cut.
  */
 export function parseQuickAdd(input: string, defaultProject: string | null = null) {
   const raw = input.trim();

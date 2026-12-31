@@ -1,30 +1,11 @@
-//! The Obsidian vault's colours, taken from Onyx.
-//!
-//! Ported from cxmail's `commands/vault_look.rs`, which is the reference —
-//! only the HTTP client differs (ureq, which cxtasks already builds, in place
-//! of reqwest).
-//!
-//! CXTasks never reads the vault itself. Onyx's Obsidian plugin measures the
-//! styles Obsidian has actually applied (so a community theme's CSS is never
-//! parsed anywhere), and the Onyx server turns those measurements into a small
-//! palette served at `GET /api/vault-look`. Meeting Copilot and cxmail wear the
-//! same palette the same way; this is another consumer, not another derivation.
-//!
-//! This module is the trust boundary, so it does the whole of the validation:
-//!
-//! * **Only a loopback address is fetched.** The address is a user setting that
-//!   arrives over IPC, and an app that fetches whatever URL its
-//!   webview names is a request forger with a mailbox attached.
-//! * **Nothing Onyx sends reaches the page as text.** `/api/vault-look` returns a
-//!   built stylesheet, not a token map, so the `:root.vault-look{…}` block is read
-//!   back out — and every value must be exactly three integers 0–255, parsed into
-//!   `[u8; 3]`. A vault theme can change CXTasks' colours; it can never smuggle in
-//!   a rule, a `url()` or a font, because the type that crosses IPC cannot hold one.
-//!
-//! Losing the palette is not an error: Onyx stopped, Obsidian never synced, or
-//! Onyx's own "Match vault appearance" switch off all come back as `None`, and
-//! the frontend keeps wearing the last palette it had (persisted with its other
-//! settings) or falls back to the built-in theme.
+//! The Obsidian vault's colours, taken from Onyx's `GET /api/vault-look`, ported from cxmail's
+//! `commands/vault_look.rs`.
+//! This is the trust boundary: only a loopback address is fetched, since the address is a user
+//! setting that arrives over IPC.
+//! Nothing Onyx sends reaches the page as text: each value is parsed into `[u8; 3]`, so a theme can
+//! never smuggle in a rule, `url()` or font.
+//! Losing the palette is not an error: it comes back as `None` and the frontend keeps the last
+//! palette or the built-in theme.
 
 use std::time::Duration;
 
@@ -140,11 +121,9 @@ fn vault_look_endpoint(address: &str) -> Result<url::Url, AppError> {
     parsed.join("/api/vault-look").map_err(|_| refuse("not a URL"))
 }
 
-/// Read a validated palette out of an `/api/vault-look` payload.
-///
-/// Any missing or malformed colour means no palette at all — the same answer as
-/// Onyx being down — rather than a partial one that would mix the vault's
-/// colours with CXTasks'.
+/// Read a validated palette out of an `/api/vault-look` payload. Any missing or malformed colour
+/// means
+/// no palette at all, never a partial one that would mix the vault's colours with CXTasks'.
 fn parse_vault_look(body: &serde_json::Value) -> Option<VaultPalette> {
     if !body.get("ok")?.as_bool()? || !body.get("available")?.as_bool()? {
         return None;

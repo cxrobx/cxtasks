@@ -41,18 +41,10 @@ export function linkCount(r: TaskRelations): number {
 }
 
 /**
- * Every task-to-task link, in ONE list with the kind on each row.
- *
- * These were three headed sections — Blocked by, Blocking, Continuity — and on
- * most tasks all three said they were empty. The kinds still MEAN different
- * things (a blocker is a peer this task waits on; `supersedes` preserves a
- * conclusion, invariant 27), which is why every row carries its kind as a
- * label rather than the kinds being flattened; what they no longer get is a
- * heading each. Subtasks stay OUT of this list — a subtask is *part of* this
- * task, not a peer — and have their own tab.
- *
- * The pickers are the app's own `Combobox`. They were native `<select>`s,
- * which WKWebView pops up light-grey out of the dark pane (gotcha #6).
+ * All task links in one list, each labelled with its kind, because the kinds mean different things
+ * (`supersedes` preserves a conclusion, invariant 27). Subtasks are part of the task and have
+ * their own tab.
+ * Pickers use `Combobox`, not native `<select>` (gotcha #6).
  */
 export function TaskLinks({ task }: { task: Task }) {
   const relations = useTaskStore((s) => s.relations);

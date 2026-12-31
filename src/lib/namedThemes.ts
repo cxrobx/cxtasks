@@ -1,14 +1,7 @@
 /**
- * The named themes: one list for light, one for dark, picked separately.
- *
- * Cream, White, Mist, Graphite and Midnight are cxmail's (`namedThemes.ts`
- * there); CX Vault and Black are the iPhone app's (`Shared/ColorTheme.swift`).
- * Keep the values in step with those two files.
- *
- * Each is painted by the vault's own path (`deriveVaultTheme` → inline CSS
- * variables on `<html>`), which already re-derives light text shades for the
- * glass and raises the pane floor when a palette needs it. A named theme names
- * no accent: green is the accent in every one of them, as on the phone.
+ * Named themes. Cream, White, Mist, Graphite, Midnight come from cxmail's `namedThemes.ts`; CX
+ * Vault and Black
+ * from the iPhone's `Shared/ColorTheme.swift`. Keep values in step. Green is the accent in all.
  */
 
 import type { RGB } from "@/lib/contrast";

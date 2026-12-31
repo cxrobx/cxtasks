@@ -1,60 +1,21 @@
-//! Getting a repo to a machine that does not have it.
-//!
-//! # A mirror transports a COMMIT, never a dirty tree
-//!
-//! The obvious approach is to copy the working directory — rsync, a tar, a
-//! bind mount. Every one of them has to answer "what about the files git is
-//! ignoring", "what about the ones half-written right now", and "how do I know
-//! it arrived intact", and every answer is a thing to maintain.
-//!
-//! A checkpoint commit already *is* the uncommitted tree, as a real git commit
-//! object (see [`crate::checkpoint::capture_to`]). So the mirror pushes that
-//! commit, and everything git knows about moving commits — deltas, integrity,
-//! resumability, deduplication against what the far end already has — applies
-//! without being reimplemented.
-//!
-//! # Three properties that produce confidently wrong findings
-//!
-//! An agent working in a materialized mirror is in a tree that differs from the
-//! Mac's in ways it cannot see, and each one reads as a *finding* rather than
-//! as an artefact:
-//!
-//! 1. **`.gitignore`d files are absent.** `.env`, `node_modules`, build output.
-//!    An agent will report "the project has no environment configuration" as a
-//!    discovery.
-//! 2. **Files untracked on the Mac are TRACKED here**, because `add -A` staged
-//!    them into the snapshot. So `git status` reads clean on work in progress,
-//!    and an agent concludes the tree is committed when it is not.
-//! 3. **Submodules are absent.**
-//!
-//! None of this can be fixed by being cleverer about the transport — it is what
-//! a snapshot IS. So it goes in the prompt, via [`MIRROR_CONTEXT`], and that is
-//! the load-bearing part of this module rather than an afterthought to it.
-//!
-//! # Never `--mirror`
-//!
-//! `git push --mirror` makes the far end match the near end exactly, which
-//! includes **deleting refs the near end does not have** — and the sync refs
-//! are exactly that. One `--mirror` push would delete every snapshot the remote
-//! is holding, including the one a run is executing against right now. The
-//! explicit refspec below is not a stylistic preference.
+//! A mirror transports a COMMIT, never a dirty tree: the checkpoint commit (see
+//! [`crate::checkpoint::capture_to`]) already is the uncommitted tree.
+//! In a mirror, `.gitignore`d files and submodules are absent, and untracked files appear TRACKED;
+//! an agent reads these as findings, so [`MIRROR_CONTEXT`] in the prompt is load-bearing.
+//! Never `git push --mirror`: it deletes the far end's refs that the near end lacks, including
+//! every sync snapshot.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::AppError;
 
-/// Where a mirror's snapshots live. Deliberately NOT
-/// [`crate::checkpoint::REF_PREFIX`]: a checkpoint is "undo this run" and a
-/// snapshot is "here is the tree to work in". Sharing a namespace would mean a
-/// checkpoint cleanup could delete a tree a remote run is standing in.
+/// Deliberately NOT [`crate::checkpoint::REF_PREFIX`], so checkpoint cleanup can't delete a tree a
+/// remote run is using.
 pub const SYNC_REF: &str = "refs/cxtasks/sync/snapshot";
 
-/// The paragraph a remote run's prompt must carry.
-///
-/// Kept here, next to the transport that creates the condition, rather than in
-/// the prompt builder — the three facts are properties of how a mirror is made,
-/// and the person editing that is the person who needs to update this.
+/// The paragraph a remote run's prompt must carry. Its facts come from how a mirror is made, so
+/// update it with the transport.
 pub const MIRROR_CONTEXT: &str = "\
 You are working in a MIRROR of this repository, not the original checkout. The \
 tree is a faithful snapshot of the developer's working directory, taken at the \
@@ -73,12 +34,8 @@ time noted above, with three differences you must account for:
 Do not run `git push`, and do not treat this checkout's branch state as \
 authoritative for the developer's.";
 
-/// A stable directory name for a repo path.
-///
-/// Basename plus a short hash of the ABSOLUTE path, because basenames collide
-/// constantly in a projects folder — `~/Projects/artisttracker/web` and
-/// `~/clients/initech/web` are both `web`, and one mirror serving both would hand
-/// an agent the wrong codebase while looking entirely healthy.
+/// Basename plus a hash of the ABSOLUTE path: basenames collide, and a shared mirror would hand an
+/// agent the wrong codebase.
 pub fn repo_key(repo: &Path) -> String {
     let abs = repo
         .canonicalize()
@@ -139,45 +96,18 @@ pub struct Snapshot {
     pub dirty_files: usize,
 }
 
-/// Count what `git status --porcelain` considers changed.
-///
-/// Also the cheap change detector: hashing this output plus HEAD is how the
-/// runner decides whether a mirror is worth re-pushing, without walking the
-/// tree itself.
+/// Count of `git status --porcelain` changes; with HEAD, also the cheap change detector for
+/// re-pushing.
 pub fn dirty_count(repo: &Path) -> Result<usize, AppError> {
     let out = git(repo, &["status", "--porcelain"])?;
     Ok(out.lines().filter(|l| !l.trim().is_empty()).count())
 }
 
-/// A cheap fingerprint of "has anything changed since last time".
-///
-/// # What this is FOR, which decides how exact it has to be
-///
-/// It gates the **background** refresh — the 20-second tick that keeps a mirror
-/// warm so a run does not have to wait for a push. It is not what makes a run
-/// correct: [`crate::dispatch`] pushes at queue time regardless, so a
-/// fingerprint that misses a change delays a refresh that nothing was waiting
-/// on. That asymmetry is why an approximation is acceptable here and would not
-/// be one line further down.
-///
-/// # Why the obvious version was wrong
-///
-/// HEAD plus `git status --porcelain` was the first attempt, and a test caught
-/// it in about a minute: porcelain reports the *names* of changed files, not
-/// their contents, so editing a file that was already dirty produced an
-/// identical fingerprint. In a repo where somebody is actively working — which
-/// is every repo this runs against — that is the common case, not the edge one.
-///
-/// So it also hashes `git diff HEAD`, which carries the content of every
-/// tracked modification, and stats each untracked file.
-///
-/// **What it can still miss:** an untracked file rewritten to exactly the same
-/// length within the same second. `git status` can't see it either. The
-/// queue-time push closes it.
-///
-/// Not a tree hash, which would be exact: `write-tree` against a cold index
-/// re-hashes every file in the repo, and this runs every 20 seconds on every
-/// mirrored repo whether or not anything has changed.
+/// Cheap "has anything changed" check gating only the 20-second background refresh; queue time
+/// pushes regardless, so an approximation is acceptable here.
+/// Porcelain names files, not contents, so it also hashes `git diff HEAD` and stats untracked
+/// files. It can miss a same-length untracked rewrite within a second.
+/// Not `write-tree`, which would re-hash every file each tick.
 pub fn fingerprint(repo: &Path) -> Result<String, AppError> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -221,12 +151,8 @@ pub fn push(repo: &Path, remote: &str) -> Result<Snapshot, AppError> {
     let dirty_files = dirty_count(repo)?;
     let sha = crate::checkpoint::capture_to(repo, SYNC_REF)?;
 
-    // NEVER `--mirror`. See the module docs: it would delete the snapshot refs
-    // the far end is holding, including one a run may be executing against.
-    //
-    // The leading `+` on each side forces a non-fast-forward update, which is
-    // required: a snapshot's parent is HEAD, so an amended commit or a rebase
-    // on the Mac makes the next snapshot unrelated to the last one.
+    // NEVER `--mirror` (see module docs). The leading `+` forces non-fast-forward, required
+    // because an amend or rebase makes the next snapshot unrelated to the last.
     git(
         repo,
         &[
@@ -257,13 +183,8 @@ pub fn snapshot_sha(bare: &Path) -> Result<String, AppError> {
     Ok(sha)
 }
 
-/// What a mirror can say about a snapshot it is holding.
-///
-/// Read from the commit rather than carried across from the pusher, because the
-/// side that materializes it is a different process on a different machine and
-/// the only thing it is certain to have is the object itself. `dirty_files` is
-/// unknowable here — it was a fact about the source tree at capture time — so
-/// it reads 0 and the caller may fill it in if it knows better.
+/// Read from the commit, since the materializing machine only has the object. `dirty_files` is
+/// unknowable here and reads 0.
 pub fn describe(bare: &Path, sha: &str) -> Snapshot {
     let taken_at = git(bare, &["show", "-s", "--format=%cI", sha]).unwrap_or_default();
     Snapshot {
@@ -277,18 +198,9 @@ pub fn describe(bare: &Path, sha: &str) -> Snapshot {
     }
 }
 
-/// Make a working tree from a mirror, for one run.
-///
-/// `--shared` rather than a full copy, which is what lets `/mirrors` be mounted
-/// **read-only** in the container: the clone borrows the mirror's object store
-/// instead of duplicating it, so materializing a 300 MB repo costs a checkout
-/// rather than a second 300 MB. It also means the run's directory is disposable
-/// — nothing in it is the only copy of anything.
-///
-/// `--no-checkout` then `checkout --detach <sha>` rather than cloning a branch:
-/// the snapshot is not on any branch, and detaching says so. An agent that runs
-/// `git branch` sees the truth rather than a fiction about which branch it is
-/// on.
+/// A working tree for one run. `--shared` borrows the object store, so `/mirrors` can be mounted
+/// **read-only**.
+/// Detached checkout because the snapshot is on no branch.
 pub fn materialize(mirror: &Path, sha: &str, into: &Path) -> Result<PathBuf, AppError> {
     if into.exists() {
         return Err(AppError::General(format!(
@@ -321,13 +233,8 @@ pub fn materialize(mirror: &Path, sha: &str, into: &Path) -> Result<PathBuf, App
     Ok(into.to_path_buf())
 }
 
-/// Create the bare repo a mirror pushes into. Idempotent.
-///
-/// `gc.auto 0` because a mirror is written by pushes and read by clones, never
-/// worked in — an automatic gc firing mid-clone on a 4-core box is pure
-/// contention for a repack nobody asked for. It is also the reason a mirror
-/// needs an occasional deliberate `git gc`, which is a cron problem and not
-/// this function's.
+/// Idempotent. `gc.auto 0` so an automatic gc never fires mid-clone; a mirror therefore needs an
+/// occasional deliberate `git gc`.
 pub fn init_bare(path: &Path) -> Result<(), AppError> {
     if path.join("HEAD").exists() {
         return Ok(());
@@ -351,18 +258,8 @@ pub fn init_bare(path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Create the bare repo on the far side of an ssh destination, if it is not
-/// already there.
-///
-/// `remote` is either a local path (tests, and a NAS mount) or
-/// `host:/path/to/x.git`. The ssh form runs `git init --bare` remotely, which
-/// is idempotent — git refuses to clobber an existing repo and re-running is
-/// how this stays a one-liner instead of a probe followed by a create.
-///
-/// `-o BatchMode=yes` so a host that is not in `known_hosts`, or whose key
-/// changed, FAILS rather than hanging on a prompt nobody can answer. A mirror
-/// push that hangs would hold the runner's tick until the wall clock killed it,
-/// and report as a timeout.
+/// Creates the bare repo if missing; `remote` is a local path or `host:/path/to/x.git`.
+/// `-o BatchMode=yes` so an unknown or changed host key FAILS instead of hanging on a prompt.
 pub fn ensure_remote(remote: &str) -> Result<(), AppError> {
     let Some((host, path)) = split_ssh_remote(remote) else {
         return init_bare(Path::new(remote));
@@ -405,16 +302,8 @@ fn shell_quote(s: &str) -> String {
 mod tests {
     use super::*;
 
-    /// One directory per test, removed as one directory.
-    ///
-    /// **Never a path whose parent is the temp root.** The first version of
-    /// these tests cleaned up with `remove_dir_all(dir.parent())`, and for a
-    /// directory created directly under `$TMPDIR` that parent is *the whole
-    /// temp directory* — every other test's scratch space, and every other
-    /// process's. It surfaced as one flaky test (parallel tests deleting each
-    /// other's fixtures) and could have been much worse than that. A `Scratch`
-    /// that owns exactly one root and drops it makes the mistake unavailable
-    /// rather than merely corrected.
+    /// One directory per test, removed as one. **Never a path whose parent is the temp root**:
+    /// `remove_dir_all(dir.parent())` would then delete the whole temp directory.
     struct Scratch(PathBuf);
 
     impl Scratch {
@@ -515,10 +404,8 @@ mod tests {
         assert!(MIRROR_CONTEXT.contains("Submodules"));
     }
 
-    /// **A push must not disturb the repo it is reading.** The developer is
-    /// working in this tree while the mirror runs every 20 seconds; anything
-    /// that touched the index or a branch would be a background process editing
-    /// their checkout.
+    ///  *A push must not disturb the repo it is reading**: no touching the index or a branch of the
+    /// *developer's checkout.
     #[test]
     fn pushing_a_mirror_leaves_the_source_repo_byte_identical() {
         let scratch = Scratch::new();
@@ -564,10 +451,7 @@ mod tests {
         );
     }
 
-    /// Two repos whose basenames collide must not share a mirror. This happens
-    /// constantly in a projects folder — several `web`s, several `api`s — and
-    /// the failure is an agent handed the wrong codebase while everything looks
-    /// healthy.
+    /// Repos with colliding basenames must not share a mirror, or an agent gets the wrong codebase.
     #[test]
     fn repos_with_the_same_basename_get_different_keys() {
         let scratch = Scratch::new();
@@ -580,11 +464,8 @@ mod tests {
         assert_eq!(ka, repo_key(&a), "the key must be stable across calls");
     }
 
-    /// The trigger for the background refresh. Every case here is one the first
-    /// implementation got wrong: it hashed only HEAD and the porcelain status,
-    /// which names changed files without their contents — so editing an
-    /// already-dirty file, which is what working in a repo looks like, was
-    /// completely invisible.
+    /// Refresh trigger cases that HEAD plus porcelain status misses, such as editing an
+    /// already-dirty file.
     #[test]
     fn the_fingerprint_notices_an_edit_to_a_file_that_was_already_dirty() {
         let scratch = Scratch::new();
@@ -649,11 +530,8 @@ mod tests {
         assert_eq!(split_ssh_remote("nas-ts:"), None);
     }
 
-    /// A path with a quote in it must not break out of the remote shell
-    /// command. Asserted against a REAL shell rather than by inspecting the
-    /// string, because the question is what `sh` does with it — the first
-    /// version of this test checked for a substring that legitimately appears
-    /// in correct output and failed a correct implementation.
+    /// A quote in a path must not break out of the remote shell command. Asserted against a REAL
+    /// shell, not by substring.
     #[test]
     fn a_quoted_path_survives_a_real_shell_unchanged() {
         for raw in [

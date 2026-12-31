@@ -1,12 +1,7 @@
 /**
- * Dragging a row onto the MIDDLE of an area nests it there.
- *
- * The edges of a row still reorder — and move the dragged row to THAT row's
- * level, which is how something comes back out to the top. The middle half of
- * an area's row puts the dragged node inside it, as what it already is: areas
- * nest to any depth and carry everything under them (2026-09-27; before that
- * an area was demoted to a project on the way in, and one holding projects
- * could not go in at all). Nothing may land inside its own subtree.
+ * Dropping on the MIDDLE of an area row nests the node; the edges reorder and move it to that
+ * row's level.
+ * Nothing may land inside its own subtree.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createEvent, fireEvent, render, screen } from "@testing-library/react";

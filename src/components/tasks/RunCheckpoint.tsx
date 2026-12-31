@@ -6,12 +6,9 @@ import { useTaskStore } from "@/stores/taskStore";
 import type { TaskRun } from "@/types/task";
 
 /**
- * Review / undo controls for a write-enabled background run.
- *
- * Only shown when the run captured a checkpoint (`scratch_dir` holds the ref).
- * The diff is against the snapshot taken immediately before the agent started,
- * so it is exactly what the agent did — even if the repo already had
- * uncommitted work when the run began.
+ * Review/undo for a write-enabled run, shown only with a checkpoint (`scratch_dir`). The diff is
+ * against a
+ * pre-run snapshot, so it is exactly the agent's changes even with prior uncommitted work.
  */
 export function RunCheckpoint({ run }: { run: TaskRun }) {
   const refresh = useTaskStore((s) => s.refresh);

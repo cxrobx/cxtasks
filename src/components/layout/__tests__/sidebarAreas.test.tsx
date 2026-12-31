@@ -1,11 +1,7 @@
 /**
- * Putting an area's projects away.
- *
- * An area is permanent, so what is filed under it accumulates — the same
- * property that made Tags collapsible, arriving one level deeper. What is
- * pinned here is mostly the ways a collapse can hide something you still need:
- * the row you are standing in, the field you are typing into, and the count
- * that is supposed to describe everything underneath.
+ * Pins the ways collapsing an area can hide something needed: the current row, the field being
+ * typed into,
+ * and the count covering everything underneath.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";

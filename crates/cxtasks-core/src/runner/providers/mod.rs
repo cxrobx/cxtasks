@@ -1,16 +1,7 @@
-//! The two background agents, behind one shape.
-//!
-//! Everything that is *about running unattended agents at all* — claiming work,
-//! budgets, checkpoints, timeouts, recording the run, moving the task to
-//! `needs_review` — lives in [`super`] and is written once. Everything that is
-//! *about a particular CLI* — where its binary is, how its flags spell "don't
-//! ask me anything", what its event stream looks like, how it reports tokens —
-//! lives in a provider module and is written twice, because the two CLIs
-//! genuinely disagree about all of it.
-//!
-//! The seam is deliberately narrow: a provider builds a [`Command`], absorbs
-//! stdout lines into a [`RunSummary`], and gets one chance to finalize. It does
-//! not decide whether a run may start, and it cannot skip the checkpoint.
+//! Running unattended agents lives in [`super`], written once; CLI-specific things (binary, flags,
+//! event stream, tokens) live per provider.
+//! A provider builds a [`Command`], fills a [`RunSummary`] and finalizes. It can't decide whether a
+//! run starts or skip the checkpoint.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,17 +14,9 @@ use crate::runner::ToolTier;
 pub mod claude;
 pub mod codex;
 
-/// The PATH a background agent's shell commands run with.
-///
-/// launchd starts the runner on `/usr/bin:/bin:/usr/sbin:/sbin`, and Claude Code
-/// keeps the PATH it was started with: setting `SHELL` doesn't help, because the
-/// session's zsh is handed the inherited value back. So without this a run can't
-/// find `cargo`, `node` or `uv`, and it reaches the real `/usr/bin/xcodebuild`
-/// past the Mac mini's guard in `~/.local/bin`, whose job is to stop builds
-/// freezing that machine. The fix lives here rather than in the plist because the
-/// app rewrites the plist when it installs the runner.
-///
-/// A host with no zsh (the NAS container) keeps what it inherited.
+/// The PATH for agent shell commands. launchd gives a bare one that Claude Code keeps, so tools are
+/// missing and `/usr/bin/xcodebuild` bypasses the Mac mini's guard in `~/.local/bin`.
+/// Fixed here because the app rewrites the plist. A host with no zsh keeps what it inherited.
 pub fn agent_path() -> String {
     let inherited = std::env::var("PATH").unwrap_or_default();
     merge_path(login_shell_path().as_deref(), &inherited)
@@ -65,27 +48,16 @@ fn merge_path(login: Option<&str>, inherited: &str) -> String {
         .join(":")
 }
 
-/// The reduced write-back MCP binary, when this install can actually launch it.
-///
-/// Both providers derive their command line and their prompt tail from this
-/// one check. A dev tree that has not built `cxtasks-mcp`, or an app bundle
-/// missing the manual copy, must degrade to a final-message-only run instead
-/// of telling an agent to call a tool that cannot exist.
+/// The write-back MCP binary, if launchable. Command line and prompt tail both derive from this, so
+/// a missing binary never yields a prompt naming a tool that can't exist.
 pub(crate) fn writeback_binary() -> Option<PathBuf> {
     let bin = crate::paths::sibling_binary("cxtasks-mcp");
     bin.is_file().then_some(bin)
 }
 
-/// What a run is FOR at the PROCESS level — the thing that decides which
-/// tool grant and which prompt file a provider builds from.
-///
-/// Distinct from [`crate::intent::BackgroundIntent`] on purpose. Intent is a
-/// column a person can arm and a pre-R2 binary can read back as `work`;
-/// invariant 19 says nothing may derive a capability from it. `RunKind` is
-/// never stored: it is decided by the runner LANE that started the run —
-/// `tick` starts `Work`, `tripwire::agent_pass` starts `Check` — so the grant
-/// a check gets is pinned by the code that knows it is a check, not read off
-/// a row that might have been written by anything.
+/// What a run is FOR at process level: picks tool grant and prompt file.
+/// Never stored, unlike [`crate::intent::BackgroundIntent`] (invariant 19 forbids deriving
+/// capability from it): the runner lane that starts the run decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RunKind {
     /// A task's work (or its review): the tier is the task's, the prompt is
@@ -95,15 +67,10 @@ pub enum RunKind {
     /// An `agent:` tripwire evaluation: read-only pinned, `check-prompt.txt`,
     /// one MCP tool (`get_task`), no salvage, no checkpoint.
     Check,
-    /// Saying what a tripped tripwire's evidence MEANS:
-    /// `interpret-prompt.txt`, **zero tools** — no shell, no `Read`, no MCP
-    /// server at all — no salvage, no checkpoint, no repo.
-    ///
-    /// The absence of tools is the safety argument, not an economy. A
-    /// repo-less run on the Mac cannot be bounded by its workspace (`cwd` is
-    /// no boundary for `Bash`, and `Read` takes absolute paths), so this one
-    /// is bounded by having nothing to reach with: its whole input is the
-    /// evidence in its prompt and its whole output is its final message.
+    /// Explaining a tripped tripwire's evidence: `interpret-prompt.txt`, **zero tools**, no
+    /// salvage, checkpoint or repo.
+    /// The lack of tools is the safety argument: a repo-less run on the Mac can't be bounded by its
+    /// workspace.
     Interpret,
     /// A trip in two lines for the phone: `brief-prompt.txt`. The same zero-tool
     /// grant as `Interpret` and the same intent on its run row.
@@ -125,53 +92,26 @@ pub struct RunRequest {
     /// Per-task scratch dir. A provider may write into it (Codex puts its
     /// final message there); nothing else may.
     pub scratch: PathBuf,
-    /// An explicit model, or `None` to let the CLI pick its own default.
-    ///
-    /// `None` is a real choice, not a missing value: hard-coding an OpenAI
-    /// model name here would go stale the moment Codex ships a new default, and
-    /// a wrong model name is a run that dies at spawn for a reason unrelated to
-    /// the task. Claude's path always fills this in, because its default is a
-    /// deliberate cost decision (Sonnet, not the session's Opus).
+    /// `None` lets the CLI pick (no hard-coded OpenAI name to go stale). Claude's path always sets
+    /// it: Sonnet is a deliberate cost choice.
     pub model: Option<String>,
-    /// Claude's per-run turn ceiling. Codex has no equivalent — it is bounded
-    /// by the wall-clock timeout, the per-run token ceiling below, and the
-    /// shared daily token budget.
-    ///
-    /// Since the ceiling exists this is a **loop detector**, not the cost
-    /// guard it used to be: turns correlate with spend only loosely (context
-    /// grows every turn, so late turns cost several times what early ones do),
-    /// and set low enough to bound cost it fires on healthy runs instead.
+    /// Claude's per-run turn ceiling, now a **loop detector** rather than the cost guard: set low
+    /// enough to bound cost, it fires on healthy runs. Codex has none.
     pub max_turns: i64,
     pub timeout: Duration,
-    /// Per-run token ceiling, enforced live by [`crate::runner::process`].
-    /// `0` disables it.
-    ///
-    /// Provider-neutral by construction — see the note on
-    /// [`Provider::live_total`], which is the only per-provider part.
+    /// Per-run token ceiling enforced live by [`crate::runner::process`]; `0` disables it. Only
+    /// [`Provider::live_total`] is per-provider.
     pub token_ceiling: i64,
-    /// Extra MCP servers this run may reach, already resolved against
-    /// [`crate::mcp_registry`] on THIS host.
-    ///
-    /// Empty by DEFAULT for every run, detached or not — and grantable for
-    /// either. A repo-bound task can be told to search the notes vault as well
-    /// as its own tree; a detached one has nothing else, which is why the
-    /// default matters more there.
-    ///
-    /// A resolved list rather than a name list because by the time a command is
-    /// being built, "can this host provide it" is already settled —
-    /// [`crate::runner::ready`] refused the run otherwise.
+    /// Extra MCP servers, resolved from [`crate::mcp_registry`] on this host
+    /// ([`crate::runner::ready`] refused otherwise). Empty by DEFAULT for every run; grantable to
+    /// detached or repo-bound ones.
     pub extra_mcp: Vec<crate::mcp_registry::ResolvedServer>,
 }
 
-/// Why a run ended early **at the provider's own report**, as opposed to being
-/// killed by us (that is [`crate::runner::process::KillReason`]).
-///
-/// Deliberately not folded into [`RunSummary::error_text`], which means "the
-/// provider reported a failure in-band". A turn cutoff is not that: the agent
-/// was working correctly and our own ceiling stopped it. It also could not be
-/// carried there even if the claim were close enough — [`RunSummary::best_text`]
-/// reaches `error_text` only when both `result_text` and `assistant_text` are
-/// empty, and a cut-off run always has narration.
+/// Why a run ended early by the provider's own report, not our kill
+/// ([`crate::runner::process::KillReason`]).
+/// Separate from [`RunSummary::error_text`]: a turn cutoff isn't a failure, and
+/// [`RunSummary::best_text`] would never surface it there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     /// Claude's `error_max_turns`: our `--max-turns` was reached.
@@ -179,11 +119,8 @@ pub enum StopReason {
 }
 
 impl StopReason {
-    /// Fill in a limit the terminating event didn't state.
-    ///
-    /// The event is the only place `reached` can come from, but the limit is
-    /// something *we* passed — so an event that omits it is still fully
-    /// explainable, and reporting `0-turn ceiling` would not be.
+    /// Fill in a limit the terminating event omitted, since we passed it; never report a `0-turn
+    /// ceiling`.
     pub fn resolved(self, configured_limit: i64) -> Self {
         match self {
             Self::MaxTurns { limit, reached } => Self::MaxTurns {
@@ -193,11 +130,8 @@ impl StopReason {
         }
     }
 
-    /// The clause that names the guard, for both the run's own text and the
-    /// task's `blocked_reason`. Written to slot after "Run" / "Background run".
-    ///
-    /// Degrades rather than inventing: an event without a turn count says
-    /// which ceiling fired and stops there.
+    /// The clause naming the guard, to follow "Run" / "Background run". Without a turn count it
+    /// just names the ceiling.
     pub fn describe(self) -> String {
         match self {
             Self::MaxTurns { limit, reached } if reached > 0 => {
@@ -208,11 +142,8 @@ impl StopReason {
     }
 }
 
-/// What we managed to extract from a run, whatever produced it.
-///
-/// Every field is optional because both CLIs have changed their event shapes
-/// across versions and an unrecognized line must be skipped, never fatal: a run
-/// that emits garbage is a failed run, not a crashed runner.
+/// What we extracted from a run. All optional: event shapes change across versions, and garbage
+/// output is a failed run, not a crashed runner.
 #[derive(Debug, Default, Clone)]
 pub struct RunSummary {
     pub session_id: Option<String>,
@@ -232,11 +163,8 @@ pub struct RunSummary {
     pub stop_reason: Option<StopReason>,
 }
 
-/// One safe, provider-neutral execution-trace event.
-///
-/// Provider adapters are the only code allowed to look at raw tool inputs.
-/// They reduce them immediately to this bounded display shape; raw JSON,
-/// reasoning and tool output never cross into the persistence layer.
+/// One safe execution-trace event. Only provider adapters see raw tool inputs; raw JSON, reasoning
+/// and tool output never reach persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEvent {
     pub kind: String,
@@ -291,25 +219,16 @@ pub(crate) fn bounded(value: &str, max_chars: usize) -> String {
     out
 }
 
-/// A deliberately conservative command label. Full shell strings can contain
-/// inline credentials or source text, so the trace keeps only the executable
-/// plus a tiny allow-list of familiar developer subcommands.
-/// **Two kinds of noise, and they must not be treated alike** — conflating them
-/// broke `zsh -lc 'cargo test'`, which is the case the wrapper list exists for.
-///
-/// A WRAPPER is followed by the real command IN THE SAME SEGMENT, so its token
-/// is skipped and the scan continues: `/bin/zsh -lc 'cargo test'` is still
-/// `cargo test`.
+/// A conservative command label: full shell strings can hold credentials, so keep only the
+/// executable and a few known subcommands.
+/// A WRAPPER precedes the command IN THE SAME SEGMENT, so skip its token and keep scanning
+/// (`/bin/zsh -lc 'cargo test'`).
 const SHELL_WRAPPERS: &[&str] = &[
     "sh", "bash", "zsh", "env", "time", "nohup", "exec", "command", "sudo",
 ];
 
-/// SETUP is followed by its own arguments, not by a command, so the whole
-/// segment is discarded: in `cd /repo && cargo test` the answer is `cargo
-/// test`, and merely skipping `cd` would take `/repo` as the program.
-///
-/// This is why the activity log read "Bash export" ninety times for a run doing
-/// real work — it was naming the thing that got out of the way.
+/// SETUP takes its own arguments, so discard the whole segment, or `cd /repo` names `/repo` as the
+/// program.
 const SHELL_SETUP: &[&str] = &["cd", "export", "set", "unset", "source", ".", "then", "do"];
 
 /// The first token of `segment` that looks like the program being run, plus the
@@ -357,11 +276,7 @@ fn first_token_parts(segment: &str) -> Option<(String, Option<String>)> {
 }
 
 pub(crate) fn command_label(command: &str) -> String {
-    // A real command is usually several joined by `&&`, `;` or a pipe, and the
-    // interesting one is rarely the first — `export SP=…; cd $SP && python3
-    // build.py` is three segments of which only the last does anything. Take
-    // the first segment that is not pure shell noise, and fall back to the
-    // first segment overall so a command that IS only setup still names itself.
+    // Take the first segment that isn't setup noise, falling back to the first segment.
     let segments: Vec<&str> = command
         .split(|c| c == ';' || c == '|' || c == '&')
         .map(str::trim)
@@ -400,10 +315,8 @@ mod trace_tests {
     use super::*;
 
     #[test]
-    /// The activity log read "Bash export" ninety-odd times for a run that was
-    /// doing real work. `export`/`cd` are setup, and labelling a command after
-    /// the thing that got out of the way is worse than labelling it "Bash":
-    /// it looks like information.
+    /// Labelling a command after setup ("Bash export") looks like information and is worse than
+    /// "Bash".
     #[test]
     fn a_label_names_the_command_that_ran_not_the_setup() {
         assert_eq!(
@@ -433,10 +346,8 @@ mod trace_tests {
         );
     }
 
-    /// **The test that stops the ceiling and the daily counter disagreeing
-    /// about what a token is.** The same buckets mean different things to the
-    /// two CLIs, so a live sum has to ask the provider — and the answer has to
-    /// be what `finalize` will settle on, not merely close to it.
+    ///  *Keeps the ceiling and daily counter agreeing on tokens**: live sums ask the provider and
+    /// *must equal what `finalize` settles on.
     #[test]
     fn the_live_total_reads_each_providers_buckets_in_its_own_units() {
         let mut s = RunSummary {
@@ -584,13 +495,8 @@ impl Provider {
         }
     }
 
-    /// Read-only "could a run start right now" check, run at **queue** time so
-    /// the user hears about a missing install while they're still looking at
-    /// the task — rather than twenty seconds later as a `blocked` status.
-    ///
-    /// Cheap by construction: a `command -v` and, for Codex, `codex login
-    /// status`. It never touches credentials itself — the answer is an exit
-    /// code, and re-authenticating is the user's job.
+    /// Read-only check at **queue** time, so a missing install is reported while the user is
+    /// looking. It never touches credentials; re-auth is the user's job.
     pub fn preflight(self) -> Result<(), String> {
         match self {
             Self::Claude => match self.find_cli() {
@@ -621,13 +527,8 @@ impl Provider {
         }
     }
 
-    /// One extra turn that asks a cut-off run for its handoff, or `None` when
-    /// this provider has no safe way to resume.
-    ///
-    /// Codex returns `None`: it has no `--max-turns`, so it never produces the
-    /// [`StopReason`] that triggers a salvage in the first place, and a
-    /// speculative `codex resume` would be a second paid run started on a
-    /// guess.
+    /// One extra turn for a cut-off run's handoff, or `None` if there's no safe resume. Codex has
+    /// no `--max-turns`, so never triggers one.
     pub fn salvage_command(
         self,
         cli: &Path,

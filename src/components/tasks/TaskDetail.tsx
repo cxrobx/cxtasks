@@ -95,16 +95,9 @@ function TaskDetailForm({
   const [prompt, setPrompt] = useState(task.prompt ?? "");
   const [repoPath, setRepoPath] = useState(task.repo_path ?? "");
   /**
-   * Every task opens with its agent setup collapsed.
-   *
-   * Keyed on `task.id` ALONE, and in its own effect — folding it into the
-   * draft reset below would also fire on `updated_at`, which bumps on every
-   * patch (including the ones a background run writes), and the console would
-   * shut while you were using it.
-   *
-   * `useLayoutEffect` because this runs before paint: expanding on one task and
-   * clicking another would otherwise render the new task's console open for a
-   * frame before collapsing it.
+   * Collapse agent setup per task. Keyed on `task.id` ALONE, since `updated_at` bumps on every
+   * patch.
+   * `useLayoutEffect` avoids a frame with the console open.
    */
   useLayoutEffect(() => {
     useUiStore.setState({ launchCollapsed: true });
@@ -123,13 +116,8 @@ function TaskDetailForm({
     void patch(task.id, { [field]: value });
 
   /**
-   * Workspace candidates with this project's OWN repos first.
-   *
-   * The `~/Projects` scan is a flat alphabetical list of ~25 directories, and
-   * the one you want is almost never near the top — nor findable by typing the
-   * project's name, since the whole point is that they differ. The registered
-   * repos are the answer to "which directory is this task's work in", so they
-   * lead; the scan stays underneath for a repo that hasn't been mapped yet.
+   * This project's registered repos lead the workspace list; the `~/Projects` scan follows for
+   * unmapped ones.
    */
   const workspaceRepos = useMemo(() => {
     const owned = projectRepos.filter(
@@ -148,15 +136,9 @@ function TaskDetailForm({
   const reference = formatShortId(task.short_id);
 
   return (
-    // No titlebar padding here: the pane's traffic-light headroom is a real
-    // non-scrolling drag strip supplied by `AppLayout`, so that the window stays
-    // draggable by this pane's top edge at any scroll position. Padding on the
-    // scroller would scroll the drag region away.
-    //
-    // No `bg-surface` here either, and for the same reason one level along: the
-    // detail COLUMN paints it, so that the drag strip above this scroller and
-    // the "No task selected" branch are covered by the same layer. See the note
-    // in `AppLayout`.
+    // No titlebar padding or `bg-surface` on this scroller: `AppLayout` supplies the drag strip
+    // and the column paints
+    // the surface, so both cover any scroll position and the empty state.
     <div className="flex h-full min-h-0 flex-col gap-5 overflow-y-auto px-4 pb-8">
       {/* Deliberately NOT wrapped in a bordered field: the title input below is
           borderless by design (see its own comment), and giving its label a box
@@ -239,11 +221,8 @@ function TaskDetailForm({
 
       <DetailTabs task={task} subtasks={subtasks} runs={runs} />
 
-      {/* A task that's already set aside keeps a visible footer: getting it
-          back is the only sensible primary action there, and it must not hide
-          behind ⋯. A live task's Archive / Move to Trash moved into that menu
-          beside the reference (`TaskMenu`). Permanent deletion is deliberately
-          absent here — it lives only in the Trash view's own row action,
+      {/* A set-aside task keeps a visible restore footer. Permanent deletion is deliberately only
+          in the Trash view,
           behind a confirm. */}
       {setAside && (
       <div className="mt-auto flex flex-wrap items-center gap-1">
@@ -278,13 +257,8 @@ function TaskDetailForm({
 }
 
 /**
- * Archive and Move to Trash, behind ⋯ beside the reference.
- *
- * They were a footer under the comment box, which on a busy task meant
- * scrolling past the whole history to set it aside — and on every task, two
- * more rows of chrome. Both are recoverable (Trash keeps it for
- * `RETENTION_DAYS`, ⌘⌫ still reaches it from the list), which is why a menu
- * is enough; permanent deletion stays out of the pane entirely.
+ * Archive and Trash behind ⋯. Both are recoverable (`RETENTION_DAYS`), so a menu is enough;
+ * no permanent delete in the pane.
  */
 function TaskMenu({ task }: { task: Task }) {
   const archive = useTaskStore((s) => s.archive);
@@ -369,13 +343,8 @@ const LAUNCH_NODES: { key: LaunchSetting; label: string; title: string }[] = [
 ];
 
 /**
- * The title, wrapped rather than cut off. A row shows two lines of it, so the
- * page showing one and hiding the rest had it backwards.
- *
- * A textarea sized by an invisible copy of its own text in the same grid cell:
- * no measuring, no resize observer, and it re-wraps as the pane is dragged. It
- * is still ONE line of data, so Return finishes the edit and a pasted line
- * break becomes a space.
+ * The title, wrapped: a textarea sized by a hidden copy of its text. It is one line of data,
+ * so Return finishes and pasted line breaks become spaces.
  */
 function TitleField({
   value,
@@ -404,12 +373,9 @@ function TitleField({
           e.currentTarget.blur();
         }}
         onBlur={onCommit}
-        // Every other field in this pane rests inside a hairline border, so the
-        // global 2px accent focus ring reads as a refinement on them. This one
-        // is borderless and full-width, so the same ring erupts out of nothing
-        // and dominates the pane. A hairline that merely *brightens* on focus
-        // keeps the indicator (and its keyboard accessibility) while matching
-        // the surrounding chrome; the padding stops it hugging the text.
+        // This borderless field gets a brightening hairline on focus instead of the global accent
+        // ring,
+        // keeping keyboard accessibility.
         className={cn(
           box,
           "cx-bare-input resize-none overflow-hidden rounded-md border-transparent bg-transparent text-content hover:border-border-subtle hover:bg-content/4 focus:border-accent focus:bg-input"
@@ -420,16 +386,9 @@ function TitleField({
 }
 
 /**
- * What an agent gets when it takes this task: the repo, the instructions, and
- * for an unattended run which agent and how much it may touch.
- *
- * One quiet line until opened, under the buttons that start a session
- * (`CodeSession`). It launches nothing itself.
- *
- * **The rail IS the control surface.** Each node is a button that opens its own
- * editor below the rail, one at a time: the rail is the summary and the way in,
- * the editor is whichever one you asked for. The section owns its inline-size
- * container, so the rail answers to the pane rather than the window.
+ * What an agent gets for this task: repo, instructions, and for unattended runs which agent and
+ * access.
+ * It launches nothing. Each rail node opens its editor, one at a time.
  */
 function AgentSetup({
   task,
@@ -466,17 +425,9 @@ function AgentSetup({
   const unavailable = useExecutorAvailability(task);
 
   /**
-   * Leave whichever editor is open, committing its draft on the way out.
-   *
-   * `repo_path` and `prompt` commit on blur, and blur is NOT guaranteed when a
-   * focused input is unmounted — which is exactly what clicking another node or
-   * collapsing the console does to it. Miss this and a typed path stays on
-   * screen, is never written, and disappears at the next live-refresh: the worst
-   * of the three possible outcomes, because it looks saved.
-   *
-   * Both commits already no-op when the draft matches the stored value, so
-   * closing an editor you only looked at writes nothing — which matters, since
-   * `patch` bumps `updated_at` and that resets every other draft in the pane.
+   * Commit the open editor's draft: unmounting a focused input may not fire blur, and the text
+   * would look saved
+   * but be lost. Commits no-op when unchanged, since `patch` resets other drafts.
    */
   const leaveOpenEditor = () => {
     if (open === "workspace") onRepoCommit();
@@ -723,18 +674,8 @@ function AccessEnvelope({ task, tier }: { task: Task; tier: BackgroundTier }) {
 }
 
 /**
- * Is the task's background agent actually usable right now?
- *
- * The check runs when Codex is picked, and the reason is timing: "Codex isn't
- * logged in" discovered at queue time is discovered after you've already
- * decided. Surfaced early it can still change the decision. It is deliberately
- * a warning and not a disabled radio — a task can legitimately be configured
- * for Codex on a machine where it isn't set up yet, and the run refuses later
- * rather than the configuration being impossible now.
- *
- * A hook rather than local state inside the picker, because the picker now lives
- * behind a closed editor and the WARNING must not. `AgentSetup` renders it
- * at rail level; the picker renders it only when it is standing on its own.
+ * Check Codex availability when it is picked, as a warning, not a disabled radio.
+ * A hook so `AgentSetup` can show the warning while the picker sits in a closed editor.
  */
 function useExecutorAvailability(task: Task): string | null {
   const [unavailable, setUnavailable] = useState<string | null>(null);
@@ -762,14 +703,9 @@ function useExecutorAvailability(task: Task): string | null {
 }
 
 /**
- * Which agent runs this task in the background.
- *
- * Only ever the *background* agent: a session started here is Claude.
- *
- * `embedded` is set when the setup rail has opened this as an editor:
- * the panel already carries the title and the availability warning, so
- * repeating either here would print one fact twice. Left off, the component is
- * self-contained.
+ * The background agent only; sessions started here are Claude. `embedded` means the panel already
+ * shows
+ * the title and warning.
  */
 export function BackgroundAgentPicker({
   task,
@@ -808,10 +744,8 @@ export function BackgroundAgentPicker({
               name={`bg-executor-${task.id}`}
               checked={task.bg_executor === e.value}
               onChange={() => {
-                // Only send the switch. The backend moves the enabled flag to
-                // the new executor's column and clears an incompatible model
-                // in the same write — doing either of those from here would be
-                // two round-trips with a visibly wrong state in between.
+                // Only send the switch: the backend moves the enabled flag and clears an
+                // incompatible model in the same write.
                 if (task.bg_executor !== e.value) {
                   void patch(task.id, { bg_executor: e.value });
                 }

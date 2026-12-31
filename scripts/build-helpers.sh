@@ -1,18 +1,8 @@
 #!/usr/bin/env bash
-# Build cxtasks-mcp / cxtasks-runner and stage them where Tauri's `externalBin`
-# expects to find them.
-#
-# WHY THIS EXISTS
-#
-# Tauri CLI 2.10.1 used to bundle these two into CXTasks.app by itself, purely
-# because they were extra `[[bin]]` targets in the same package as the app
-# (gotcha #5 — undocumented, never requested). Moving them to `cxtasks-core` so
-# they could build for Linux silently stopped that: the bundle came out with
-# `cxtasks` alone and nothing said a word. `externalBin` is the supported
-# mechanism and does not depend on the two crates staying married.
-#
-# `externalBin` resolves each entry as `<path>-<target-triple>`, and Tauri
-# strips the triple back off when it copies into Contents/MacOS/.
+# Build cxtasks-mcp / cxtasks-runner and stage them for Tauri's `externalBin`: since they moved to
+# `cxtasks-core`, Tauri no longer bundles them by itself (gotcha #5).
+# `externalBin` resolves `<path>-<target-triple>` and strips the triple when copying to
+# Contents/MacOS/.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,10 +18,7 @@ for b in cxtasks-mcp cxtasks-runner; do
   src="$REPO/target/release/$b"
   [ -f "$src" ] || { echo "missing $src" >&2; exit 1; }
 
-  # Guard gotcha #35 rather than trusting it stays fixed. These binaries are
-  # clean today only because `cxtasks-core` has no tauri-build; if anything ever
-  # gives it one, an embedded __info_plist makes any notification abort the
-  # process, and the bundle would ship looking perfectly fine.
+  # Guard gotcha #35: an embedded __info_plist would make any notification abort these binaries.
   if otool -l "$src" | grep -q __info_plist; then
     echo "REFUSING: $b carries an embedded __info_plist (gotcha #35)" >&2
     exit 1

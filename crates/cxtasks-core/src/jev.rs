@@ -1,9 +1,5 @@
-//! Optional TypeSafe/Jev judgments for task capture, readiness, review and recall.
-//!
-//! Jev is deliberately kept on the fuzzy side of the boundary. It may suggest
-//! a project or judge whether a brief is clear; it never computes dates,
-//! changes permissions, resolves dependencies, or decides whether a host may
-//! run a task. Those remain ordinary Rust and SQL.
+//! Optional TypeSafe/Jev judgments. Jev only suggests or judges fuzzy things; it never computes
+//! dates, changes permissions, resolves dependencies or decides whether a host may run a task.
 
 use crate::db::{self, tasks::Task};
 use crate::error::AppError;
@@ -158,23 +154,10 @@ const KEYCHAIN_SERVICE: &str = "cx-secret";
 const KEYCHAIN_ACCOUNT: &str = "TYPESAFE_API_KEY";
 const OPENAI_KEYCHAIN_ACCOUNT: &str = "OPENAI_API_KEY";
 
-/// Read the key straight out of the login Keychain.
-///
-/// # Why this exists, when a local file already worked
-///
-/// Because the file has to be CREATED, and creating it means moving the secret
-/// through a shell — which is the one thing the house rules forbid, and which
-/// an agent is mechanically blocked from doing. So the file could only ever be
-/// written by hand, which made "turn Jev on" a manual step forever.
-///
-/// zen-mcp solved the same problem the same way (`server/src/secrets.ts`,
-/// `resolveSecret`): the CONSUMING PROCESS reads the Keychain itself, so the
-/// value never touches a shell, a file, or a transcript. This is that, in Rust.
-///
-/// macOS only, and that matters structurally: `cxtasks-core` builds for Linux
-/// because the runner and the canonical server run in a container, where
-/// `security` does not exist and there is no login Keychain to read. Those
-/// hosts keep using the env var or the file.
+/// Reads the key straight from the login Keychain, so the value never touches a shell, a file or a
+/// transcript.
+/// macOS only: `cxtasks-core` also builds for Linux (container runner and server), which use the
+/// env var or file.
 #[cfg(target_os = "macos")]
 fn from_keychain(account: &str) -> Option<String> {
     let out = std::process::Command::new("security")
@@ -202,13 +185,8 @@ fn from_keychain(_account: &str) -> Option<String> {
     None
 }
 
-/// Where the key comes from, in order of how deliberate each source is.
-///
-/// Env first (a wrapper like `secret run` was used on purpose for this
-/// process), then the local file (somebody typed it into Settings), then the
-/// Keychain (the house default, shared with every other `cx` tool). The
-/// explicit sources outrank the ambient one so a deliberately different key
-/// cannot be silently overridden by the shared one.
+/// Key sources: env, then the local file, then the shared Keychain, so a deliberately different key
+/// is never overridden by the shared one.
 fn credential() -> Option<(String, &'static str)> {
     if let Ok(key) = std::env::var("TYPESAFE_API_KEY") {
         let key = key.trim().to_string();
@@ -343,18 +321,13 @@ fn score(map: &Map<String, Value>, key: &str) -> Result<f64, AppError> {
         .ok_or_else(|| AppError::General(format!("Jev answer '{key}' was not a score")))
 }
 
-/// Which model answers the capture questions.
-///
-/// Capture only. Readiness, review, `jev:` tripwires and reranking stay on Jev:
-/// capture is the one judgment measured against both (2026-10-06, 270 tasks,
-/// `examples/jev_vs_decisions.rs`), and the others have no labels to measure on.
+/// Which model answers the capture questions. Capture only: the other judgments have no labels to
+/// measure on, so they stay on Jev.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureEngine {
-    /// OpenAI's Decisions API. The default: on the measurement it matched Jev
-    /// on project, beat it on priority, and it carries OpenAI's API terms
-    /// (30-day abuse logs, no stored state) where TypeSafe states no
-    /// deletion window.
+    /// OpenAI's Decisions API, the default: it matched Jev on project, beat it on priority, and has
+    /// stated API terms where TypeSafe states no deletion window.
     #[default]
     Decisions,
     Jev,
@@ -377,11 +350,8 @@ impl CaptureEngine {
     }
 }
 
-/// The bars one engine's capture answers are read against.
-///
-/// Per engine because the two are not calibrated alike: Decisions' predicates
-/// run hot, so at Jev's bars it asserted 2.7x as many tags and called 8% of
-/// ordinary tasks too vague. A bar moved for one must not move for the other.
+/// Bars are per engine because the two aren't calibrated alike (Decisions runs hot), so a bar moved
+/// for one must not move for the other.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CaptureBars {
     /// A project pick below this confidence is no pick.

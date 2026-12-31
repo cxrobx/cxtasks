@@ -1,19 +1,8 @@
 /**
- * Dismissing the filter strip's facet popover.
- *
- * The bug this pins is invisible in isolation and invisible in jsdom unless you
- * bring the adversary with you: Tauri injects a BUBBLE-phase `mousedown`
- * listener on `document` that calls `stopImmediatePropagation()` for any click
- * inside a `data-tauri-drag-region` (gotcha #15). The header the filter bar sits
- * ABOVE is one, so a bubble-phase click-outside listener on `window` never saw
- * clicks on the app's top chrome — the popover only closed when you clicked
- * lower down the window. The strip itself is not a drag region, but it opens
- * DOWNWARD from a row directly under one, so every dismissing click still
- * has to cross it.
- *
- * So `dragRegion()` below is not scaffolding; it IS the test. Drop it and this
- * file passes against the broken version, which is the same trap
- * gotcha #12's tight-loop comment describes.
+ * Popover dismissal. Tauri's bubble-phase `mousedown` calls `stopImmediatePropagation()` in drag
+ * regions
+ * (gotcha #15), and the strip opens downward from a row under one.
+ * `dragRegion()` IS the test: drop it and this passes against the broken version.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
@@ -55,10 +44,8 @@ vi.mock("@/lib/tauri", () => ({
 }));
 
 /**
- * A faithful stand-in for Tauri's injected `drag.js`: bubble phase, on
- * `document`, swallowing the event outright for anything inside a drag region.
- * It also `preventDefault()`s, which is what leaves the caret in the search
- * field after the click — the reason reopening can't be left to `onFocus`.
+ * Stand-in for Tauri's `drag.js`: bubble phase on `document`, swallowing events in drag regions.
+ * It also `preventDefault()`s, keeping the caret in search, so reopening can't rely on `onFocus`.
  */
 function installTauriDragScript(): () => void {
   const onDown = (e: MouseEvent) => {

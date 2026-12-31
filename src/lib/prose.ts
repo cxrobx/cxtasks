@@ -1,20 +1,6 @@
 /**
- * Reflow for prose that arrived as one block.
- *
- * Most notes are written by an agent through `file_task`, and the common shape
- * is a single paragraph of six or eight sentences: correct, dense, and a wall
- * on screen (the 2026-08-22 expense-ledger note that prompted this ran to 900
- * characters with no line break). Markdown cannot help with that — there is no
- * structure to render — so this splits such a paragraph at sentence boundaries
- * and regroups the sentences into paragraphs of a readable length.
- *
- * It is a RENDER-TIME transform. The stored body is never rewritten: click
- * into the note and you get the text exactly as it was saved. That is also
- * why it is conservative — a wrong split shows for one glance and costs
- * nothing, but the transform must never touch a block the author structured.
- * So it only reflows a paragraph that is one physical line (an author who
- * pressed Return already chose their breaks), has no markdown structure, and
- * is longer than a paragraph anyone would want to read whole.
+ * RENDER-TIME reflow of dense single-block notes; the stored body is never rewritten.
+ * Conservative: only a long, one-line paragraph with no markdown structure.
  */
 
 /** A paragraph shorter than this is left exactly as written. */
@@ -65,11 +51,9 @@ const STRUCTURED_LINE =
 const FENCE = /^\s*(```|~~~)/;
 
 /**
- * Split one line of prose into sentences. A boundary is terminal punctuation,
- * optionally followed by a closing quote or bracket, then whitespace, then a
- * capital letter, digit, or opening quote/bracket. Lower-case after a period
- * is not a boundary (`e.g. the` / `sync_expenses. it`), which is what keeps
- * most abbreviations and code identifiers whole without a list at all.
+ * A boundary is punctuation, optional closer, space, then capital, digit or opener. A lower-case
+ * follower
+ * isn't, which keeps `e.g. the` and code identifiers whole.
  */
 export function splitSentences(line: string): string[] {
   const out: string[] = [];
@@ -108,12 +92,7 @@ function regroup(sentences: string[]): string[] {
   return paras;
 }
 
-/**
- * Reflow every long, single-line, unstructured paragraph in a markdown
- * source. Everything else — fences, lists, tables, headings, HTML, and any
- * paragraph the author broke into lines themselves — passes through
- * byte-for-byte.
- */
+/** Reflow long single-line unstructured paragraphs; everything else passes through byte-for-byte. */
 export function shapeProse(md: string): string {
   const lines = md.split("\n");
   const out: string[] = [];

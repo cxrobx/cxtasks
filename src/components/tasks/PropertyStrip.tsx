@@ -96,34 +96,12 @@ const ICONS: Record<Prop, typeof Zap> = {
 };
 
 /**
- * The task's properties as the ROW's own chips — only the ones that hold
- * something, plus a `+` for the rest.
- *
- * This replaced a two-column grid of nine labelled controls that rendered
- * whether or not they held anything. On an untriaged task seven of the nine
- * were empty, the two that weren't (status, priority) were already printed on
- * the row the task was opened from, and Notes — the thing you open a task to
- * read — started 580–710px down, below the fold of a laptop window. Here an
- * empty property costs nothing, a set one costs a chip in the vocabulary the
- * row already taught, and every editor opens in a popover so nothing below
- * the strip moves while you use it.
- *
- * **A held task must still read as held** — the contract `HoldField` exists
- * for. The start date, the tripwire and the written reason each keep the
- * row's warning/error tint, and an open blocker gets a Waiting chip of its own
- * even with no reason written, because it is the one hold nothing else in
- * this strip would show.
- *
- * The editors are the existing ones (`DateField`, `TripwireField`,
- * `HoldField`, `Combobox`), moved rather than rewritten: each already carries
- * its own draft/commit discipline and its own tests.
- *
- * **Tags ride here too** (2026-09-28), as the row prints them — `#billable`,
- * `@sam`. They were a headed section of their own below Notes, which on an
- * untagged task (most of them) was a heading over an empty dashed input. A
- * tag is metadata about the task exactly as the project is, so it sits beside
- * the project. Unlike a property it is MANY-valued, so `+ → Tag` is always on
- * offer and adds one at a time.
+ * Task properties as chips, only those with values, plus `+`; editors open in popovers so nothing
+ * below moves.
+ * A held task must still read as held: start date, tripwire and reason keep the warning/error
+ * tint,
+ * and an open blocker gets a Waiting chip even with no reason.
+ * Tags ride here too; being many-valued, `+ → Tag` is always offered.
  */
 export function PropertyStrip({ task }: { task: Task }) {
   const patch = useTaskStore((s) => s.patch);
@@ -140,11 +118,9 @@ export function PropertyStrip({ task }: { task: Task }) {
   /** The one popover (or menu) that is open. */
   const [open, setOpen] = useState<Prop | "status" | "priority" | "tag" | null>(null);
   /**
-   * A property being ADDED: its chip renders before it holds a value, so the
-   * editor has somewhere to anchor. Cleared a beat after its popover closes —
-   * the close just flushed a commit that is still on its way through `patch`
-   * → `refresh`, and clearing at once would drop the chip for that round trip
-   * and pop it back.
+   * A property being added gets a chip before it has a value. Cleared a beat after the popover
+   * closes,
+   * so the chip doesn't flicker while the commit goes through `patch` and `refresh`.
    */
   const [adding, setAdding] = useState<Prop | "tag" | null>(null);
   const clearTimer = useRef<number | undefined>(undefined);
@@ -207,15 +183,9 @@ export function PropertyStrip({ task }: { task: Task }) {
   };
 
   /**
-   * Commit the project. **The workspace is filled in by the backend**, not here.
-   *
-   * The two halves of the mapping resolve in opposite directions and each fills
-   * the gap its own caller leaves (invariant 17): an agent knows a working
-   * directory and not the project's name, so `file_task` goes path → project; a
-   * human picks a project from a list and doesn't want to type a path, so
-   * project → path. That second half is `db::tasks::create` / `update`'s job,
-   * so every route into a project agrees; the filled path comes back on the
-   * patched task.
+   * Commit the project. The backend (`db::tasks::create` / `update`) fills the workspace, project
+   * to path,
+   * so every route agrees (invariant 17); `file_task` goes path to project.
    */
   const commitProject = (value = project) => {
     const next = value.trim() || null;
@@ -259,10 +229,8 @@ export function PropertyStrip({ task }: { task: Task }) {
 
   return (
     <div className="flex flex-wrap items-center gap-1.5 px-1" data-testid="property-strip">
-      {/* Status: the hint moved INTO the menu. It is the whole defence
-                    against status drift (see `STATUS_HINTS`), and the moment of CHOOSING
-                    is the one moment the question is live; at rest it was one more grey
-                    line between the title and the notes. */}
+      {/* The status hint lives in the menu, where the choice is made (see `STATUS_HINTS`); it
+          guards against status drift. */}
       <Dropdown.Root open={open === "status"} onOpenChange={onOpenChange("status")}>
         <Dropdown.Trigger asChild>
           <Chip label="Status" value={STATUS_LABELS[task.status]} className={statusClass(task.status)} />
@@ -344,11 +312,9 @@ export function PropertyStrip({ task }: { task: Task }) {
             <Chip label="Project" icon={Target} value={task.project ?? "Project…"} />
           }
         >
-          {/* Real project records — NOT the `~/Projects` directory listing
-              that used to feed this. Offering directory names is what taught
-              the app that `finance-app` was a project when it is merely where
-              pocketbuddy lives, and since `tasks::create` calls
-              `ensure_exists`, picking one MADE it a project. */}
+          {/* Real project records, NOT the `~/Projects` directory listing: `tasks::create` calls
+              `ensure_exists`,
+              so picking a directory name would make it a project. */}
           <Combobox
             autoFocus
             value={project}
@@ -621,12 +587,9 @@ export function PropertyStrip({ task }: { task: Task }) {
         </ChipPopover>
       )}
 
-      {/* Always on offer: a task can take any number of tags.
-          Non-modal: a modal menu traps focus, and its trap is still live in
-          the commit that mounts the popover the pick opens — so the editor's
-          autofocus is pulled straight back, the input blurs, and a
-          blur-committing field (HoldField) drops out of editing before it is
-          ever seen. */}
+      {/* Non-modal: a modal menu's focus trap pulls autofocus back from the popover the pick opens,
+          so a
+          blur-committing field (HoldField) drops out of editing. */}
       <Dropdown.Root modal={false}>
         <Dropdown.Trigger asChild>
           <button
@@ -749,15 +712,9 @@ const Chip = forwardRef<HTMLButtonElement, ChipProps>(function Chip(
 });
 
 /**
- * A chip whose editor floats beneath it.
- *
- * **Closing FLUSHES the draft first** (gotcha #24). Every editor in here
- * commits on blur, and a focused input that is unmounted does not reliably
- * fire blur — so a click-away that just unmounted the popover would drop what
- * you typed, and the next live refresh would reset the draft over it. Blurring
- * the focused element inside the panel BEFORE the close runs the editor's own
- * commit path. Escape skips the flush: in a popover it means "cancel", the
- * same thing it means in `HoldField`'s reason input.
+ * A chip with a floating editor. Closing must FLUSH the draft by blurring first, or the unmounted
+ * input never
+ * commits (gotcha #24). Escape skips the flush: it means "cancel".
  */
 function ChipPopover({
   open,

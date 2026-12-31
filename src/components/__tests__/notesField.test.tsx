@@ -144,10 +144,8 @@ describe("the Notes field", () => {
   });
 
   /**
-   * The floor is not the target: inside a scrolling pane a long note opens
-   * down to the pane's visible bottom, less the room kept for the CX
-   * Code buttons under it. jsdom lays nothing out, so the two rects are stubbed — the pane's
-   * bottom at 900, the box's top at 200.
+   * A long note opens down to the pane's visible bottom, less room for the CX Code buttons.
+   * jsdom lays nothing out, so the rects are stubbed: pane bottom 900, box top 200.
    */
   it("opens a long note down to the bottom of the scrolling pane", () => {
     withScrollHeight(5000);

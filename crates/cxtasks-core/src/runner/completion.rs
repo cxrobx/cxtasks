@@ -1,7 +1,5 @@
-//! A task outcome is separate from the agent process exiting successfully.
-//! Applies to ordinary work of any kind; reviews and tripwire verdicts have
-//! their own contracts. The report is the agent's evidence for HUMAN review,
-//! never an independent certification that a task is done.
+//! A task outcome is separate from the process exiting successfully. The report is evidence for
+//! HUMAN review, never certification that a task is done.
 
 use serde::Deserialize;
 
@@ -28,10 +26,8 @@ struct Report {
     /// its commit style, and what must stay out of a public repo's history.
     #[serde(default)]
     commit: Option<String>,
-    /// A decision only the person can make, as a choice (`CONTRACT`). Read by
-    /// the apps off the stored line, never here: it decides nothing for the
-    /// runner, and a malformed one must not cost the report — so it is kept
-    /// as raw JSON and validated where it is shown.
+    /// A decision only the person can make (`CONTRACT`). Kept as raw JSON, so a malformed one
+    /// doesn't cost the report.
     #[serde(default)]
     #[allow(dead_code)]
     question: Option<serde_json::Value>,
@@ -137,10 +133,7 @@ pub fn commit_message(text: &str) -> Option<String> {
         .filter(|m| !m.is_empty() && !m.contains(MARKER) && m.chars().count() <= 2000)
 }
 
-/// What a run watch's report says about its tripwire. Fails toward
-/// `Continue`: an unreadable report must never retire a watch, because the
-/// cost of a check that keeps running is a cheap script, and the cost of one
-/// retired by mistake is an event nobody sees.
+/// Fails toward `Continue`: an unreadable report must never retire a watch.
 pub fn watch(text: &str) -> Watch {
     let Some(line) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
         return Watch::Continue;

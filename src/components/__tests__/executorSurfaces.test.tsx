@@ -1,10 +1,7 @@
 /**
- * The two read-only surfaces that report on background runs.
- *
- * Both exist to be trusted, and both gained a way to be quietly wrong once
- * there were two agents: Mission Control can attribute a run to the wrong one,
- * and the budget panel can present a Claude-only setting as if it governed
- * everything. These pin the wording, because the wording IS the feature here.
+ * The two read-only surfaces for background runs can be quietly wrong with two agents (wrong
+ * attribution,
+ * Claude-only settings shown as global), so these pin the wording.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
@@ -234,10 +231,9 @@ describe("BudgetPanel", () => {
     );
   });
 
-  // The two guards that had no control at all until the run that stopped at
-  // turn 31 with zero output. They share one component with the daily cap —
-  // which is the point, since that component carries the gotcha #24 unmount
-  // commit — so each has to prove it reads and writes its OWN field.
+  // Both guards share one component with the daily cap, which carries the gotcha #24 unmount
+  // commit,
+  // so each must prove it reads and writes its OWN field.
   it("edits the per-run token cap and the turn cap independently", async () => {
     render(<BudgetPanel />);
     fireEvent.click(await screen.findByRole("button", { name: /Background/ }));

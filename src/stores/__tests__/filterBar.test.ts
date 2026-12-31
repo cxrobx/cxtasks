@@ -1,15 +1,7 @@
 /**
- * The filter strip's store half: chips compile into one `FilterSpec`, collide
- * sanely, and every navigation lands on the scope's own filters.
- *
- * What's pinned is the CONTRACT chips now have with the view. They REFINE it,
- * so every query carries the view and there is one path; and navigation resets
- * them to what the scope means rather than to nothing, because "no chips" is
- * not neutral — every open view applies `not Done`, so arriving with none
- * would show a year of finished work under a title that says Today.
- *
- * Both halves fail silently: the wrong query still returns tasks, just not the
- * ones the strip on screen claims.
+ * Chips REFINE the view (one query path) and navigation resets them to the scope's filters, never
+ * to nothing,
+ * since views apply `not Done`. Both fail silently.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -154,10 +146,7 @@ describe("upsertFilter", () => {
 });
 
 describe("refresh routing", () => {
-  /** ONE query path. Text, chips, the view and the node all ride on a single
-   * `FilterSpec` — while they were two builders, a facet could mean one thing
-   * in the sidebar and another in the strip, which is what invariant 21 was
-   * rewritten to prevent. */
+  /** ONE query path: text, chips, view and node share one `FilterSpec` (invariant 21). */
   it("sends everything down the one filter path, carrying the view", async () => {
     await useTaskStore.getState().setQuery("webhook");
     expect(searchCalls).toHaveLength(0);
@@ -201,10 +190,7 @@ describe("refresh routing", () => {
 });
 
 describe("navigation", () => {
-  /** Navigation used to clear the chips outright. It resets them to the
-   * scope's own filters now: a view click that landed on an EMPTY strip would
-   * drop the `not Done` every open view applies, and a year of finished work
-   * would appear under a title that says Inbox. */
+  /** Navigation resets chips to the view's defaults, or finished work would appear under Inbox. */
   it("every sidebar navigation resets the chips to the view's defaults", async () => {
     const notDone = { facet: "status", op: "is_not", value: "done" };
     const enter = () => useTaskStore.setState({ filters: [chip("priority", "0")] });
@@ -240,10 +226,7 @@ describe("navigation", () => {
     expect(lastFilter()).toMatchObject({ exclude_waiting: ["tripwire"] });
   });
 
-  /** A project with nothing of its own inherits its AREA's — project → area
-   * may inherit (invariant 22), the direction `primary_repo` already falls
-   * back in. Without it, a default saved on the area would stop applying the
-   * moment you clicked into a project underneath it. */
+  /** A project with no saved filters inherits its area's (invariant 22), like `primary_repo`. */
   it("a project with no saved filters inherits its area's", async () => {
     useTaskStore.setState({
       projectRecords: [

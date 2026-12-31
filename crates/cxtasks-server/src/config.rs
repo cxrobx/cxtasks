@@ -1,8 +1,4 @@
-//! Everything the server needs to know, read once at startup.
-//!
-//! Config-driven rather than compiled-in, because "canonical" is a ROLE and not
-//! a machine: the same binary has to run on a Linux box today and a Mac mini
-//! later without a rebuild.
+//! Read once at startup. Config-driven because "canonical" is a ROLE, not a machine.
 
 use std::path::PathBuf;
 
@@ -19,20 +15,14 @@ pub struct Config {
     pub canonical: bool,
 }
 
-/// Where to listen. Defaults to loopback ON PURPOSE.
-///
-/// A default of `0.0.0.0` would put an endpoint that can start write-enabled
-/// agents across 25 repos on every interface the moment someone forgets to set
-/// this. Binding wide has to be a decision somebody typed.
+/// Loopback by default ON PURPOSE: this endpoint can start write-enabled agents, so binding wide
+/// must be typed.
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        // TZ is REQUIRED and deliberately not defaulted. `db::tasks` computes
-        // "today" against the local day boundary, so an unset TZ does not fail
-        // — it silently changes which tasks are due, and the symptom is a board
-        // that disagrees with the Mac by a few hours at the edges. Refusing to
-        // start is the only honest option.
+        // TZ is REQUIRED, not defaulted: "today" uses the local day, so an unset TZ silently
+        // changes which tasks are due.
         let tz = std::env::var("TZ").ok().filter(|v| !v.is_empty()).context(
             "TZ must be set explicitly — it decides what \"today\" means, and \
              guessing it silently changes which tasks are due",
@@ -49,10 +39,8 @@ impl Config {
             _ => None,
         };
 
-        // `CXTASKS_ROLE=canonical`, anything else (or absent) is local. A typo
-        // is refused rather than silently read as local: "canonicl" would
-        // otherwise produce a node that serves nothing and says nothing about
-        // why, which is the worst way to spend an afternoon.
+        // `CXTASKS_ROLE=canonical` or `local` when absent. A typo is refused, or "canonicl"
+        // silently yields a node that serves nothing.
         let canonical = match std::env::var("CXTASKS_ROLE").ok().as_deref() {
             None | Some("") | Some("local") => false,
             Some("canonical") => true,
@@ -65,11 +53,8 @@ impl Config {
     }
 }
 
-/// Read a token, refusing anything that would make it not a secret.
-///
-/// The token goes in a FILE and never in `app_meta`: a secret in the database
-/// ends up in every `.backup`, in every debugging `SELECT *`, and — once sync
-/// exists — replicated to every peer that pulls a snapshot.
+/// The token lives in a FILE, never `app_meta`: that gets into backups, `SELECT *` and synced
+/// snapshots.
 fn read_token(path: &PathBuf) -> Result<String> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("could not read token file {}", path.display()))?;

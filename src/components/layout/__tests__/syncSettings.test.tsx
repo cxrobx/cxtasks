@@ -1,17 +1,7 @@
 /**
- * The sync panel, and specifically the words it uses.
- *
- * Three states have to read differently, and getting them wrong is not a
- * cosmetic bug: "Not paired" is a setup prompt, "Paused" is a decision the user
- * made and can undo, and showing one where the other belongs either invites
- * someone to re-pair a Mac that is already paired, or tells them nothing is
- * configured when a node is sitting there remembered.
- *
- * The unpair refusal is here for a sharper reason. What queues in the outbox is
- * DELETIONS — the only thing that cannot travel as post-images — so unpairing
- * with work outstanding means a task destroyed here comes back the next time
- * the two databases meet, and nobody would connect that resurrection to having
- * unpaired weeks earlier.
+ * "Not paired" is a setup prompt and "Paused" a reversible decision; they must read differently.
+ * Unpair is refused with queued DELETIONS in the outbox, or a destroyed task resurrects when the
+ * databases next meet.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -172,11 +162,11 @@ describe("SyncSettings", () => {
     expect(await screen.findByText(/nothing was pulled/)).toBeTruthy();
   });
 
-  /** **Images are counted separately from rows**, because they are a separate
-   *  channel with its own failure mode. A pass that fetched three images while
-   *  no row changed must not read as "already in step", and one that could not
-   *  fetch an image must not read as a clean sync — a silently missing
-   *  thumbnail is the whole failure this reporting exists to surface. */
+  /**
+   * Images are counted separately from rows: fetched images with no row changes must not read as
+   * "already in step",
+   * and a failed image must not read as a clean sync.
+   */
   it("counts images moved, and says when one could not be fetched", async () => {
     status.mockResolvedValue({ ...base, paired: true, enabled: true, peer_id: "n" });
     now.mockResolvedValue({
@@ -203,14 +193,9 @@ describe("SyncSettings", () => {
   });
 
   /**
-   * The automatic pass, and why these three assertions are the feature.
-   *
-   * Sync ran manual-only until 2026-09-01, and the failure it produced had no
-   * symptom: `last_pull_at` sat four days old, nothing errored, and the panel
-   * said "Syncing with the-nas" the whole time. A pull time on its own cannot
-   * distinguish "everything is in step" from "nobody has pressed the button
-   * since Tuesday" from "every attempt is being refused" — so the panel reports
-   * the ATTEMPT, and each of those three states has to read differently here.
+   * A pull time alone can't tell in step from nobody pressing Sync or every attempt refused, so
+   * the panel reports
+   * the ATTEMPT and each state must read differently.
    */
   describe("the automatic pass", () => {
     const paired = { ...base, paired: true, enabled: true, peer_id: "the-nas" };
@@ -257,13 +242,8 @@ describe("SyncSettings", () => {
     });
 
     /**
-     * **The panel re-reads on a timer, and never reconciles by being opened.**
-     *
-     * Both halves matter. Without the poll, this pane shows a five-minute-old
-     * answer for as long as you sit looking at it — which is the staleness the
-     * whole feature exists to remove, one layer up. And syncing on open would
-     * make "look at Settings" a hidden side effect, so the thing you reach for
-     * to diagnose the loop would be the thing masking it.
+     * The panel re-reads on a timer (or shows stale answers) and never reconciles by being opened
+     * (a hidden side effect that would mask the loop).
      */
     it("re-reads its status on a timer without reconciling", async () => {
       vi.useFakeTimers();

@@ -1,14 +1,7 @@
-//! Native macOS notifications via UNUserNotificationCenter.
-//!
-//! Ported from cxmail's `notify_macos.rs`, trimmed to what CXTasks needs: post
-//! a notification carrying a `task_id`, and when it's clicked, raise the app
-//! and hand the frontend that task to reveal — see [`open_task`], which is
-//! where the ordering and the latch both matter.
-//!
-//! Used for due reminders (Phase 5) and finished background runs (Phase 4).
-//! The runner is a separate process with no Tauri app handle, so `init` is
-//! optional — posting works without a delegate, you just don't get click
-//! routing.
+//! Native macOS notifications via UNUserNotificationCenter; a click raises the app and reveals the
+//! `task_id`
+//! (see [`open_task`]). `init` is optional: the runner has no Tauri handle, and posting works
+//! without click routing.
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
@@ -44,34 +37,19 @@ static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 /// the identifier is set in two places that must agree — here, when
 /// registering, and on every posted notification.
 const TASK_CATEGORY: &str = "cxtasks.task";
-/// The one action on that category. Deliberately one: macOS promotes a lone
-/// action to a visible button and hides every action after the first behind an
-/// "Options" menu, which on a banner that self-dismisses is the difference
-/// between usable and theoretical (cxmail learned this the same way).
+/// Deliberately one action: macOS shows a lone action as a button and hides later ones behind
+/// "Options".
 const ACTION_OPEN_IN_CLAUDE: &str = "cxtasks.open-in-claude";
 
-/// The task a notification click asked for, held until the frontend collects it.
-///
-/// Clicking a banner while the app is CLOSED launches it, and macOS delivers the
-/// response to the delegate as soon as `init` registers one — which happens in
-/// `.setup()`, long before React has mounted and called `listen()`. The emit
-/// therefore lands with nobody listening and the click is silently lost, which
-/// is the one case where the user most expects it to work: they clicked because
-/// the app wasn't in front of them.
-///
-/// So the id is also parked here, and the frontend drains it on mount via
-/// `take_pending_notification_task`. Both routes are kept rather than replacing
-/// the event with polling: the event is what makes a click land instantly on an
-/// app that is already running, and this is what makes a cold launch land at
-/// all. `take` empties the slot, so whichever gets there first, the other finds
-/// nothing and the task is never revealed twice.
+/// The task a notification click asked for. On a cold launch the click arrives before React calls
+/// `listen()`,
+/// so the id is parked here and drained on mount via `take_pending_notification_task`.
+/// The event is kept for a running app; `take` empties the slot so the task is never revealed
+/// twice.
 static PENDING_TASK: Mutex<Option<String>> = Mutex::new(None);
 
-/// Collect and clear the task a notification click asked to open.
-///
-/// Returns `None` on the overwhelmingly common path where the app was launched
-/// normally. A poisoned lock is treated as empty — failing to reveal a task is
-/// not worth a panic in a startup path.
+/// Collect and clear the task a notification click asked to open. A poisoned lock counts as empty,
+/// because this is a startup path.
 pub fn take_pending_task() -> Option<String> {
     PENDING_TASK.lock().ok().and_then(|mut slot| slot.take())
 }
@@ -86,22 +64,10 @@ fn park_pending_task(task_id: &str) {
     }
 }
 
-/// Raise the app to the front and hand the frontend the task to reveal.
-///
-/// **The order is the whole function.** `set_focus` is a documented no-op while
-/// the window is minimized or hidden — tao guards it with
-/// `if !is_minimized && is_visible` — so calling it first, which is what this
-/// used to do, meant a click on a banner did precisely nothing whenever CXTasks
-/// was minimized. For a task app that lives in the background, that is most of
-/// the time. Undo both kinds of hidden FIRST (`unminimize` for the yellow
-/// button, `AppHandle::show` for an app-wide ⌘H, `Window::show` for a closed
-/// window), and only then ask for focus.
-///
-/// The id goes into [`PENDING_TASK`] rather than into the event payload, and
-/// the event is a bare ping. One source of truth means every route drains the
-/// same slot: an app already running collects it from the event handler, a cold
-/// launch collects it on mount, and neither can leave a stale id parked to be
-/// revealed spuriously at some unrelated future launch.
+/// Raise the app and hand the frontend the task. Order matters: `set_focus` is a no-op while
+/// minimized or hidden,
+/// so call `unminimize`, `AppHandle::show` and `Window::show` first.
+/// The id goes into [`PENDING_TASK`] and the event is a bare ping, so no stale id stays parked.
 pub(crate) fn open_task(task_id: &str) {
     park_pending_task(task_id);
 
@@ -158,11 +124,8 @@ fn open_in_claude(task_id: &str) {
                 result.run_id
             ),
             Err(e) => {
-                // A banner click leaves no window to paint an error into — the
-                // banner is already gone — so this would otherwise fail in
-                // total silence, which reads as "the button does nothing".
-                // Reported as another banner on the same task: clicking it
-                // reveals the task, and its own button is the retry.
+                // The banner is already gone, so report the error as another banner on the same
+                // task; its button is the retry.
                 log::warn!("Open in Claude from notification failed: {e}");
                 show_notification(&task_id, "Open in Claude failed", &e.to_string());
             }
@@ -170,14 +133,9 @@ fn open_in_claude(task_id: &str) {
     });
 }
 
-/// True when this process is running from inside a `.app` bundle.
-///
-/// `UNUserNotificationCenter` requires a bundle identifier. From a bare CLI
-/// binary, `+currentNotificationCenter` raises an **NSException** — and an
-/// uncaught ObjC exception calls `std::terminate`, so it doesn't just fail the
-/// notification, it aborts the process. `catch_unwind` does not help: it's not
-/// a Rust panic. Found the hard way — `cxtasks-runner` died mid-batch and left
-/// an in-flight run stuck at `running`, occupying a concurrency slot.
+/// True when running inside a `.app` bundle. Outside one, `+currentNotificationCenter` raises an
+/// NSException
+/// that aborts the process, and `catch_unwind` does not help.
 fn inside_app_bundle() -> bool {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
@@ -288,17 +246,9 @@ unsafe fn register_notification_categories(center: &AnyObject) {
     let _: () = msg_send![center, setNotificationCategories: &*categories];
 }
 
-/// Register the categories and WAIT until the notification daemon has them.
-///
-/// For the app this would be pointless — `init` registers at startup, seconds
-/// before anything is posted. For the `--notify` helper it is the whole point:
-/// that process registers and posts in the same breath and then exits, and
-/// `setNotificationCategories:` is one-way with no acknowledgement. Reading the
-/// set back is a round trip through the same daemon, so a reply means the
-/// registration has landed and the post that follows will find its category.
-///
-/// Bounded and best-effort: a daemon that never answers costs one second and
-/// yields a banner without a button, which is what would have happened anyway.
+/// Register the categories and WAIT: `--notify` posts and exits immediately, and
+/// `setNotificationCategories:`
+/// has no acknowledgement, so reading the set back confirms it. Best-effort, bounded to one second.
 fn register_categories_and_flush() {
     unsafe {
         let center: Retained<AnyObject> =
@@ -325,28 +275,11 @@ fn register_categories_and_flush() {
 /// Whether this PROCESS has been cleared to post. See [`ensure_authorized`].
 static AUTHORIZED: OnceLock<bool> = OnceLock::new();
 
-/// Ask macOS for permission and WAIT for the answer, once per process.
-///
-/// **Authorization is per-process, not per-bundle**, and that is not obvious:
-/// the user granted CXTasks permission once, in the app, months ago — but a
-/// process that has never called `requestAuthorizationWithOptions` still gets
-/// `UNErrorDomain error 1` (*notifications not allowed*) back from
-/// `addNotificationRequest`. The request is what makes this process fetch the
-/// settings; without it there is nothing to check against and the daemon
-/// refuses.
-///
-/// This is why a background run that finished while the app was CLOSED never
-/// put a banner on screen. The runner posted, the daemon refused, and the
-/// completion block that received the error threw it away — so the failure had
-/// no symptom at all beyond a missing notification, which reads as "the run
-/// didn't finish".
-///
-/// Blocking, unlike the request in [`init`], and deliberately not shared with
-/// it: on a machine that has never granted permission the completion handler
-/// does not fire until the user answers the system dialog, and `init` runs on
-/// the main thread inside `.setup()` — waiting there would freeze the window
-/// behind a prompt. Every caller here is already off the main thread, and the
-/// answer is cached, so at most one call per process ever waits.
+/// Ask for notification permission and WAIT, once per process: **authorization is per-process**,
+/// and without
+/// this `addNotificationRequest` fails with `UNErrorDomain error 1`.
+/// Don't share it with [`init`]: that runs on the main thread, where waiting on the system dialog
+/// would freeze the window.
 fn ensure_authorized() -> bool {
     *AUTHORIZED.get_or_init(|| unsafe {
         let center: Retained<AnyObject> =
@@ -365,10 +298,8 @@ fn ensure_authorized() -> bool {
         match rx.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(granted) => granted,
             Err(_) => {
-                // A timeout is a dialog nobody answered, not a denial. Reported
-                // as "not authorized" because posting would fail anyway, and
-                // said out loud because it is otherwise indistinguishable from
-                // a silent drop.
+                // A timeout is an unanswered dialog, not a denial, but posting would fail anyway.
+                // Log it so it isn't a silent drop.
                 log::warn!("notify_macos: no answer to the authorization request within 5s");
                 false
             }
@@ -376,70 +307,32 @@ fn ensure_authorized() -> bool {
     })
 }
 
-/// Post a notification under the CXTasks name and icon, whoever is posting.
-///
-/// **macOS brands a banner with the bundle of the process that posted it**, and
-/// there is no API to override that — no title, subtitle or attachment changes
-/// who a notification appears to be from. So the routing is about finding a
-/// bundle to post from, in descending order of directness:
-///
-/// 1. the CXTasks window process → `UNUserNotificationCenter` directly, with
-///    `task_id` in userInfo so a click focuses the app and reveals the task;
-/// 2. anyone else — the LaunchAgent runner, every `tauri dev` build, a helper
-///    run by hand out of `target/release` → re-post by running the installed
-///    app's own executable with `--notify`, which posts and exits inside a
-///    second without ever starting Tauri;
-/// 3. CXTasks isn't installed at all → `osascript`, which needs no bundle and
-///    always shows, at the cost of the banner reading "Script Editor".
-///
-/// Route 2 covers two failures that looked unrelated and were the same thing.
-/// A dev build's banners arrived wearing Script Editor's pencil icon, because
-/// route 3 was the only one it could take. And a background run that finished
-/// while the app was CLOSED posted nothing at all: the runner is inside the
-/// bundle, so it *looked* like case 1, but a process that is not a registered
-/// app is refused (see [`become_an_accessory_app`]) and the refusal was
-/// swallowed. Both are fixed by borrowing a real app instance rather than
-/// asserting that a path is good enough.
-///
-/// What route 2 cannot preserve is where a click lands: the notification
-/// belongs to the installed bundle, so clicking one raised by a dev build
-/// activates the INSTALLED app.
+/// Post under the CXTasks name and icon. macOS brands a banner with the posting process's bundle,
+/// so:
+/// the app posts via `UNUserNotificationCenter`; anyone else runs the installed app with
+/// `--notify`; with no install, `osascript`.
+/// A click on a banner raised by a dev build activates the INSTALLED app.
 pub fn show_notification(task_id: &str, title: &str, body: &str) {
     if is_the_running_app() {
         show_notification_bundled(task_id, title, body, None);
     } else {
-        // The helper route is `std::process::Command` and nothing else, so it
-        // lives in `cxtasks_core::notify_helper` — which is what lets the
-        // helper BINARIES post banners while building for Linux. Same code,
-        // one copy, called from both sides.
+        // The helper route lives in `cxtasks_core::notify_helper` so helper binaries can post
+        // while building for Linux.
         cxtasks_core::notify_helper::post(task_id, title, body);
     }
 }
 
-/// True in the CXTasks window process, and nowhere else.
-///
-/// [`init`] only runs from the Tauri app's `.setup()`, so the handle it parks
-/// is the one thing that separates "the app" from its helpers — a path check
-/// cannot, because the runner lives in the same `Contents/MacOS` directory.
-/// The distinction matters because posting is only safe from a process that is
-/// a registered GUI app: everyone else has to borrow one (see
-/// [`delegate_to_installed_bundle`]).
+/// True only in the CXTasks window process ([`init`] ran). A path check cannot tell, since the
+/// runner lives in
+/// the same `Contents/MacOS`, and only a registered GUI app can safely post.
 fn is_the_running_app() -> bool {
     APP_HANDLE.get().is_some() && inside_app_bundle()
 }
 
-/// Post via `UNUserNotificationCenter` and wait until it has been accepted.
-///
-/// The entry point for `cxtasks-runner --notify`: that process exists only to
-/// lend its bundle to the banner, so it must not exit before the request has
-/// actually reached the notification daemon. `addNotificationRequest` is
-/// asynchronous, so "posted" is the completion handler firing, not the call
-/// returning. The timeout is a backstop — returning `false` after 3s means the
-/// caller falls back to osascript, which is the right answer for a daemon that
-/// never replied.
-///
-/// Returns false outside a bundle, where posting would raise an ObjC exception
-/// and terminate the process rather than fail (see [`inside_app_bundle`]).
+/// Post via `UNUserNotificationCenter` and wait for the completion handler, so `--notify` does not
+/// exit early.
+/// False after 3s (caller falls back to osascript) or outside a bundle, where posting would
+/// terminate the process.
 pub fn post_and_wait(task_id: &str, title: &str, body: &str) -> bool {
     if !inside_app_bundle() {
         log::warn!("notify_macos: --notify used outside an .app bundle; refusing to post");
@@ -454,19 +347,9 @@ pub fn post_and_wait(task_id: &str, title: &str, body: &str) -> bool {
     rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok()
 }
 
-/// Register this process with the window server as a UI-less app instance.
-///
-/// **Living inside the bundle is not enough.** A plain command-line process
-/// there resolves its bundle identifier — so `currentNotificationCenter` works
-/// — but `requestAuthorizationWithOptions` still answers *not granted*, and
-/// every post after it fails with `UNErrorDomain error 1`. The permission the
-/// user granted belongs to an APP, and until this process is one, macOS has
-/// nothing to match it against.
-///
-/// `Accessory` rather than `Regular`: it registers with the window server
-/// without bouncing a second CXTasks icon into the Dock for the half-second
-/// this process exists. Nothing here starts a run loop — `sharedApplication`
-/// is the registration, `run` would be the UI.
+/// Register as a UI-less app instance. **Being inside the bundle is not enough**: without this,
+/// authorization is
+/// refused (`UNErrorDomain error 1`). `Accessory` avoids a second Dock icon.
 fn become_an_accessory_app() {
     unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
@@ -475,13 +358,9 @@ fn become_an_accessory_app() {
     }
 }
 
-/// Hand the post to the installed bundle's runner and wait for it to finish.
-///
-/// Waiting is deliberate: the child is bounded by its own 3s ceiling, and a
-/// caller that returned immediately could not tell a successful post from a
-/// missing install, which is the whole decision the return value carries. Every
-/// call site is already off the UI thread (the reminder loop and the bridge
-/// handler are both spawned tasks), so the wait costs nothing visible.
+/// Hand the post to the installed bundle's runner and wait, so success can be told from a missing
+/// install.
+/// The child is bounded to 3s, and callers are already off the UI thread.
 
 /// Notification for unbundled processes. Failure is logged and swallowed —
 /// a missing banner must never take down a background run.
@@ -497,10 +376,9 @@ fn show_notification_bundled(
             "notify_macos: not authorized to post — re-enable in \
              System Settings › Notifications › CXTasks"
         );
-        // Signal anyway: the waiter is asking "is this handled?", and a refusal
-        // IS an answer. Reporting it as a failure would send the caller off to
-        // osascript, which posts under a different bundle and would sneak the
-        // banner past the very denial being honoured here.
+        // Signal anyway: a refusal IS an answer. Reporting failure would send the caller to
+        // osascript, which would
+        // sneak the banner past the user's denial.
         if let Some(tx) = &posted {
             let _ = tx.send(());
         }
@@ -647,10 +525,8 @@ extern "C" fn did_receive_response(
     }
 }
 
-/// Arriving while the app is frontmost. Unlike cxmail (which suppresses these
-/// because new mail is already visible in the inbox), a due reminder is worth
-/// showing even with the window open — the user may be looking at a different
-/// view. 0x04 = UNNotificationPresentationOptionBanner (+ sound 0x02).
+/// Arriving while the app is frontmost: show it anyway, since the user may be in a different view.
+/// 0x04 = UNNotificationPresentationOptionBanner (+ sound 0x02).
 extern "C" fn will_present_notification(
     _this: *const AnyObject,
     _cmd: Sel,
@@ -664,13 +540,10 @@ extern "C" fn will_present_notification(
     unsafe {
         let invoke_ptr = *(completion.byte_add(16) as *const *const std::ffi::c_void);
         let invoke: extern "C" fn(*const AnyObject, usize) = std::mem::transmute(invoke_ptr);
-        // UNNotificationPresentationOptions — note these are NOT the same bits
-        // as UNAuthorizationOptions:
-        //   Badge 1<<0=1, Sound 1<<1=2, Alert 1<<2=4 (DEPRECATED in macOS 11),
-        //   List 1<<3=8, Banner 1<<4=16.
-        // Passing the old `Alert` bit silently shows nothing on macOS 11+ —
-        // which is exactly how this presented: the scan logged "fired 1 due
-        // reminder(s)" and no banner ever appeared.
+        // UNNotificationPresentationOptions bits differ from UNAuthorizationOptions:
+        // Badge 1<<0=1, Sound 1<<1=2, Alert 1<<2=4 (DEPRECATED in macOS 11), List 1<<3=8, Banner
+        // 1<<4=16.
+        // Passing `Alert` silently shows nothing on macOS 11+.
         const BANNER: usize = 1 << 4;
         const LIST: usize = 1 << 3;
         const SOUND: usize = 1 << 1;
@@ -682,32 +555,13 @@ extern "C" fn will_present_notification(
 mod tests {
     use super::*;
 
-    /// The latch is a HANDOFF, not a mailbox: whoever reads it first empties it.
-    ///
-    /// Both triggers drain the same slot — the app's mount (which is what
-    /// catches a click on a closed app) and the `open-task-from-notification`
-    /// event (which is what makes a click on a running app land immediately).
-    /// If a read left the id behind, the second drain would reveal the same
-    /// task again, and worse, an id parked by a click that WAS handled would
-    /// still be sitting there at some unrelated future launch, yanking the user
-    /// to a task they dealt with days ago.
-    /// The latch is process-wide, and `cargo test` runs these three in
-    /// parallel threads of ONE process — so without serializing them, one
-    /// test's `park` satisfies another's `take` and the failure lands on
-    /// whichever lost the race. It presented as a flaky
-    /// `a_parked_task_is_handed_out_exactly_once`, which is the test least
-    /// related to the cause.
-    ///
-    /// A dedicated mutex rather than a test-only latch: what is under test IS
-    /// the global, and swapping it for a per-test one would leave the real
-    /// thing uncovered.
+    /// The latch is a handoff: whoever reads first empties it, so a task is never revealed again
+    /// later.
+    /// `cargo test` runs these tests in parallel threads of one process and the latch is global,
+    /// so they are serialized with a dedicated mutex.
     static LATCH_TESTS: Mutex<()> = Mutex::new(());
 
-    /// Take the test lock, surviving a previous test's panic.
-    ///
-    /// A poisoned mutex here means some other test failed while holding it;
-    /// propagating that would turn one failure into three and hide the real
-    /// one.
+    /// Survive a poisoned lock from another failed test, so one failure doesn't become three.
     fn latch_guard() -> std::sync::MutexGuard<'static, ()> {
         LATCH_TESTS.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -741,13 +595,10 @@ mod tests {
     }
 }
 
-/// Adapts this module to [`cxtasks_core::notify::Notifier`], so the runner can
-/// post a banner without naming anything macOS.
-///
-/// Installed by whichever binary has a UI to speak for: the Tauri app in
-/// `lib.rs`'s setup, and `cxtasks-runner` in its `main`. `cxtasks-mcp` does not
-/// install one — it runs inside somebody else's Claude session and has no
-/// business raising banners.
+/// Adapts this module to [`cxtasks_core::notify::Notifier`]. Installed by the Tauri app and
+/// `cxtasks-runner`,
+/// not by `cxtasks-mcp`, which runs inside somebody else's Claude session and must not raise
+/// banners.
 pub struct MacNotifier;
 
 impl cxtasks_core::notify::Notifier for MacNotifier {

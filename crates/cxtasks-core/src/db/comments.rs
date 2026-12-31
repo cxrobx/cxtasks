@@ -1,13 +1,5 @@
-//! Task comments — the running log, like Meta Tasks.
-//!
-//! Separate from `tasks.body` on purpose. `body` is the task's *definition* —
-//! what needs doing, edited in place. Comments are an append-only *history* —
-//! what happened, who said it, when. Folding the second into the first is how
-//! you end up with a body that nobody dares edit because it also holds the
-//! record.
-//!
-//! `author` is free text so a dispatched agent can sign its own entries and be
-//! visually distinguishable from Chris's.
+//! Task comments: append-only history, separate from `tasks.body` (the editable definition).
+//! `author` is free text so agents sign their own entries.
 
 use crate::error::AppError;
 use rusqlite::{params, Connection};
@@ -18,13 +10,8 @@ pub const AUTHOR_ME: &str = "me";
 /// Author used by Claude sessions — foreground dispatch, a Claude background
 /// run, and any MCP client that is not recognisably another agent.
 pub const AUTHOR_CLAUDE: &str = "claude";
-/// Author used by Codex — a Codex background run, or Codex as the MCP client.
-///
-/// An agent signs as the agent that ran, never as a blanket "claude": a log
-/// that credits Claude for Codex's work misattributes exactly the thing the
-/// two-executor review loop exists to tell apart. Both agent authors equal
-/// [`crate::executor::BackgroundExecutor::as_str`], so `executor.as_str()` is
-/// the author for a run's own entries.
+/// Author for Codex runs or Codex as MCP client; agents sign as the agent that ran, never a blanket
+/// "claude". Equals [`crate::executor::BackgroundExecutor::as_str`].
 pub const AUTHOR_CODEX: &str = "codex";
 /// Every author an AGENT writes under — what the prose audit reads.
 pub const AGENT_AUTHORS: &[&str] = &[AUTHOR_CLAUDE, AUTHOR_CODEX];
@@ -73,10 +60,8 @@ pub fn add_once(
     insert_as(conn, id, task_id, author, body, false)
 }
 
-/// Create a comment whose image is the content. The ordinary `add` path keeps
-/// rejecting blanks (including MCP callers); only the attachment command may
-/// opt into an empty caption, and it does so only after validating at least one
-/// image.
+/// Comment whose image is the content; only the attachment command may use an empty caption, after
+/// validating an image. The ordinary `add` rejects blanks.
 pub fn add_with_attachment(
     conn: &Connection,
     task_id: &str,
@@ -228,10 +213,8 @@ mod tests {
         .id
     }
 
-    /// Regression: with second-resolution timestamps and a UUID tiebreaker,
-    /// comments added in the same second came back in random order. Adding
-    /// several in a tight loop is what exposes it — a test that sleeps between
-    /// inserts would pass against the broken ordering.
+    /// Regression: second-resolution stamps with UUID tiebreakers gave random order; only a tight
+    /// insert loop exposes it.
     #[test]
     fn add_and_read_in_chronological_order() {
         let conn = test_conn();

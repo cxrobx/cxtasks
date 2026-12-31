@@ -73,10 +73,8 @@ from PIL import Image
 ICONS = Path(__file__).resolve().parent.parent / "src-tauri" / "icons"
 MASTER = ICONS / "icon_source.png"
 
-# Everything `tauri.conf.json` bundles, plus the Windows/Store sizes the Tauri
-# scaffold expects. `icon.png` is not bundled but is tracked and is the
-# conventional Tauri master name, so it is kept in step rather than left to rot
-# at whatever size it happened to be.
+# Everything `tauri.conf.json` bundles plus Windows/Store sizes; `icon.png` is the tracked master,
+# kept in step.
 PNGS = [
     ("icon.png", 512),
     ("32x32.png", 32),

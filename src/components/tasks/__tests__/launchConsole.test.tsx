@@ -1,15 +1,6 @@
 /**
- * The agent setup rail, as the control surface.
- *
- * These pin the two properties the redesign turns on. **One editor at a time**
- * is what makes the console small — regress it and you are back to the stacked
- * fieldsets it replaced, just with extra clicks. And the **availability warning
- * has to outlive its editor**: it lives at rail level precisely because a closed
- * runner editor must not hide the reason an unattended run would fail, which is
- * the whole point of checking before queue time rather than at it.
- *
- * Driven through the real `TaskDetail` rather than a lifted `AgentSetup`,
- * so the store wiring and the collapse preference are exercised too.
+ * Pins one editor at a time, and that the availability warning outlives its editor at rail level.
+ * Driven through the real `TaskDetail`.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -163,14 +154,8 @@ describe("the launch console rail", () => {
 });
 
 /**
- * The hazard the always-on fieldsets did not have.
- *
- * `repo_path` and `prompt` are drafts committed on BLUR. Now that their fields
- * unmount when another node is clicked — or the console is collapsed — blur is
- * no longer guaranteed: a focused element removed from the DOM does not reliably
- * fire one. Losing it means the typed value stays on screen, is never written,
- * and vanishes at the next live-refresh, which is the worst of the three
- * possible outcomes.
+ * `repo_path` and `prompt` commit on blur, which unmounting may not fire, so typed text could look
+ * saved and vanish.
  */
 describe("leaving an editor with unsaved text", () => {
   const typedRepo = "/Users/me/Projects/artisttracker";
@@ -247,10 +232,8 @@ describe("collapsing the console", () => {
   });
 
   /**
-   * The reset keys on `task.id` ALONE. The draft-reset effect beside it also
-   * fires on `updated_at`, which bumps on every patch — including the ones a
-   * background run writes back — so sharing it would shut the console while
-   * you were using it.
+   * The reset keys on `task.id` ALONE; `updated_at` bumps on every patch and would shut the
+   * console.
    */
   it("stays open when the same task is merely updated", () => {
     mount();
@@ -263,20 +246,11 @@ describe("collapsing the console", () => {
   });
 });
 
-/**
- * Whether a task may leave this Mac.
- *
- * The routing machinery underneath was complete for a while with no way to
- * reach it — every task said "this Mac only" and nothing could say otherwise,
- * so a second host could be running and correctly claim nothing at all. These
- * pin the control that closes that, and the one rule it enforces.
- */
+/** Whether a task may leave this Mac: the control for it and the one rule it enforces. */
 describe("the executor availability warning", () => {
   /**
-   * The regression this guards is silent: move the probe back inside the runner
-   * editor and a Codex task on a machine without Codex looks completely fine
-   * until the queued run fails, which is exactly the "discovered after you've
-   * decided" failure the check exists to prevent.
+   * Keep the probe outside the runner editor, or a Codex task without Codex looks fine until the
+   * run fails.
    */
   it("stays visible while the runner editor is closed", async () => {
     executorAvailable.mockResolvedValue("Codex is not logged in. Run `codex login`.");

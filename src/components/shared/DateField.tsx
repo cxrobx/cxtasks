@@ -33,19 +33,8 @@ interface DateFieldProps {
 }
 
 /**
- * Optional date/time control.
- *
- * **Why this isn't just a bare `<input type="datetime-local">`:** WKWebView
- * renders an *empty* datetime-local as a greyed sample date ("07/29/2026,
- * 12:30 PM") rather than the `mm/dd/yyyy, --:-- --` placeholder every other
- * engine shows. Verified against the live app with a debug render: React was
- * passing `value=""` and the DB column was NULL, yet a plausible-looking date
- * was painted in the field — so every task read as though it had a due and a
- * defer date. It's only a placeholder (dimmer than a real value), which is
- * exactly what makes it dangerous: it looks like data.
- *
- * So: when there's no date, render a button instead of an input. The input
- * only exists once there is a real value to show, and it gets a clear button.
+ * WKWebView renders an empty `datetime-local` as a greyed sample date that looks like data,
+ * so with no date render a button; the input exists only once there is a value.
  */
 export function DateField({ value, onChange, addLabel = "Add date" }: DateFieldProps) {
   if (!value) {

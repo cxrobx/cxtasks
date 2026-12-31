@@ -1,29 +1,7 @@
-//! Pin the app's native appearance to match the UI's theme.
-//!
-//! # Why this is needed
-//!
-//! **Native** chrome — `NSMenu` popups, `<select>` popups, sheets, scrollbars,
-//! the title bar — is drawn by AppKit using `NSApp.effectiveAppearance`, which
-//! follows the *system* setting. Nothing in the web layer can influence it. So
-//! on a Mac in Light mode, a dark web UI produces a light-grey menu erupting
-//! out of a dark window.
-//!
-//! This is the real root cause of two separate symptoms that looked unrelated:
-//! the `<select>` dropdown rendering light grey (worked around by replacing it
-//! with a Radix menu), and the right-click `NSMenu` rendering light. Setting
-//! `NSApp.appearance` explicitly fixes the whole class at once — every piece of
-//! native chrome the app draws now matches the UI.
-//!
-//! The UI theme is user-selectable, so this is a **function of that choice**
-//! rather than a constant: whichever way the web layer goes, native chrome must
-//! follow it, not the system. Getting this backwards is worse than not having
-//! it — a light UI with a dark right-click menu is the same bug inverted.
-//!
-//! **Main thread only.** AppKit setters like `-[NSApplication setAppearance:]`
-//! are main-thread APIs (cxmail gotcha #20). Tauri's `.setup()` runs on the
-//! main thread inside `did_finish_launching`, so calling it there is fine.
-//! Calling it from a `#[tauri::command]` is NOT — those run on Tokio workers,
-//! so the command must hop across with `AppHandle::run_on_main_thread`.
+//! Pins native chrome (`NSMenu`, `<select>`, sheets, title bar) to the UI's theme, since AppKit
+//! otherwise follows the *system* setting.
+//!  *Main thread only** (cxmail gotcha #20): `.setup()` is fine; a `#[tauri::command]` must hop via
+//! *`AppHandle::run_on_main_thread`.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -44,10 +22,7 @@ pub fn set_appearance(dark: bool) {
         "NSAppearanceNameAqua"
     };
 
-    // Guard the same way `notify_macos` does: an unbundled process still has a
-    // valid NSApplication under Tauri, so this is safe either way, but keeping
-    // the ObjC surface small is worth it — an uncaught ObjC exception aborts
-    // the process rather than returning an error.
+    // Keep the ObjC surface small: an uncaught ObjC exception aborts the process.
     unsafe {
         let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         if ns_app.is_null() {

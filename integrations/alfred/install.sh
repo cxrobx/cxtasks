@@ -1,8 +1,5 @@
 #!/bin/bash
-# Copy the CXTasks workflow (`t`) into Alfred's preferences. Alfred does not
-# follow symlinks into a workflow folder, so the files are copied; re-run after
-# editing them.
-#
+# Copy the CXTasks workflow (`t`) into Alfred (it doesn't follow symlinks); re-run after edits.
 # Usage: install.sh [<Alfred.alfredpreferences dir>]
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

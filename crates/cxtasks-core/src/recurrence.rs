@@ -1,15 +1,6 @@
-//! RRULE-lite: `daily` | `weekly:MO,TH` | `monthly:15`.
-//!
-//! Deliberately not iCalendar RRULE. Three shapes cover every recurring task
-//! Chris actually files, and each one is explainable in a sentence — a full
-//! RRULE implementation is a week of edge cases (BYSETPOS, COUNT, UNTIL,
-//! leap-day semantics) for no gain in a personal todo app.
-//!
-//! **Day arithmetic happens in local time**, then converts back to UTC for
-//! storage. "Every Monday at 9am" must stay 9am local across a DST boundary;
-//! doing the arithmetic on the UTC instant would drift it by an hour twice a
-//! year. Storage stays ISO-8601 UTC with a trailing `Z` so the comparison rule
-//! in `db/tasks.rs` (gotcha #23) holds everywhere.
+//! RRULE-lite: `daily` | `weekly:MO,TH` | `monthly:15`, deliberately not iCalendar.
+//!  *Day arithmetic happens in local time**, so "9am" survives DST. Storage is ISO-8601 UTC with a
+//! *trailing `Z` (gotcha #23).
 
 use crate::db::tasks::{self, NewTask, Task};
 use crate::error::AppError;
@@ -23,11 +14,7 @@ pub enum Recurrence {
     Weekly(Vec<Weekday>),
     /// 1..=31. A day past the end of a short month clamps to that month's last day.
     Monthly(u32),
-    /// The `day`-th of each QUARTER's opening month — January, April, July,
-    /// October. Added for the one thing Chris reviews on that cadence, the
-    /// tripwire review (§8.4 of the career synthesis): `monthly:1` would fire
-    /// three times for every review that matters, and a task that is wrong
-    /// two times in three teaches you to ignore it.
+    /// The `day`-th of January, April, July and October, for quarterly reviews.
     Quarterly(u32),
 }
 
@@ -185,40 +172,13 @@ pub fn parse_iso(raw: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-/// Complete a task and, if it recurs, materialize the next instance.
-///
-/// Returns `(completed_task, next_instance)`. The next instance copies the
-/// task's definition — title, notes, project, priority, execution context — and
-/// starts at `todo` rather than `inbox` (a recurring commitment is already
-/// triaged).
-///
-/// **The result becomes HISTORY, not an appendix to the body.** It used to be
-/// stamped onto `tasks.body`, which is precisely what `db::comments` warns
-/// against: the body is the task's *definition* and comments are its *history*,
-/// and folding them gives you a body nobody dares edit because it also holds
-/// the record. v12 already removed the same pattern from the runner (which
-/// appended "Background run refused: …" to the body) in favour of
-/// `blocked_reason`. It fixed a real second-order bug: a recurring task's
-/// result was appended to the body, and every completion grew the body it had
-/// to snapshot, so the definition drifted further from what the next instance
-/// should say.
-///
-/// **And the history is SPLIT, exactly as `runner::finish_run` splits it**
-/// (invariant 18): the full text onto a `task_runs` row via
-/// [`crate::db::runs::record_foreground_handoff`], a derived one-line summary
-/// into the comment log. The whole result used to go in as a comment, which
-/// looked equivalent and was not — `dispatch::history_block` truncates a
-/// comment at `HISTORY_COMMENT_CHARS` (1200) but replays a run's `result_text`
-/// in full, so a 3,000-character foreground result reached the next agent as a
-/// mid-sentence fragment while a background one of the same size arrived
-/// whole. The split runs HERE rather than in `complete_task` because both the
-/// Tauri command and the MCP tool route through this function, and gotcha
-/// #18's lesson is that a rule enforced at one of two entry points is enforced
-/// at neither.
-///
-/// The run-row write is best-effort in the honest direction: if it fails, the
-/// comment falls back to carrying the full text, because losing the record
-/// entirely is worse than losing the split.
+/// Completes a task and, if it recurs, creates the next instance from its definition at `todo`.
+/// Returns `(completed_task, next_instance)`.
+///  *The result is HISTORY, never appended to the body.** It is SPLIT (invariant 18): full text on
+///  a `task_runs` row ([`crate::db::runs::record_foreground_handoff`]), one-line summary as a
+/// *comment, because `dispatch::history_block` truncates comments.
+/// Done here because the Tauri command and MCP tool both route through it (gotcha #18). If the
+/// run-row write fails, the comment carries the full text.
 pub fn complete_with_recurrence(
     conn: &Connection,
     task_id: &str,
@@ -296,12 +256,8 @@ pub fn complete_with_recurrence_as(
         .unwrap_or_else(Utc::now);
     let now = Utc::now();
 
-    // A task can be years overdue (a daily habit abandoned in 2020). Stepping
-    // one period at a time from the original anchor would need thousands of
-    // iterations, so re-anchor to yesterday *at the task's own time of day*
-    // first — that preserves "every Monday at 9am" while collapsing the
-    // backlog. The loop below then advances at most one period (a few, for
-    // weekly rules whose next listed day isn't tomorrow).
+    // A task can be years overdue, so re-anchor to yesterday *at the task's own time of day*
+    // first; the loop then advances only a few periods.
     let mut base = anchor;
     if base < now {
         let time_of_day = anchor.with_timezone(&Local).time();
@@ -321,23 +277,9 @@ pub fn complete_with_recurrence_as(
         guard += 1;
     }
 
-    // **The next instance is DEFERRED to the start of its own local due day**,
-    // and that is what keeps this build's behaviour identical to the last
-    // one's. Until Upcoming was retired, a future `due_at` was itself enough
-    // to keep the row out of Open — so next Monday's sweep was invisible over
-    // the weekend for free. Open no longer honours a due date (a deadline is
-    // not a start date), so the hold has to be written down rather than
-    // implied: the row now says "Until a date" in Waiting and surfaces on the
-    // morning it is due, exactly as it always did.
-    //
-    // Only when that instant is genuinely in the FUTURE. A next instance due
-    // later today — a `daily` task closed before its own time of day — must
-    // not be deferred to a midnight that has already passed, which would be a
-    // hold that holds nothing while reading as one on the row.
-    //
-    // `earliest()` because a local midnight can be a DST gap (Brazil, Chile)
-    // and there is then no such instant; no defer is the safe direction to
-    // fail in, since the task merely shows a day early.
+    // The next instance is DEFERRED to the start of its local due day, because Open no longer
+    // hides future due dates. Only when that is in the FUTURE.
+    // `earliest()` because local midnight can be a DST gap; no defer is the safe failure.
     let next_defer = Local
         .from_local_datetime(&next_due.with_timezone(&Local).date_naive().and_time(
             chrono::NaiveTime::MIN,
@@ -365,23 +307,15 @@ pub fn complete_with_recurrence_as(
             repo_path: completed.repo_path.clone(),
             prompt: completed.prompt.clone(),
             bg_allowed: Some(completed.bg_allowed),
-            // Carried, like every other execution-context field: "run the
-            // Monday sweep under Codex" is a property of the recurring task,
-            // and silently reverting next week's instance to Claude would be a
-            // configuration change nobody made.
+            // Carried: silently reverting next week's instance to Claude would be a configuration
+            // change nobody made.
             bg_executor: Some(completed.bg_executor),
             bg_writes_allowed: Some(completed.bg_writes_allowed),
             bg_shell_allowed: Some(completed.bg_shell_allowed),
-            // Carried for the same reason as the executor: "the Monday sweep
-            // may run on the NAS" is a property of the recurring task, and
-            // dropping it would silently strand every future instance on the
-            // one machine — a routing change nobody made, discovered as a queue
-            // that stopped draining while the laptop was shut.
+            // Carried, or future instances would be stranded on one machine.
             bg_remote_allowed: Some(completed.bg_remote_allowed),
-            // Carried for the same reason: the tool surface a detached task
-            // needs is a property of the recurring task, and dropping it would
-            // leave every future instance able to read nothing — which fails
-            // as a confident report about an empty directory.
+            // Carried: without its tool surface a detached task reads nothing and reports
+            // confidently on an empty directory.
             run_on: completed.run_on.clone(),
             // The retire date belongs to the SERIES: a recurring watch with an end
             // date stops recurring once it passes, because the next instance is
@@ -390,10 +324,7 @@ pub fn complete_with_recurrence_as(
             bg_mcp_servers: completed.bg_mcp_servers.clone(),
             model: completed.model.clone(),
             section_id: completed.section_id.clone(),
-            // Carried for the same reason as the executor above: "the Monday
-            // sweep needs an hour" is a property of the recurring task, and
-            // silently handing next week's instance the default 20 minutes
-            // would be a budget change nobody made — discovered as a timeout.
+            // Carried, or next week's instance silently gets the default 20 minutes and times out.
             bg_timeout_minutes: completed.bg_timeout_minutes,
             bg_run_token_cap: completed.bg_run_token_cap,
             // Deliberately NOT carried. A blocker is about this instance —
@@ -571,10 +502,7 @@ mod tests {
         assert!(due > Utc::now(), "next instance must be in the future");
     }
 
-    /// Tomorrow's instance carries a REAL hold, rather than leaning on a gate
-    /// Open no longer has. It must be out of Open and out of `next_task`, and
-    /// in Waiting — the behaviour a recurring task always had, now written
-    /// down as a defer instead of implied by the due date.
+    /// Tomorrow's instance carries a REAL hold: out of Open and `next_task`, in Waiting.
     #[test]
     fn the_next_instance_is_deferred_to_the_start_of_its_due_day() {
         let conn = test_conn();
@@ -627,12 +555,7 @@ mod tests {
     #[test]
     fn a_next_instance_due_later_today_gets_no_defer() {
         let conn = test_conn();
-        // Due in an hour, yesterday's date as the anchor's day-of-week is
-        // irrelevant for `daily` — what matters is that `next_after` lands
-        // inside today.
-        // Halfway to local midnight rather than a flat hour: run after 23:00
-        // and "an hour from now" is tomorrow, which failed the date assert
-        // below every night for an hour.
+        // Due halfway to local midnight so it stays today; "an hour from now" failed after 23:00.
         let now = Utc::now();
         let midnight = (now.with_timezone(&Local).date_naive() + Duration::days(1))
             .and_hms_opt(0, 0, 0)
@@ -722,10 +645,8 @@ mod tests {
         assert!(comments[0].body.contains("all green"), "{:?}", comments[0].body);
         assert_eq!(comments[0].author, crate::db::comments::AUTHOR_CLAUDE);
 
-        // And the body is the DEFINITION, untouched. It used to be appended to,
-        // which is the pattern `db::comments` warns against and which grew the
-        // body every single completion of a recurring task — so the definition
-        // the next instance copies drifted a little further each time.
+        // The body is the DEFINITION, untouched; appending to it drifted what the next instance
+        // copies.
         let done = tasks::get(&conn, &done.id).unwrap().unwrap();
         assert_eq!(
             done.body.as_deref(),
@@ -745,15 +666,8 @@ mod tests {
         );
     }
 
-    /// **The same split the background runner performs** (invariant 18), and
-    /// the reason it is worth doing: `dispatch::history_block` truncates a
-    /// comment at 1200 chars but replays a run's `result_text` in full, so a
-    /// long foreground result written only as a comment reaches the next agent
-    /// as a mid-sentence fragment.
-    ///
-    /// The comment assertion is the half that fails silently if the split is
-    /// only half-done — writing the run row and leaving the full text in the
-    /// log too renders the same brief twice in one pane.
+    /// The runner's split (invariant 18): comments truncate at 1200 chars, run `result_text`
+    /// replays in full. The comment assertion catches a half split that renders the brief twice.
     #[test]
     fn completing_with_a_result_splits_it_across_the_run_row_and_the_log() {
         let conn = test_conn();
@@ -837,11 +751,7 @@ mod tests {
         assert!(next.is_none());
     }
 
-    /// The whole execution context carries to the next instance, executor
-    /// included. "Run the Monday sweep under Codex" is a property of the
-    /// recurring task; silently reverting next week's copy to Claude would be a
-    /// configuration change nobody made and nobody would notice until the wrong
-    /// agent produced the wrong-shaped answer.
+    /// The whole execution context, executor included, carries to the next instance.
     #[test]
     fn the_next_instance_keeps_the_background_executor_and_its_grant() {
         let conn = test_conn();

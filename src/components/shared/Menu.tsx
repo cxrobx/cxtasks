@@ -3,17 +3,9 @@ import { Check, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /**
- * Styled Radix context-menu primitives, shared by every right-click menu in the
- * app.
- *
- * These replace real `NSMenu`s (see the rewritten gotcha #9). The look is
- * cxmail's `EmailContextMenu` deliberately — the two apps sit beside each other
- * all day and a right-click that renders differently in each reads as two
- * products, so the panel, the item metrics and the separator all match it.
- *
- * `bg-elevated` and not a pane token: menus portal to the document root, so
- * their backdrop is the transparent window itself. A translucent menu at Glass
- * is text floating on raw wallpaper with nothing behind it (gotcha #22).
+ * Radix context-menu primitives, matching cxmail's `EmailContextMenu`. Use `bg-elevated`, not a
+ * pane token:
+ * menus portal over the transparent window (gotcha #22).
  */
 
 export const Root = ContextMenu.Root;
@@ -150,13 +142,8 @@ export type MenuEntry =
     };
 
 /**
- * A whole context menu from a list, for the sidebar's Project and Tag rows.
- *
- * Those two are short and have no submenus, so spelling them out in JSX at the
- * call site would bury a three-item menu inside an already deeply nested list
- * render. The task row keeps its own component — it has submenus and enough
- * conditional labelling that a data description would be the harder thing to
- * read, which is the line between the two shapes.
+ * A whole context menu from a list, for the short Project and Tag rows; the task row keeps its own
+ * component.
  */
 export function ListMenu({
   items,

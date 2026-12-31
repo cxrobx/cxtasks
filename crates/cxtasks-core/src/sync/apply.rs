@@ -1,27 +1,7 @@
-//! Writing post-images into this database.
-//!
-//! # Never `INSERT OR REPLACE`
-//!
-//! It is the obvious way to write a row you already have, and here it is
-//! catastrophic. REPLACE resolves a conflict by DELETING the existing row and
-//! inserting a new one — and `task_comments`, `task_tags`, `task_deps`,
-//! `task_attachments` and `task_runs` all reference `tasks(id)` with
-//! `ON DELETE CASCADE`, with `PRAGMA foreign_keys = ON` set everywhere. So
-//! "update this task" would take every comment, tag, dependency, attachment and
-//! run belonging to it, and the insert that followed would look completely
-//! successful.
-//!
-//! `ON CONFLICT(pk) DO UPDATE` keeps the row's identity, so nothing cascades.
-//!
-//! # Why the update carries a WHERE clause
-//!
-//! `DO UPDATE` counts as a change even when every value is identical, and the
-//! pull applies the whole database on every reconcile. Without a difference
-//! test, each pull would report thousands of changes and bump nothing —
-//! which matters because the UI resets in-progress edits on a task's
-//! `updated_at`: gotcha #24. A sync round trip that touched every row would
-//! discard whatever the user was typing, at an interval they cannot see, and
-//! the symptom is "typing in Notes loses characters".
+//! Writing post-images. **Never `INSERT OR REPLACE`**: it deletes the row, and `ON DELETE CASCADE`
+//! takes its comments, tags, deps, attachments and runs. Use `ON CONFLICT(pk) DO UPDATE`.
+//! The update has a WHERE difference test because a pull applies the whole database, and bumping
+//! `updated_at` discards in-progress edits (gotcha #24).
 
 use rusqlite::{types::Value as SqlValue, Connection};
 use serde_json::Value;
@@ -79,30 +59,16 @@ fn to_sql(value: &Value) -> SqlValue {
     }
 }
 
-/// Hold foreign keys until COMMIT for the duration of this transaction.
-///
-/// Rows arrive in an arbitrary order WITHIN a table, and `projects.parent_id`
-/// references `projects(id)` — so a nested project can land before the area it
-/// belongs to and fail a constraint that the completed batch satisfies
-/// perfectly. Sorting rows topologically would work for that one case and break
-/// again on the next self-reference somebody adds.
-///
-/// Deferring is not weakening: every constraint is still checked, at COMMIT,
-/// against the finished state. It is the difference between "is this true yet"
-/// and "is this true".
-///
-/// Applies only inside a transaction, and resets when that transaction ends.
+/// Defers foreign keys to COMMIT, because rows arrive unordered within a table
+/// (`projects.parent_id` self-references). Constraints are still checked; applies only inside a
+/// transaction.
 fn defer_foreign_keys(conn: &Connection) -> Result<(), AppError> {
     conn.execute_batch("PRAGMA defer_foreign_keys = ON")?;
     Ok(())
 }
 
-/// When a row last changed, as SQL over `alias`, for the tables that can say.
-///
-/// A table missing here has rows that never change after they are written, or
-/// no timestamp to compare, so arrival order is all there is. Every operand is
-/// wrapped in `datetime()` because two formats coexist (invariant 1), and in
-/// `COALESCE` because `MAX` with a NULL argument is NULL.
+/// When a row last changed, for tables that can say; others only have arrival order. Operands need
+/// `datetime()` (two formats, invariant 1) and `COALESCE` (`MAX` with NULL is NULL).
 fn changed_at_sql(table: &str, alias: &str) -> Option<String> {
     let stamp = |column: &str| format!("COALESCE(datetime({alias}.{column}), '')");
     match table {
@@ -119,18 +85,9 @@ fn changed_at_sql(table: &str, alias: &str) -> Option<String> {
     }
 }
 
-/// Apply a replica's pushed post-images on the hub, in one transaction.
-///
-/// **The newer whole row wins, not the one that arrived last** (invariant 32).
-/// A replica re-sends rows it merely pulled, and the sweep's `>=` re-covers its
-/// boundary second, so a push can carry a copy older than what the hub holds.
-/// Taken at face value, that put a task another machine had finished back to
-/// `queued`, and the next pull told that machine to run it again. An older row
-/// is dropped here and the sender corrects itself on its next pull. The same
-/// second still goes to the arrival, because stamps have no finer resolution.
-///
-/// One transaction because a partially-applied batch is worse than a rejected
-/// one: the sender is told it failed and the receiver keeps half of it.
+/// Applies pushed post-images on the hub in one transaction. **The newer whole row wins, not the
+/// last to arrive** (invariant 32): replicas re-send pulled rows, and a stale one could re-queue a
+/// finished task. Ties go to the arrival.
 pub fn upsert_pushed(
     conn: &mut Connection,
     table: &str,
@@ -218,11 +175,8 @@ fn write_rows(
     Ok(changed)
 }
 
-/// Make this database match `snap`, whole-row.
-///
-/// Upserts run parents-first and deletes run children-first, both following the
-/// declared table order. That ordering is what keeps foreign keys satisfied at
-/// every intermediate step rather than only at the end.
+/// Make this database match `snap`. Upserts run parents-first and deletes children-first, keeping
+/// foreign keys satisfied at every step.
 pub fn apply_snapshot(conn: &mut Connection, snap: &Snapshot) -> Result<ApplyStats, AppError> {
     if snap.schema_version != crate::db::schema::CURRENT_VERSION {
         return Err(AppError::Validation(format!(
@@ -281,11 +235,8 @@ pub(crate) fn apply_snapshot_in_tx(
     Ok(stats)
 }
 
-/// Remove local rows the snapshot does not have.
-///
-/// This is what makes a pull converge rather than only ever growing. It is also
-/// why a PARTIAL snapshot must never reach here: absence would read as deletion
-/// and take the whole database with it.
+/// Removes local rows the snapshot lacks, so a pull converges. A PARTIAL snapshot must never reach
+/// here: absence reads as deletion.
 fn delete_absent(conn: &Connection, table: &str, data: &TableSnapshot) -> Result<usize, AppError> {
     let pk = primary_key(conn, table)?;
     let idx: Vec<usize> = pk
@@ -448,10 +399,8 @@ mod tests {
         assert_eq!(status, "ready_for_review");
     }
 
-    /// A session request's round trip: the hub writes `requested`, the target
-    /// claims it a little later and pushes `dispatched`, which must win; a
-    /// stale re-send of the hub's own `requested` must not undo it. Each
-    /// transition moves a stamp, which is the whole reason this works.
+    /// A session request round trip: the target's `dispatched` must win over a stale re-send of the
+    /// hub's `requested`. Each transition moves a stamp.
     #[test]
     fn a_claimed_session_request_wins_at_the_hub_and_a_stale_copy_cannot_reopen_it() {
         let mut hub = seeded();
@@ -517,12 +466,8 @@ mod tests {
         assert_eq!(status(&hub), "failed");
     }
 
-    /// **The cascade hazard, asserted directly.**
-    ///
-    /// Writing a task's post-image must not touch its comments or tags.
-    /// `INSERT OR REPLACE` would delete the task row to resolve the conflict
-    /// and take all of them with it, and the insert that followed would look
-    /// entirely successful.
+    ///  *The cascade hazard**: writing a task's post-image must not touch its comments or tags,
+    /// *which `INSERT OR REPLACE` would delete.
     #[test]
     fn upserting_a_task_does_not_cascade_away_its_children() {
         let conn = seeded();
@@ -548,12 +493,8 @@ mod tests {
         );
     }
 
-    /// **A nested project may arrive before the area it belongs to.**
-    ///
-    /// `projects.parent_id` references `projects(id)`, and rows travel in
-    /// whatever order the table yields them — so the constraint is satisfied by
-    /// the finished batch and violated part-way through it. Found by pushing a
-    /// real database, where three of nine projects are nested.
+    ///  *A nested project may arrive before its area**, violating `projects.parent_id` part-way
+    /// *through the batch.
     #[test]
     fn a_child_row_may_arrive_before_its_parent() {
         let source = test_conn();
@@ -574,11 +515,8 @@ mod tests {
         assert_eq!(n, 1, "the nesting must survive");
     }
 
-    /// **An identical post-image changes nothing** — the gotcha-#24 guard.
-    ///
-    /// A pull applies the whole database. If every row counted as changed, the
-    /// UI would reset in-progress edits on every reconcile, and the symptom
-    /// would be characters disappearing while typing in Notes.
+    ///  *An identical post-image changes nothing** (gotcha #24), or each pull would discard text
+    /// *being typed.
     #[test]
     fn re_applying_the_same_snapshot_reports_no_change() {
         let mut conn = seeded();

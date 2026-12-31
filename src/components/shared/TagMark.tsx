@@ -3,13 +3,9 @@ import { AGENT_FILED_TAG, DECISION_TAG, STICKY_TAG, tagLabel } from "@/lib/forma
 import { cn } from "@/lib/utils";
 
 /**
- * One tag as it reads inline — on a row and in the detail pane's chips.
- *
- * A label is `#billable` and a person is `@sam`, as before. Two SYSTEM
- * tags render as marks instead (`SYSTEM_TAGS` in `lib/format.ts`): `decision`
- * is a warning-tinted "Decision", because it changes who may act on the task
- * (no agent will take it); `agent-filed` is a bot glyph with the meaning in its
- * title, because it is provenance — worth a glance, not a word.
+ * One tag inline: `#billable`, `@sam`. Two `SYSTEM_TAGS` render as marks: `decision` warns that no
+ * agent
+ * will take it; `agent-filed` is a bot glyph for provenance.
  */
 export function TagMark({ name, className }: { name: string; className?: string }) {
   const lower = name.toLowerCase();

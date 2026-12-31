@@ -1,21 +1,12 @@
 #!/usr/bin/env bash
-# Ship the canonical node to the NAS.
-#
-# Build here, ship the IMAGE. The NAS is a 4-core Celeron; a release build of
-# this workspace there would take the better part of an hour and evict the page
-# cache every other service on the box is using. `docker save | ssh docker load`
-# moves ~40 MB over the LAN instead.
-#
-# Idempotent: re-running rebuilds, re-ships and restarts. It never touches the
-# data directory, so the canonical database survives every redeploy.
+# Ship the canonical node: build here and ship the IMAGE, since a release build on the NAS's
+# Celeron takes too long and hurts other services.
+# Idempotent, and never touches the data directory.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NAS="${CXTASKS_NAS:-nas}"
-# Every other stack on this NAS lives under /volume2/docker, and that is also
-# the only one of the two volumes the `cx` account can write to — /volume1 is
-# root-owned. Trust `df -h /volume2` over DSM's number: btrfs subvolume metadata
-# inflates what the UI reports.
+# /volume2 is the only volume `cx` can write. Trust `df -h /volume2` over DSM's number.
 REMOTE_DIR=/volume2/docker/cxtasks
 DOCKER=/usr/local/bin/docker
 PORT=18870

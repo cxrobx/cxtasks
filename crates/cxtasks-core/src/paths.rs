@@ -1,24 +1,7 @@
-//! One place that resolves every shared on-disk location.
-//!
-//! Three processes share this app's state — the Tauri app, `cxtasks-mcp`, and
-//! `cxtasks-runner`. cxmail resolved `dirs::data_dir()/com.cxmail.app/...`
-//! independently in each binary, which works but drifts. Everything here is
-//! derived from one constant.
-//!
-//! # The override, and why there is exactly one
-//!
-//! [`ENV_DATA_DIR`] moves the whole root. It exists because this crate is being
-//! split so its non-UI half can run somewhere that has no
-//! `~/Library/Application Support` — a Linux container, or a second machine —
-//! and because a test that wants a throwaway data dir currently has nowhere to
-//! put one.
-//!
-//! It overrides the **root**, never an individual path, and that is the whole
-//! point. `CXTASKS_DB_PATH` + `CXTASKS_ATTACHMENTS_DIR` + `CXTASKS_SESSIONS_DIR`
-//! would be exactly the drift this module exists to prevent: a container whose
-//! database is on the persistent volume and whose attachments are in the
-//! ephemeral layer, with nothing on screen saying so. One knob moves everything
-//! together, or nothing moves.
+//! Every shared on-disk location derives from one constant, since the app, `cxtasks-mcp` and
+//! `cxtasks-runner` share state.
+//! [`ENV_DATA_DIR`] overrides the **root**, never an individual path, so database, attachments and
+//! sessions can't end up split across volumes.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -28,17 +11,8 @@ pub const BUNDLE_ID: &str = "com.cxtasks.app";
 /// Moves the entire app-data root. See the module note.
 pub const ENV_DATA_DIR: &str = "CXTASKS_DATA_DIR";
 
-/// The root, as a pure function of the environment variable's value.
-///
-/// Pure on purpose. `app_data_dir` is memoized in a process-wide `OnceLock` and
-/// the environment is process-global, so a test that set `CXTASKS_DATA_DIR` and
-/// called the real resolver would race every other test in the binary — and
-/// would race *intermittently*, which is the worst kind. Taking the value as an
-/// argument means the override's behaviour is testable with no mutation at all.
-///
-/// An empty value reads as absent rather than as "the root is `""`", because an
-/// unset variable and one set to nothing are the same intent, and the latter is
-/// what a shell script produces when a substitution comes back empty.
+/// Pure on the env value so tests don't mutate process-global env (`app_data_dir` is memoized and
+/// would race). An empty value reads as absent.
 fn root_from(env_value: Option<std::ffi::OsString>) -> PathBuf {
     match env_value {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -57,11 +31,8 @@ fn root_is_overridden() -> bool {
     std::env::var_os(ENV_DATA_DIR).is_some_and(|v| !v.is_empty())
 }
 
-/// `~/Library/Application Support/com.cxtasks.app`, or [`ENV_DATA_DIR`].
-///
-/// **Memoized deliberately.** The environment is read once per process, so a
-/// variable changed mid-flight cannot move the database out from under a
-/// migration that is halfway through it.
+/// `~/Library/Application Support/com.cxtasks.app`, or [`ENV_DATA_DIR`]. **Memoized deliberately**,
+/// so the database can't move mid-migration.
 pub fn app_data_dir() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(resolve_root).clone()
@@ -71,11 +42,8 @@ pub fn db_path() -> PathBuf {
     app_data_dir().join("cxtasks.db")
 }
 
-/// Host-local TypeSafe API credential used by the optional Jev integration.
-///
-/// A file rather than `app_meta`: settings may be synced deliberately, while a
-/// bearer token must never enter a snapshot or an intent payload. The writer
-/// in `jev` creates it owner-only on Unix.
+/// A file rather than `app_meta`, because a bearer token must never enter a sync snapshot or intent
+/// payload. `jev` creates it owner-only on Unix.
 pub fn jev_api_key_path() -> PathBuf {
     app_data_dir().join("typesafe-api-key")
 }
@@ -93,34 +61,16 @@ pub fn socket_path() -> PathBuf {
     app_data_dir().join("ipc.sock")
 }
 
-/// One of this app's other binaries, resolved beside the running one.
-///
-/// In production all three sit together in `CXTasks.app/Contents/MacOS`; under
-/// `tauri dev` they are siblings in `target/debug`. Here rather than in each
-/// caller for the reason the rest of this module exists (invariant 8): the
-/// runner needs `cxtasks-mcp` and `launchd` needs `cxtasks-runner`, and two
-/// hand-rolled copies of "parent of current_exe" is exactly the drift this file
-/// prevents. Returns a path that may not exist — callers check, because
-/// "the binary wasn't copied into the bundle" is a real and recurring state
-/// (gotcha #5).
+/// Another of this app's binaries, beside the running one (invariant 8). The path may not exist;
+/// callers must check (gotcha #5).
 pub fn sibling_binary(name: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     exe.parent().unwrap_or(std::path::Path::new(".")).join(name)
 }
 
-/// The same helper inside the INSTALLED app bundle, if CXTasks is installed.
-///
-/// The counterpart to [`sibling_binary`], and it exists for exactly one reason:
-/// macOS attributes a notification to the bundle the POSTING PROCESS lives in.
-/// A `tauri dev` build is a bare binary in `target/debug`, so it has no bundle
-/// to be attributed to and its banners came out branded "Script Editor" — the
-/// osascript host that posted them on its behalf. Borrowing the installed
-/// bundle's identity for the half-second it takes to post is the only way an
-/// unbundled build can put a banner on screen under our own name and icon.
-///
-/// `/Applications` first, then a per-user install. `None` means CXTasks has
-/// never been installed, which is a real state on a fresh checkout — the caller
-/// falls back rather than failing.
+/// The helper inside the INSTALLED app bundle, because macOS attributes a notification to the
+/// posting process's bundle and a `tauri dev` binary has none.
+/// `/Applications` first, then per-user; `None` means never installed, and the caller falls back.
 pub fn installed_binary(name: &str) -> Option<PathBuf> {
     let roots = [
         PathBuf::from("/Applications/CXTasks.app"),
@@ -164,38 +114,17 @@ pub fn attachments_incoming_dir() -> PathBuf {
 /// The subdirectory's name, so the two places that build the path agree.
 pub const ATTACHMENTS_INCOMING: &str = ".incoming";
 
-/// Which MCP servers THIS machine can provide, as `{ "name": "cmd args" }`.
-///
-/// A file rather than a compiled-in path, because where the vault MCP lives is
-/// a fact about one machine — `~/Projects/vault-mcp/.venv/bin/python` on this
-/// Mac, a mounted path in a container — and a default baked into shipped source
-/// would be wrong everywhere but here.
-///
-/// Beside the database rather than in a dotfile, so it moves with
-/// `CXTASKS_DATA_DIR` like everything else (invariant 8) and a throwaway root
-/// gets a throwaway server list. Host-local by construction: it is never in
-/// `sync::tables`, because "where a binary lives" must not travel to a machine
-/// where that path means nothing.
-///
-/// Absent is the normal case and grants nothing. See [`crate::mcp_registry`]
-/// for why an empty grant is the safe default rather than an unfinished one.
+/// This machine's MCP servers, as `{ "name": "cmd args" }`. Beside the database (invariant 8) and
+/// never in `sync::tables`, since a binary path means nothing elsewhere.
+/// Absent is normal and grants nothing (see [`crate::mcp_registry`]).
 pub fn mcp_servers_path() -> PathBuf {
     app_data_dir().join("mcp-servers.json")
 }
 
-/// Where a task's `script:<name>` tripwire is resolved.
-///
-/// Beside `mcp-servers.json`, and for the same reason: which executables exist
-/// on a machine is a fact about that machine. A task row carries only a NAME
-/// (`tasks.tripwire = "script:pocketbuddy-first-user"`), never a path and never
-/// a command line, so a row synced from the phone can name a script only the
-/// Mac has — and the Mac's runner is the only thing that will ever look here.
-/// Under the data root so `CXTASKS_DATA_DIR` moves it with everything else
-/// (invariant 8), which is also what lets a test point it at a temp directory.
-///
-/// The directory is trusted: anything in it runs unattended. `tripwire::script_path`
-/// refuses symlinks and anything that canonicalizes outside it, so a name can
-/// never reach a file the user did not put here on purpose.
+/// Where `script:<name>` tripwires resolve. A task row carries only a NAME, never a path or
+/// command.
+/// The directory is trusted and runs unattended; `tripwire::script_path` refuses symlinks and
+/// anything canonicalizing outside it.
 pub fn tripwires_dir() -> PathBuf {
     app_data_dir().join("tripwires")
 }
@@ -203,14 +132,8 @@ pub fn tripwires_dir() -> PathBuf {
 /// Names an alternative mirror store, for a container that mounts one.
 pub const ENV_MIRRORS_DIR: &str = "CXTASKS_MIRRORS_DIR";
 
-/// Where bare mirrors of other machines' repos live.
-///
-/// Its own env var rather than a subdirectory of the data dir, because on a
-/// remote host the two want opposite mount options: the data dir is written
-/// constantly, and `/mirrors` is mounted **read-only** so that a run
-/// materialized from it cannot corrupt the source everybody shares.
-/// `git clone --shared` is what makes read-only workable — the clone borrows
-/// the object store instead of copying it.
+/// Bare mirrors of other machines' repos. Its own env var because on a remote host `/mirrors` is
+/// mounted **read-only** while the data dir is writable; `git clone --shared` makes that work.
 pub fn mirrors_dir() -> PathBuf {
     match std::env::var_os(ENV_MIRRORS_DIR) {
         Some(v) if !v.is_empty() => PathBuf::from(v),
@@ -218,11 +141,8 @@ pub fn mirrors_dir() -> PathBuf {
     }
 }
 
-/// The throwaway working tree for one run, materialized from a mirror.
-///
-/// Per RUN, not per task: two runs of one task must not share a directory, for
-/// the same reason they must not share a checkpoint ref. Under the data dir
-/// because that is the one place a container is guaranteed to have writable.
+/// Working tree for one run. Per RUN, not per task, so two runs never share a directory. Under the
+/// data dir because a container can always write there.
 pub fn run_workspace(run_id: &str) -> PathBuf {
     let safe: String = run_id
         .chars()
@@ -231,11 +151,8 @@ pub fn run_workspace(run_id: &str) -> PathBuf {
     app_data_dir().join("runs").join(safe)
 }
 
-/// **Global kill switch for background runs.** Presence of this file stops the
-/// runner at its next tick. Deliberately a file, not a DB row or a UI toggle:
-/// it has to be trippable from a terminal without launching the app, while a
-/// run is in flight.
-///
+///  *Global kill switch for background runs**: the runner stops at its next tick while this file
+/// *exists. A file so it can be tripped from a terminal mid-run.
 /// `touch ~/Library/Application\ Support/com.cxtasks.app/STOP_BACKGROUND`
 pub fn kill_switch_path() -> PathBuf {
     app_data_dir().join("STOP_BACKGROUND")
@@ -245,19 +162,9 @@ pub fn background_paused() -> bool {
     kill_switch_path().exists()
 }
 
-/// **Per-run cancel flag.** Presence of this file stops ONE in-flight run at
-/// the runner's next 250ms poll.
-///
-/// A file for the same reasons the global switch above is one, plus a third
-/// that decides it here. The app and the runner are separate processes, so the
-/// app cannot signal the child directly. The obvious alternative — a
-/// `cancel_requested` column the poll loop reads — would put a SQLite read on
-/// that loop every 250ms for every live run, and `process.rs` is deliberately
-/// free of DB access: its own comment warns that a busy DB must never stall the
-/// path that drains the child's pipes, because a full pipe deadlocks the child.
-/// A `stat` cannot take a lock. It also means this needs no migration —
-/// `cancelled` has been a valid `task_runs` status since the table existed and
-/// simply had nothing writing it.
+/// **Per-run cancel flag**: the runner stops that run at its next 250ms poll.
+/// A file, not a DB column, because `process.rs` must stay free of DB access: a busy DB stalling
+/// pipe draining would deadlock the child.
 pub fn cancel_flag_path(run_id: &str) -> PathBuf {
     app_data_dir().join(format!("CANCEL_{run_id}"))
 }
@@ -283,13 +190,8 @@ pub fn clear_cancel(run_id: &str) {
     let _ = std::fs::remove_file(cancel_flag_path(run_id));
 }
 
-/// `~/Library/Logs/CXTasks` — the one path NOT derived from the root, because
-/// macOS wants logs in a place of its own choosing and the LaunchAgent plist
-/// names it literally.
-///
-/// When [`ENV_DATA_DIR`] is set there is no such place to want, so logs join
-/// the rest of the state under the root. That keeps the override's promise:
-/// everything moves together.
+/// `~/Library/Logs/CXTasks`, which the LaunchAgent plist names literally. With [`ENV_DATA_DIR`]
+/// set, logs move under the root.
 pub fn log_dir() -> PathBuf {
     if root_is_overridden() {
         return app_data_dir().join("logs");
@@ -303,11 +205,7 @@ pub fn log_dir() -> PathBuf {
 mod tests {
     use super::*;
 
-    /// Invariant 8, as a relationship rather than a literal.
-    ///
-    /// This half holds whether or not the root was overridden, which is exactly
-    /// what makes it the useful half: it says every shared path derives from
-    /// one place, without asserting where that place is.
+    /// Invariant 8: every shared path derives from one root, overridden or not.
     #[test]
     fn paths_share_one_parent() {
         let root = app_data_dir();
@@ -325,12 +223,8 @@ mod tests {
         }
     }
 
-    /// The literal shape, which only holds when nothing overrode the root.
-    ///
-    /// Split out from the relationship test above rather than deleted: the
-    /// default layout is still the one every documented `sqlite3` incantation
-    /// in `.claude/rules/database.md` depends on, so it is worth pinning — just
-    /// not worth failing a container's test run over.
+    /// The default layout, only when the root isn't overridden. The `sqlite3` incantations in
+    /// `.claude/rules/database.md` depend on it.
     #[test]
     fn the_default_root_is_the_bundle_id_under_application_support() {
         if std::env::var_os(ENV_DATA_DIR).is_some() {
@@ -354,12 +248,8 @@ mod tests {
         );
     }
 
-    /// Absent and empty are the same intent.
-    ///
-    /// A shell substitution that comes back empty (`CXTASKS_DATA_DIR=$UNSET`)
-    /// must not resolve the root to `""`, which would put the database in the
-    /// process's working directory — silently, and somewhere different for
-    /// every caller.
+    /// Empty equals absent: `CXTASKS_DATA_DIR=$UNSET` must not put the database in the working
+    /// directory.
     #[test]
     fn an_empty_override_reads_as_absent_not_as_the_current_directory() {
         let default = root_from(None);
@@ -367,13 +257,8 @@ mod tests {
         assert!(default.ends_with(BUNDLE_ID));
     }
 
-    /// A name that isn't in the installed bundle must read as "no install",
-    /// not as a path that fails later at spawn time.
-    ///
-    /// The notification router branches on exactly this: `Some` means run that
-    /// executable to post the banner, `None` means fall back to osascript. A
-    /// path that merely doesn't exist yet would send it to spawn a ghost and
-    /// report a failure indistinguishable from a real one (gotcha #34).
+    /// A name not in the installed bundle must be `None`, so the notification router falls back to
+    /// osascript instead of spawning a ghost (gotcha #34).
     #[test]
     fn an_absent_bundled_binary_reads_as_no_install() {
         assert!(installed_binary("cxtasks-not-a-real-binary").is_none());

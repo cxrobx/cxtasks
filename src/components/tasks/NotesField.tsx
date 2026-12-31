@@ -4,12 +4,8 @@ import { cn } from "@/lib/utils";
 import { useImagePaste } from "@/hooks/useImagePaste";
 
 /**
- * The FLOOR a long note opens at, in px. Notes arrive from `file_task` and
- * `/cxtasks:breakdown` as whole briefs — the one in the screenshot that
- * prompted this is a page of prose and a GFM table — so an uncapped box turns
- * the detail pane into one long scroll with Subtasks and the comment log pushed
- * off the end. A long note opens at `openingHeight` — down to the bottom of the
- * visible pane — and this is only what it never goes below.
+ * The FLOOR in px for how a long note opens (see `openingHeight`); uncapped, long briefs make the
+ * pane one long scroll.
  */
 const DEFAULT_HEIGHT = 260;
 
@@ -18,16 +14,9 @@ const DEFAULT_HEIGHT = 260;
 const ROOM_BELOW = 215;
 
 /**
- * The height a long note opens at: down to the bottom of the visible pane.
- *
- * Since the property strip replaced the field grid, Notes starts right under
- * the title, and a fixed 260px left most of a laptop window empty beneath a
- * note that scrolled inside its box. Filling the space that is actually there
- * — measured, not a bigger constant — suits every window height: a larger
- * constant overshoots a short window and still undershoots a tall one.
- * Measured against the nearest scrolling ancestor, so it is the PANE's bottom
- * edge, not the window's. With no scroller above it there is no pane to fill,
- * and it opens at the floor.
+ * The height a long note opens at: down to the bottom of the nearest scrolling ancestor (the PANE,
+ * not the window).
+ * With no scroller it opens at the floor.
  */
 function openingHeight(el: HTMLElement): number {
   let scroller: HTMLElement | null = el.parentElement;
@@ -45,31 +34,12 @@ function openingHeight(el: HTMLElement): number {
 const MIN_HEIGHT = 96;
 
 /**
- * Notes, rendered as markdown until you click into it.
- *
- * Notes is the task's *definition*, and most of them are written by an agent in
- * markdown, so the field spent its life printing `##` and pipe-tables as
- * literal syntax. Rendering goes through the app's single `Markdown` surface
- * (no `rehype-raw`, links hand off to the OS) — a second renderer here is how
- * the same string starts looking different in two panes.
- *
- * **The WRAPPER owns the height, not the textarea.** Both modes render inside
- * one element that stays mounted across the swap, so the grip you drag in
- * preview is the same grip, at the same height, once you are typing. Giving
- * each mode its own resizable box instead means every click into the note
- * resets a height you deliberately set. The height is *pinned* rather than
- * capped for the reason spelled out in `RunResult`: the UA resizer works by
- * writing an inline `height`, which a `max-height` then clamps, so a capped box
- * grows by nothing however far you drag and the grip reads as broken.
- *
- * **The draft is committed by `leave()`, not by the textarea's `onBlur`**
- * (gotcha #24). Blur happens to fire on the ordinary click-away, but the
- * textarea also unmounts when Escape is pressed or the pane switches tasks, and
- * a focused element that is removed from the DOM does not reliably fire blur.
- * The commit would be skipped, `updated_at` would bump on some later write, and
- * the draft-reset effect in `TaskDetailForm` would erase what you typed —
- * minutes after the fact, looking unrelated. Every path out of edit mode goes
- * through `leave()`.
+ * Notes, rendered as markdown until clicked, through the single `Markdown` surface.
+ * The WRAPPER owns a *pinned* height, not the textarea, so a dragged size survives the swap (see
+ * `RunResult`).
+ * Every path out of edit mode must go through `leave()`, not `onBlur`: an unmounted textarea may
+ * not fire blur
+ * and the draft is later erased (gotcha #24).
  */
 export function NotesField({
   value,
@@ -91,11 +61,8 @@ export function NotesField({
   const boxRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   /**
-   * Where the pointer went down, so a resize DRAG that happens to end inside
-   * the preview isn't mistaken for a click into the editor. Letting go of the
-   * grip fires a click on whatever is under the cursor, and the grip sits in
-   * the box's own bottom-right corner — so without this, every resize opens the
-   * editor and throws away the render you were resizing to read.
+   * Where the pointer went down, so a resize drag ending inside the preview isn't taken as a click
+   * into the editor.
    */
   const pressedAt = useRef<{ x: number; y: number } | null>(null);
 
@@ -111,11 +78,9 @@ export function NotesField({
 
   const enter = () => {
     const el = boxRef.current;
-    // Pin the height the preview is currently at before the textarea replaces
-    // it. `h-full` needs a definite parent height to resolve against, and
-    // measuring after the swap would mean measuring the collapsed box.
-    // `offsetHeight` is 0 for a box that isn't laid out yet; pinning that
-    // would collapse the field to nothing the moment it is clicked.
+    // Pin the preview height before the textarea replaces it (`h-full` needs a definite parent
+    // height).
+    // Skip `offsetHeight` 0, which would collapse the field.
     if (el && !el.style.height && el.offsetHeight > 0) {
       el.style.height = `${el.offsetHeight}px`;
     }
@@ -170,17 +135,9 @@ export function NotesField({
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               e.preventDefault();
-              // **Escape COMMITS, it does not discard** — deliberately unlike
-              // the blocked-reason field, where Escape abandons a staged
-              // status. Notes is a page of prose, not a one-line staging
-              // decision, and there is no discard on the mouse path to be
-              // consistent with: clicking away saves. A keystroke that threw
-              // away a note because it usually means "cancel" is gotcha #16's
-              // lesson in a new field.
-              //
-              // Blurring rather than calling `leave()` directly keeps one exit
-              // path: the blur handler runs it, and focus lands somewhere sane
-              // instead of being orphaned on an unmounting element.
+              //  *Escape COMMITS, it does not discard**, unlike the blocked-reason field: clicking
+              // *away saves too (gotcha #16).
+              // Blur rather than call `leave()`, to keep one exit path and sane focus.
               textareaRef.current?.blur();
             }
           }}
@@ -190,10 +147,8 @@ export function NotesField({
           placeholder="Notes — markdown renders when you click away"
         />
       ) : value.trim() ? (
-        // `reflow` + `breaks` are Notes-only: a person types here as often as
-        // an agent does, and a long unbroken paragraph or a note with hand-
-        // pressed Returns should both read as the author meant, not as one
-        // block. See the props on `Markdown`.
+        // `reflow` + `breaks` are Notes-only, since people type here as often as agents (see the
+        // props on `Markdown`).
         <Markdown className="text-content" reflow breaks>
           {value}
         </Markdown>

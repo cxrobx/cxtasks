@@ -17,12 +17,9 @@ import {
 } from "@/types/task";
 
 /**
- * The state chip's words and colour. The chip reports what the CLOCK says, so
- * every label here is a fact rather than a claim — see `ActivityState`.
- *
- * `empty` is deliberately not `dormant`: "you have left this project" and "this
- * project has never begun" are different sentences, and rendering a brand-new
- * project as abandoned is the accusation-by-default the health dot used to make.
+ * The state chip reports what the CLOCK says (see `ActivityState`). `empty` is deliberately not
+ * `dormant`:
+ * a project that never began must not read as abandoned.
  */
 const ACTIVITY_STYLE: Record<ActivityState, string> = {
   active: "text-success bg-success/13",
@@ -32,14 +29,9 @@ const ACTIVITY_STYLE: Record<ActivityState, string> = {
 };
 
 /**
- * **An area never wears warning colour for being quiet.**
- *
- * The state comes from the clock and is the same either way, but what it MEANS
- * is not: a finite project untouched for a week is drifting, an area untouched
- * for a week is a week you spent elsewhere. Colouring both amber is how a board
- * ends up permanently yellow and stops being read at all — the precise failure
- * the health dot already had. So an area's quiet is neutral, and only a project
- * gets the warning.
+ *  *An area never wears warning colour for being quiet.** An area's quiet is time spent elsewhere,
+ * *so only
+ * a project gets the warning; otherwise the board is permanently amber and stops being read.
  */
 function activityStyle(row: BoardRow): string {
   if (row.kind === "area" && row.activity !== "active") {
@@ -60,13 +52,8 @@ function activityLabel(row: BoardRow): string {
 }
 
 /**
- * Fourteen bars, one per local day, oldest first.
- *
- * Heights are scaled against the row's own busiest day, not a global maximum:
- * the question each strip answers is "what is this project's rhythm", and one
- * 40-event day in another project would otherwise flatten every bar here to
- * nothing. A day with events is never shorter than 3px, so "a little happened"
- * and "nothing happened" can never render identically.
+ * Fourteen bars, one per local day, oldest first, scaled to the row's own busiest day.
+ * A day with events is never shorter than 3px.
  */
 function ActivityStrip({ strip }: { strip: number[] }) {
   const peak = Math.max(...strip, 1);
@@ -121,11 +108,8 @@ export function GsdBoard() {
     // overflows the grid row and never becomes scrollable (gotcha #10).
     <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {/* Areas carry their projects; a project belonging to no area follows
-            under its own heading. Same shape as the sidebar, and for the same
-            reason — an area's numbers already INCLUDE its projects, so the
-            indented rows are what makes the top line legible instead of a
-            total you have to take on faith. */}
+        {/* Projects belonging to no area follow under their own heading. An area's numbers already
+            INCLUDE its projects. */}
         {/* Areas nest to any depth, so this is a tree walk from the top-level
             areas; each node renders under its parent, once. */}
         {board
@@ -290,10 +274,8 @@ function BoardRowView({ row, depth = 0 }: { row: BoardRow; depth?: number }) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-content-faint">
-            {/* FIRST, and the only count with a filled chip: a finished run
-                nobody has looked at is the one thing on this board the reader
-                does not already know. Everything else is a number; this is a
-                thing to do. */}
+            {/* FIRST, and the only filled chip: a finished run nobody has looked at is something to
+                do, not just a number. */}
             {row.in_review_count > 0 && (
               <span className="rounded bg-success/13 px-1.5 py-px font-medium tabular-nums text-success">
                 {row.in_review_count} waiting on you
@@ -317,10 +299,8 @@ function BoardRowView({ row, depth = 0 }: { row: BoardRow; depth?: number }) {
               <span className="tabular-nums">{row.created_this_week} filed</span>
             )}
 
-            {/* Garnish, not headline: the written update is reported when it
-                exists and its absence says nothing. The old line printed
-                "never reported on" in warning colour, which described a
-                reporting habit rather than the project. */}
+            {/* The written update is shown when it exists; its absence is deliberately not warned
+                about. */}
             {row.last_update && (
               <span className="min-w-0 truncate text-content-muted">
                 <span className="text-content-faint">{age} ago: </span>
@@ -340,10 +320,8 @@ function BoardRowView({ row, depth = 0 }: { row: BoardRow; depth?: number }) {
               {row.next_task_title}
             </p>
           ) : (
-            // A project that is MOVING with nothing filed is a real state the
-            // old board could not express — it read as an empty project. The
-            // next step exists, it just isn't written down anywhere the board
-            // can see, and saying so is more useful than saying nothing.
+            // A project can be MOVING with nothing filed; say the next step isn't written down
+            // rather than show it as empty.
             row.activity === "active" &&
             row.open_count === 0 && (
               <p className="truncate text-[11px] italic text-content-faint">

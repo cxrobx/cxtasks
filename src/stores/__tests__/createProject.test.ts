@@ -1,12 +1,4 @@
-/**
- * Creating an area or project lands you in it.
- *
- * The sidebar only draws a node with open work, or the one you are standing
- * in. A node that was just made has no work, so if creating it did not also
- * select it, the row you just typed would appear nowhere — the field closes
- * and nothing seems to have happened. Selecting it is also what makes the
- * next capture file there.
- */
+/** A new node has no work, so creating it must also select it or the row appears nowhere. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useTaskStore } from "@/stores/taskStore";

@@ -1,31 +1,8 @@
-//! `cxtasks-runner` — drains queued background tasks.
-//!
-//! Normally installed as a LaunchAgent (`com.cxtasks.app.runner`) and left
-//! alone. Flags for operating it by hand:
-//!   --once      run a single tick and exit (what the tests use)
-//!   --status    print the gate decision and exit, changing nothing
-//!   --health    one line, exit 0 or 1 — for a container healthcheck
-//!   --dry-run   claim, materialize, build the argv, print the prompt, roll the
-//!               claim back, spawn nothing. How a new host gets validated
-//!               without spending a token.
-//!   --sync-now  reconcile with the peer once and exit — the shell's way in.
-//!   --prose-audit  score the last seven days of agent-written notes, comments
-//!               and results with the MCP's render check; print the evidence
-//!               and exit 0 when enough of them would lose text or read as a
-//!               wall, 1 when not. That is the `script:` tripwire contract, so
-//!               the weekly check is a two-line shim in the tripwires directory
-//!               that execs this — the scoring lives in ONE place
-//!               (`cxtasks_core::prose`), not in a script beside it.
-//!
-//! `--sync-now` lives HERE rather than being a verb, because `sync_now` is in
-//! `api::HOST_LOCAL` and is refused over `/rpc` on purpose: routed through a
-//! server it would configure the server. That refusal is right and it left the
-//! shell with no route at all — during the investigation that produced this
-//! flag, triggering one reconcile took a throwaway `cargo run --example` that
-//! opened `paths::db_path()` by hand. This binary is already installed beside
-//! the app, already resolves the same database, and already runs unattended.
-//!
-//! The kill switch is a file, so stopping it never requires this binary:
+//! `cxtasks-runner` drains queued background tasks, normally as LaunchAgent
+//! `com.cxtasks.app.runner`. Flags: --once (one tick), --status, --health (exit 0/1), --dry-run (no
+//! spawn), --sync-now (reconcile and exit; `sync_now` is `HOST_LOCAL`), --prose-audit (`script:`
+//! tripwire exit contract, scoring in `cxtasks_core::prose`).
+//! Kill switch, no binary needed:
 //!   touch ~/Library/Application\ Support/com.cxtasks.app/STOP_BACKGROUND
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,10 +11,8 @@ use std::time::Duration;
 
 use cxtasks_core::{db, paths, runner};
 
-/// The weekly formatting audit, in the `script:` tripwire's exit-code
-/// contract: 0 = tripped (stdout is the evidence), 1 = not yet, 2 = error.
-/// A failure exits 2 explicitly: returning it through `main` would exit 1,
-/// which the tripwire reads as "not yet" and the failure would go unseen.
+/// `script:` tripwire exit codes: 0 tripped (stdout is evidence), 1 not yet, 2 error. Failures must
+/// exit 2 explicitly, since `main`'s exit 1 would read as "not yet".
 fn prose_audit_once(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     const WINDOW_DAYS: i64 = 7;
     let audit = match cxtasks_core::prose::audit(conn, WINDOW_DAYS) {
@@ -54,15 +29,9 @@ fn prose_audit_once(conn: &rusqlite::Connection) -> anyhow::Result<()> {
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    // `runner::finish_run` posts its "run finished" banner through the
-    // platform-neutral hook now, so this binary has to say what platform it is.
-    // Without this line the LaunchAgent would still drain runs correctly and
-    // silently stop notifying — the kind of regression nobody files a bug about
-    // because nothing appears to be broken.
-    // A helper binary may NOT talk to UNUserNotificationCenter — gotcha #34
-    // says the attempt terminates the process. `HelperNotifier` spawns
-    // `cxtasks --notify` instead, which is `std::process::Command` and nothing
-    // else, and is why this binary can live in the neutral crate at all.
+    // Set the platform notifier, or runs drain but silently stop notifying. A helper binary may
+    // NOT call UNUserNotificationCenter (it terminates the process, gotcha #34), so
+    // `HelperNotifier` spawns `cxtasks --notify`.
     cxtasks_core::notify::set_notifier(Box::new(cxtasks_core::notify_helper::HelperNotifier));
     #[cfg(target_os = "macos")]
     cxtasks_core::platform::set_drain_probe(Box::new(cxtasks_core::launchd::is_installed));
@@ -120,18 +89,8 @@ fn main() -> anyhow::Result<()> {
         return prose_audit_once(&conn);
     }
 
-    // A run left `running` by a crash occupies a concurrency slot forever, so
-    // this must happen before the gate is ever consulted. The cutoff is no
-    // longer passed in — `sweep_abandoned` derives it from the configured
-    // timeout itself, so there is one place the policy lives rather than one
-    // per call site.
-    //
-    // `initialize` above already swept, and this is not redundant: it re-reads
-    // after migrations have run, and `--status` below reports the gate, which
-    // would otherwise print a slot count including rows that are about to be
-    // reclaimed. The real ongoing recovery is in `runner::tick`, which sweeps
-    // every pass — startup-only reaping cannot help a runner that stays up for
-    // days and loses track of a run without dying.
+    // A `running` run left by a crash holds a slot forever, so sweep before consulting the gate
+    // (again after migrations, so `--status` is accurate). Ongoing recovery is in `runner::tick`.
     let settings = db::meta::budget_settings(&conn);
     match db::runs::sweep_abandoned(&conn) {
         Ok(0) => {}
@@ -196,10 +155,8 @@ fn main() -> anyhow::Result<()> {
             Err(e) => println!("check tokens:  unreadable ({e})"),
         }
         println!("gate:          {gate:?}");
-        // The free lane's own line: armed tripwires, how many the next tick
-        // would evaluate, and how many are mid-attempt. Printed even when the
-        // gate is closed, because a closed BUDGET gate does not stop scripts —
-        // only the switches do.
+        // Tripwire counts, printed even when the gate is closed, since a closed budget gate
+        // doesn't stop scripts.
         match db::tripwires::counts(&conn) {
             Ok(c) => println!(
                 "tripwires:     {} armed · {} due now ({} held elsewhere) · {} leased{}",
@@ -222,12 +179,9 @@ fn main() -> anyhow::Result<()> {
             Err(e) => println!("sessions:      unreadable ({e})"),
         }
 
-        // Which agents THIS binary can actually reach. Printed from the runner
-        // rather than the app because that is the process whose environment
-        // matters: the app inherits a login session's PATH and the LaunchAgent
-        // does not, so "Codex works in the app" is not evidence that the runner
-        // can spawn it (gotcha #19). This is the check to run after installing
-        // and before enabling the first Codex task.
+        // Which agents THIS binary can reach: the LaunchAgent lacks the login PATH, so working in
+        // the app proves nothing (gotcha #19). Run after installing and before enabling the first
+        // Codex task.
         println!("executors:");
         for executor in cxtasks_core::executor::BackgroundExecutor::ALL {
             let provider = runner::Provider::for_executor(executor);
@@ -252,23 +206,15 @@ fn main() -> anyhow::Result<()> {
         paths::kill_switch_path().display()
     );
 
-    // The control loop runs on its OWN connection and its own thread, because
-    // its whole value is being prompt: a Stop pressed while a 20-second tick is
-    // mid-spawn must not wait for that tick to finish. Sharing the drain loop's
-    // connection would put it behind exactly the work it may need to interrupt.
-    //
-    // Not started for `--once`, which is a synchronous "do one batch" used by
-    // tests and by hand — a background thread writing heartbeats would outlive
-    // the assertion it was meant to be independent of.
+    // The control loop has its own connection and thread so Stop isn't delayed by a tick
+    // mid-spawn. Not started for `--once`.
     if !once {
         std::thread::spawn(|| {
             let conn = match runner::open_db() {
                 Ok(c) => c,
                 Err(e) => {
-                    // Fatal to the control loop, not to the runner. Draining
-                    // still works; what is lost is prompt cancellation and this
-                    // host appearing alive, and saying so is better than a
-                    // silent half-working runner.
+                    // Fatal only to the control loop: draining works, but prompt cancellation and
+                    // host heartbeat are lost.
                     log::error!("control loop could not open the database ({e}); \
                                  cancels and heartbeats are OFF for this process");
                     return;
@@ -304,10 +250,8 @@ fn main() -> anyhow::Result<()> {
             }
             std::thread::sleep(Duration::from_secs(3));
         });
-        // Every 3 s, but a full reconcile only for a reason
-        // (`auto::quick_pass`): the old backstop, run activity or a task filed here, or work
-        // queued on the hub that this replica hasn't pulled — which is what
-        // makes a request from the phone start in seconds, not minutes.
+        // Check every 3 s, reconciling fully only for a reason (`auto::quick_pass`), so phone
+        // requests start in seconds.
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_secs(cxtasks_core::sync::auto::QUICK_TICK_SECONDS));
             let mut conn = match runner::open_db() {
@@ -345,12 +289,8 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Reconcile with the peer once, print what moved, and exit.
-///
-/// The same `sync::auto::now` the app's five-minute loop and its Settings
-/// button call — so a reconcile run from a shell to debug the automatic one is
-/// actually exercising the automatic one, rather than a second implementation
-/// that might not share the bug.
+/// Reconcile once and exit, using the same `sync::auto::now` as the app, so shell debugging
+/// exercises the real path.
 fn reconcile_once(mut conn: rusqlite::Connection) -> anyhow::Result<()> {
     let report = cxtasks_core::sync::auto::now(&mut conn)?;
     println!(
@@ -378,28 +318,11 @@ fn reconcile_once(mut conn: rusqlite::Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One line and an exit code, for a container healthcheck.
-///
-/// # What it asserts, and the one that is not obvious
-///
-/// Reaching the database and having a usable executor are the expected checks.
-/// The third is the one worth having: **this process's `$HOME` must carry no
-/// `permissions.allow` rules.**
-///
-/// Invariant 7 rests on `--disallowedTools` beating the settings file, but
-/// `--allowedTools` is ADDITIVE over `~/.claude/settings.json`, and Chris's
-/// holds ~70 rules including `Bash(bash:*)` and `Bash(git push:*)`. A container
-/// is given a dedicated empty `$HOME` precisely so those rules are absent. That
-/// is a property of a deployment, and deployments drift — somebody mounts the
-/// real home to fix something and forgets. Asserting it here means the container
-/// reports unhealthy instead of quietly running unattended agents with a shell.
-///
-/// **On the Mac the same rules are a NOTE, not a failure** (`home_rules_verdict`).
-/// The Mac runner is Chris's own login with his real settings by design, and the
-/// tiers hold there because `--disallowedTools` beats the allow list. A check
-/// that fails on every Mac run is one you learn to ignore — including on the
-/// host where it matters. The split is by OS, not by an env var, so a container
-/// cannot drift out of the strict branch by losing a setting.
+/// Container healthcheck: db, usable executor, and this `$HOME` must carry no `permissions.allow`
+/// rules. `--allowedTools` is ADDITIVE over `~/.claude/settings.json` (invariant 7), so a mounted
+/// real home would run unattended agents with a shell.
+/// On the Mac the same rules are only a note (`home_rules_verdict`); split by OS, not env var, so a
+/// container can't lose it.
 fn health(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     let mut problems: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -475,12 +398,8 @@ fn home_rules_verdict(rules: usize, is_mac: bool) -> Result<String, String> {
     }
 }
 
-/// How many `permissions.allow` / `permissions.deny` rules this process's
-/// `$HOME` would hand a spawned agent. `None` when there are none.
-///
-/// Only meaningful on a host that is SUPPOSED to be empty — the Mac's own
-/// settings file is full of rules by design, which is why this is checked by
-/// `--health` (run in the container) and not by the runner at startup.
+/// Count of `permissions.allow`/`deny` rules this `$HOME` would hand an agent, None if none.
+/// Meaningful only where it should be empty, so only `--health` checks it.
 fn inherited_permission_rules() -> Option<usize> {
     if std::env::var_os("CXTASKS_ALLOW_INHERITED_PERMISSIONS").is_some() {
         return None;
@@ -496,15 +415,8 @@ fn inherited_permission_rules() -> Option<usize> {
     (count > 0).then_some(count)
 }
 
-/// Claim one task, build everything a real run would, print it, and roll back.
-///
-/// The point is validating a host — its mounts, its mirror, its CLI, its
-/// `$HOME`, the argv it would actually exec — **without spending a token**. It
-/// is deliberately not a `--once` with a flag: a run that spawns and then is
-/// told to stop has already cost money and already touched the workspace.
-///
-/// The claim is rolled back rather than left, so a dry run does not consume the
-/// task it examined.
+/// Dry run validates a host without spending a token (not `--once` plus stop, which already costs
+/// money). The claim is rolled back.
 fn dry_run_once(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     let cap = db::hosts::local(
         conn,
@@ -539,10 +451,8 @@ fn dry_run_once(conn: &rusqlite::Connection) -> anyhow::Result<()> {
         None => println!("cli        NOT FOUND — this host could not spawn {}", provider.executor()),
     }
 
-    // The tool surface, which for a detached run is the ONLY bound there is —
-    // and the thing most likely to be configured on one host and not another.
-    // `preflight` above does not look at it; `ready` does, at execute time, and
-    // by then nobody is watching. Printing it here is the point of a dry run.
+    // The tool surface is the only bound on a detached run and can differ per host; `preflight`
+    // doesn't check it, so print it here.
     let granted = task.bg_mcp_servers.as_deref().unwrap_or_default();
     match cxtasks_core::mcp_registry::resolve_all(granted) {
         Ok((ready, missing)) => {
@@ -560,10 +470,8 @@ fn dry_run_once(conn: &rusqlite::Connection) -> anyhow::Result<()> {
         Err(e) => println!("mcp        REFUSED  {e}"),
     }
 
-    // The REAL prompt, through the same builder a real run uses. Reading it is
-    // most of the value here: a mirror's context paragraph, the history replay
-    // and the tool grant are all things you want to see before an unattended
-    // agent acts on them.
+    // Print the REAL prompt via the same builder, so context, history replay and tool grant can be
+    // read before an agent acts.
     let repo = runner::preflight(&task).unwrap_or_default();
     let prompt = cxtasks_core::dispatch::build_prompt(
         &task,

@@ -2,25 +2,9 @@ import { Undo2, X } from "lucide-react";
 import { useTaskStore } from "@/stores/taskStore";
 
 /**
- * The undo affordance.
- *
- * Two things share this slot, and the order between them matters. The **offer**
- * comes up for eight seconds after any reversible action and names what
- * happened; the **confirmation** replaces it for a moment after a ⌘Z, because
- * an undo fired from the keyboard long after the offer expired would otherwise
- * produce a silent change to a list you may not even be looking at.
- *
- * The offer expiring does NOT expire the undo — the stack behind it keeps every
- * recent action, and ⌘Z still reaches them. That split is the point: the toast
- * is how you notice a mis-click in the two seconds after it, and the stack is
- * what saves you when you notice a minute later. Tying the two together, which
- * is what this used to do, means the only recovery past eight seconds was
- * finding the row in the Trash — and only a delete was recoverable at all.
- *
- * Deliberately not a confirm dialog: interrupting every action to ask "are you
- * sure?" trains you to dismiss the question, and stops being a safety mechanism
- * the moment it becomes reflex. Acting immediately and offering a cheap
- * reversal is the trade that holds up.
+ * The offer shows for eight seconds, then a confirmation after ⌘Z. Expiry does NOT expire the undo
+ * stack.
+ * Deliberately not a confirm dialog, which becomes reflex.
  */
 export function UndoToast() {
   const entry = useTaskStore((s) =>

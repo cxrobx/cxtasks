@@ -1,30 +1,7 @@
-//! Catching changes that never went through the verb table.
-//!
-//! # Why this is not a belt-and-braces nicety
-//!
-//! Two writers in this codebase bypass `api::dispatch` entirely today:
-//!
-//! * **`cxtasks-mcp`** calls `db::tasks::create`, `db::tags::attach`,
-//!   `db::comments::add` and friends directly. It is the app's most-used entry
-//!   point — every `/cxtasks:task`, every write-back from a background run —
-//!   and none of it appends an intent.
-//! * **`cxtasks-runner`** writes `task_runs` through `db::runs::*`.
-//!
-//! Without a sweep their changes apply locally, are never pushed, and are then
-//! reverted by the next pull. That is silent data loss on the busiest path in
-//! the system, so the sweep is load-bearing rather than defensive — and it stays
-//! load-bearing even after a deploy, because it is not about stale binaries.
-//!
-//! It also covers, for free, the raw-SQL bypasses inside `dispatch` itself
-//! (`empty_trash`'s bare `DELETE`, `reorder_tasks`) and any future one, without
-//! anybody having to remember they exist.
-//!
-//! # What it cannot cover
-//!
-//! **Hard deletes.** Nothing is left to sweep, and the next pull resurrects the
-//! row. That is why `destroy_task` and `empty_trash` require a connection and
-//! `purge_expired` runs only on the canonical node: those go through the verb
-//! table, get recorded as intents, and replay properly.
+//! Catches writes that bypass `api::dispatch` (`cxtasks-mcp`, `cxtasks-runner`, raw SQL in
+//! `dispatch`). Load-bearing: unswept changes are reverted by the next pull.
+//! It cannot cover **hard deletes**, so `destroy_task`, `empty_trash` and `purge_expired` go
+//! through the verb table or run only on the canonical node.
 
 use rusqlite::Connection;
 use serde_json::json;
@@ -38,46 +15,25 @@ pub const KEY_SWEPT_THROUGH: &str = "sync_swept_through";
 /// How a table reports "this row changed".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Watermark {
-    /// A SQL expression yielding the row's last-touched stamp. Compared as a
-    /// STRING, which is correct because every one of these is written by
-    /// `datetime('now')` in fixed-width `YYYY-MM-DD HH:MM:SS` UTC — so the
-    /// lexical order is the chronological one.
+    /// Last-touched stamp, compared as a STRING: fixed-width `datetime('now')` sorts
+    /// chronologically.
     Column(&'static str),
-    /// No timestamp of any kind, so the whole table travels every sweep.
-    ///
-    /// Only acceptable because these are tiny — `task_tags` is ~100 rows.
-    /// Adding a large table here would quietly make every sweep expensive, and
-    /// [`tests::only_small_tables_are_swept_wholesale`] says so.
+    /// No timestamp, so the whole table travels. Only for tiny tables (see
+    /// [`tests::only_small_tables_are_swept_wholesale`]).
     Whole,
 }
 
-/// Every synced table and how it is swept.
-///
-/// Exhaustive by test: [`tests::every_synced_table_is_swept`] fails if a table
-/// is classified `Synced` and missing here, because a synced table nobody
-/// sweeps is one whose out-of-band writes vanish.
+/// Every synced table and how it is swept; [`tests::every_synced_table_is_swept`] enforces it.
 pub const SWEEP: &[(&str, Watermark)] = &[
-    // A heartbeat is a write, so this is the one table whose watermark moves on
-    // a timer rather than on a user action. That is why the control thread
-    // beats once a MINUTE rather than on its 3-second control loop: the loop
-    // reads cancels and pauses, which have to be prompt, while liveness is
-    // judged in minutes and a 3-second heartbeat would push a row over the
-    // network twenty times for every one thing it told anybody.
+    // A heartbeat is a write that moves this watermark on a timer, hence once a MINUTE, not every
+    // 3 seconds.
     ("hosts", Watermark::Column("updated_at")),
     ("tasks", Watermark::Column("updated_at")),
     // Every write path here bumps `updated_at` — the claim, the record, the
     // request, the reset — so the attempt bookkeeping travels as it happens.
     ("tripwire_runtime", Watermark::Column("updated_at")),
-    // These five are EDITED IN PLACE and have no `updated_at`, so a
-    // `created_at` watermark never sees the edit: moving a project into an
-    // area, renaming one (which rewrites `sections`, `project_updates` and
-    // `project_repos` too), closing or dating one, reordering the sidebar,
-    // setting a repo primary, renaming or recolouring a tag. The edit applied
-    // locally, was never pushed, and the next pull put the old row back —
-    // found 2026-09-26 as "drag pocketbuddy into Products and it jumps back
-    // out". All five are tiny (tens of rows; `tags` ~120), so they travel
-    // whole, gated by the digest, rather than growing a column and a
-    // migration on both ends.
+    // These five are EDITED IN PLACE with no `updated_at`, so a `created_at` watermark loses edits
+    // (the next pull reverts them). Tiny, so they travel whole, gated by digest.
     ("projects", Watermark::Whole),
     ("sections", Watermark::Whole),
     ("project_repos", Watermark::Whole),
@@ -88,10 +44,8 @@ pub const SWEEP: &[(&str, Watermark)] = &[
     // Edited in place, so `created_at` alone never saw an edit (schema v28).
     ("task_comments", Watermark::Column("MAX(created_at, COALESCE(edited_at, ''))")),
     ("task_attachments", Watermark::Column("created_at")),
-    // A run is touched three times — started, heartbeaten, finished — and only
-    // the first sets `started_at`. Taking the max of all three is what makes a
-    // run that FINISHED since the last sweep visible; watching `started_at`
-    // alone would push the row once, at the beginning, and never again.
+    // Max of started, heartbeat and finished stamps; `started_at` alone would push a run only
+    // once, at the start.
     (
         "task_runs",
         Watermark::Column(
@@ -109,43 +63,25 @@ fn watermark_for(table: &str) -> Option<Watermark> {
     SWEEP.iter().find(|(t, _)| *t == table).map(|(_, w)| *w)
 }
 
-/// Rows changed since the last sweep, as `sync_upsert` intents.
-///
-/// Returns how many intents were appended. Runs inside the caller's
-/// transaction, like [`outbox::append`], so a sweep and the watermark it
-/// advances commit together — otherwise a crash between them loses exactly the
-/// window the sweep was covering.
+/// Appends rows changed since the last sweep as `sync_upsert` intents; returns the count. Runs in
+/// the caller's transaction so sweep and watermark commit together.
 pub fn run(conn: &Connection) -> Result<usize, AppError> {
     let since = crate::db::meta::get(conn, KEY_SWEPT_THROUGH)?.unwrap_or_default();
     let host = crate::host::host_id();
     let mut appended = 0usize;
 
-    // Read the clock BEFORE reading rows. A row written between the two reads
-    // is then swept again next time, which is wasteful, and harmless only
-    // because the hub refuses a row older than its own (invariant 32). Reading
-    // it after would let such a row fall in the gap and never be swept at all.
+    // Read the clock BEFORE rows, so nothing falls in the gap. Re-sweeping is safe because the hub
+    // refuses older rows (invariant 32).
     let now: String = conn.query_row("SELECT datetime('now')", [], |r| r.get(0))?;
 
-    // Emit in the applier's declared order — parents before the rows that
-    // reference them — rather than in this list's order.
-    //
-    // Getting that wrong is not a style point. `tasks.section_id` references
-    // `sections`, so a `tasks` intent that arrives first fails a foreign key
-    // against a section the receiver has not been given yet, and the whole push
-    // stops. Deriving the order from `synced_tables()` means there is one
-    // ordering rather than two that must agree — this list says only HOW each
-    // table is swept, never WHEN.
+    // Emit in `synced_tables()` order, parents first: a `tasks` intent ahead of its `sections` row
+    // fails a foreign key and stops the push.
     for table in tables::synced_tables() {
         let Some(mark) = watermark_for(table) else { continue };
         let mark = &mark;
         let changed = match mark {
             Watermark::Whole => {
-                // A wholesale table has no timestamp, so "has it changed" can
-                // only be answered by looking at it. Hashing the result and
-                // remembering the hash turns an unconditional re-send into one
-                // that happens when something actually moved — otherwise every
-                // reconcile forever pushes ~100 rows that the receiver already
-                // has, and no reconcile is ever genuinely quiet.
+                // No timestamp, so hash and remember: re-send only when something changed.
                 let data = snapshot::read_table_where(conn, table, None, &[])?;
                 let digest = digest_of(&data);
                 let key = format!("sync_digest_{table}");
@@ -161,18 +97,8 @@ pub fn run(conn: &Connection) -> Result<usize, AppError> {
                     // because nothing has ever been pushed.
                     snapshot::read_table_where(conn, table, None, &[])?
                 } else {
-                    // `>=`, NOT `>`. Every one of these stamps is
-                    // `datetime('now')`, which is SECOND-resolution, so a
-                    // strict cursor skips any row written in the same second as
-                    // the watermark — permanently, because the watermark has
-                    // already moved past it. The cost of `>=` is re-sweeping
-                    // the boundary second, which is idempotent; the cost of `>`
-                    // is a change that never travels and no way to notice.
-                    //
-                    // This is the same reason the plan rejects a delta snapshot
-                    // outright, and it is not theoretical: it was found by a
-                    // test whose run finished in the same second as the sweep
-                    // that preceded it.
+                    // `>=`, NOT `>`: stamps are second-resolution, so a strict cursor would
+                    // permanently skip same-second rows. Re-sweeping is idempotent.
                     snapshot::read_table_where(
                         conn,
                         table,
@@ -198,13 +124,8 @@ pub fn run(conn: &Connection) -> Result<usize, AppError> {
     Ok(appended)
 }
 
-/// Take the tables swept whole as the new baseline, after a pull.
-///
-/// A pull replaces them with the peer's copy, which changes their digest. Left
-/// alone, the next sweep reads that as a LOCAL change and pushes the pulled
-/// rows straight back — harmless when nothing moved upstream in between, and a
-/// silent revert of the phone's edit when something did. Called right after
-/// the snapshot applies, so only changes made here after the pull count.
+/// Re-baselines wholesale tables right after a pull, or the next sweep pushes pulled rows back and
+/// could revert the phone's edit.
 pub fn adopt_digests(conn: &Connection) -> Result<(), AppError> {
     for (table, mark) in SWEEP {
         if *mark != Watermark::Whole {
@@ -216,11 +137,7 @@ pub fn adopt_digests(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
-/// A stable fingerprint of a table's contents.
-///
-/// `DefaultHasher` is not cryptographic and does not need to be: this compares
-/// a table against its own previous state on the same machine, and the cost of
-/// a collision is one skipped re-send of data the peer already has.
+/// `DefaultHasher` suffices: it compares a table with its own previous state on one machine.
 fn digest_of(data: &snapshot::TableSnapshot) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -236,11 +153,8 @@ fn digest_of(data: &snapshot::TableSnapshot) -> String {
     format!("{:016x}", h.finish())
 }
 
-/// The synthetic verb a sweep emits.
-///
-/// Not a member of the verb table, deliberately: it is not something a person
-/// can do, it takes a table name and post-images, and `api::dispatch` must go
-/// on refusing it as unknown. The peer's push endpoint handles it separately.
+/// The sweep's synthetic verb, deliberately not in the verb table: `api::dispatch` must go on
+/// refusing it. The push endpoint handles it.
 pub const SYNC_UPSERT: &str = "sync_upsert";
 
 #[cfg(test)]
@@ -249,11 +163,7 @@ mod tests {
     use crate::db::schema::test_conn;
     use crate::db::tasks::{self, NewTask};
 
-    /// **Every synced table is swept.**
-    ///
-    /// A table that travels but is never swept is one whose out-of-band writes
-    /// — from the MCP, the runner, or a raw `DELETE` inside a verb — apply
-    /// locally, never push, and get reverted by the next pull.
+    /// **Every synced table is swept**, or out-of-band writes are reverted by the next pull.
     #[test]
     fn every_synced_table_is_swept() {
         let missing: Vec<&str> = tables::synced_tables()
@@ -294,13 +204,7 @@ mod tests {
         );
     }
 
-    /// **Intents come out parents-first**, because a receiver checks foreign
-    /// keys.
-    ///
-    /// `tasks.section_id` references `sections`, so a `tasks` intent ahead of
-    /// its `sections` intent fails a constraint and stops the entire push.
-    /// Found by pushing a real database into an empty node and watching intent
-    /// 1 fail with FOREIGN KEY.
+    /// **Intents come out parents-first**, or a foreign key failure stops the whole push.
     #[test]
     fn intents_are_emitted_in_the_appliers_declared_order() {
         let conn = test_conn();
@@ -386,13 +290,8 @@ mod tests {
         );
     }
 
-    /// **A run that FINISHES after the last sweep still travels.**
-    ///
-    /// `started_at` is set once, at the beginning, so watching it alone would
-    /// push the row while the run was still going and never again — the peer
-    /// would hold every run permanently at `running`, with its tokens, its
-    /// result and its exit code never arriving. Found by sabotaging the
-    /// watermark and noticing nothing failed.
+    ///  *A run that FINISHES after the last sweep still travels**, or the peer shows it `running`
+    /// *forever.
     #[test]
     fn a_run_that_finished_since_the_last_sweep_is_swept() {
         let conn = test_conn();
@@ -434,13 +333,7 @@ mod tests {
         );
     }
 
-    /// **Re-sweeping is idempotent, not silent** — and that is the deliberate
-    /// cost of `>=`.
-    ///
-    /// The watermark sits inside a second that may still be being written to,
-    /// so the next sweep re-covers it. Applying a full-row upsert twice changes
-    /// nothing, so the price is bytes rather than correctness — whereas `>`
-    /// would buy silence by losing any row written during that second.
+    /// **Re-sweeping is idempotent, not silent**: the deliberate cost of `>=`.
     #[test]
     fn a_repeat_sweep_re_covers_the_boundary_second_harmlessly() {
         let conn = test_conn();
@@ -464,11 +357,7 @@ mod tests {
         );
     }
 
-    /// And once the watermark is genuinely ahead of every row, a sweep is quiet.
-    ///
-    /// The watermark is set forward rather than by sleeping: the property is
-    /// about the comparison, not about the passage of time, and a test that
-    /// sleeps a second to prove it is a test people delete.
+    /// With the watermark ahead of every row, a sweep is quiet. Set forward rather than sleeping.
     #[test]
     fn a_sweep_whose_watermark_is_ahead_of_everything_appends_nothing() {
         let conn = test_conn();

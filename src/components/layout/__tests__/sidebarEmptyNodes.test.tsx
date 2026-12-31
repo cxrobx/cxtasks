@@ -1,14 +1,8 @@
 /**
- * Only an area or project with open work is drawn — until "Show hidden".
- *
- * The sidebar is a filter over open work, so a node with nothing open in it is
- * a row that scopes the list to nothing. Right-clicking the Areas label →
- * "Show hidden" brings the empty ones back (persisted). Three things keep a
- * node on screen regardless: standing in it (the clause tags carry, so
- * completing the last task does not pull the highlighted row out from under
- * you), holding something that is drawn (an active project needs its parent),
- * and having been created this session. The "move to…" targets must NOT follow
- * the rule.
+ * Only nodes with open work are drawn until "Show hidden" (persisted). Kept regardless: the one
+ * you stand in,
+ * ones holding something drawn, and ones created this session.
+ * The "move to…" targets must NOT follow the rule.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";

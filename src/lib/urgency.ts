@@ -2,11 +2,8 @@ import { isClosed, isOverdue, monitorState } from "@/lib/format";
 import type { Task, TripwireRuntime } from "@/types/task";
 
 /**
- * What Today most needs from you, in one pill. The iPhone's `UrgencySummary`
- * (`cxtasks/Models/Urgency.swift`), rule for rule: keep the two in step.
- *
- * A click filters Today by the SAME test the count used, so the number and the
- * rows can never disagree.
+ * Mirrors the iPhone's `UrgencySummary` (`cxtasks/Models/Urgency.swift`): keep in step.
+ * A click filters by the SAME test the count used.
  */
 export type UrgencyLevel = "overdue" | "review" | "dueToday" | "today" | "clear";
 

@@ -60,9 +60,8 @@ runner() { # args...
 }
 
 # ── the fake claude ─────────────────────────────────────────────────────────
-# Speaks `--output-format stream-json`, records its argv, and answers with
-# whatever $ROOT/verdict.txt holds. `printf`, not `echo`: macOS /bin/sh's echo
-# expands the \n inside the JSON and splits the result event in two.
+# Speaks `stream-json`, records argv, answers with $ROOT/verdict.txt. `printf`, not `echo`: macOS
+# /bin/sh's echo expands \n and splits the JSON.
 FAKE="$ROOT/claude"
 cat > "$FAKE" <<'EOF'
 #!/bin/sh

@@ -1,11 +1,5 @@
-//! Runner tests.
-//!
-//! **No test here may reach a real agent service or spend a single token.**
-//! The end-to-end coverage runs against [`fake_codex`], a shell script that
-//! speaks the same JSONL protocol as `codex exec` and can be told to fail in
-//! each of the ways the real thing does. That is what lets the spawn → drain →
-//! parse → record path be exercised for real — process, pipes, timeout, exit
-//! code — instead of only the pure pieces around it.
+//!  *No test here may reach a real agent service or spend a token.** End-to-end coverage uses
+//! *[`fake_codex`], a script speaking `codex exec`'s JSONL.
 
 use super::*;
 use crate::db::tasks::{create, NewTask};
@@ -39,10 +33,7 @@ fn limits(seconds: u64) -> RunLimits {
     }
 }
 
-/// A host that constrains nothing, so these tests keep asserting about the
-/// GLOBAL budget rather than accidentally about a host ceiling. The per-host
-/// ceilings have their own tests below; mixing the two here would mean a
-/// change to the local default silently rewrote what every one of these means.
+/// A host that constrains nothing, so these tests assert the GLOBAL budget only.
 fn cap() -> crate::routing::HostCapability {
     crate::routing::HostCapability::local_default("test-host".into(), "test".into())
 }
@@ -227,14 +218,8 @@ fn split(s: &str) -> Vec<&str> {
     s.split(',').filter(|t| !t.is_empty()).collect()
 }
 
-/// The property the whole gate rests on: for every tier, each dangerous
-/// tool is in exactly one of `allowed()`/`denied()` — never in both, and
-/// never in neither.
-///
-/// Neither is the failure mode that shipped: a tool merely left out of
-/// `allowed()` is NOT denied, because `--allowedTools` is additive over the
-/// user's `~/.claude/settings.json`. So a new entry in `DANGEROUS_TOOLS`
-/// that nobody remembers to deny would be silently permitted.
+/// For every tier, each dangerous tool is in exactly one of `allowed()`/`denied()`. Omission from
+/// `allowed()` doesn't deny, since `--allowedTools` is additive.
 #[test]
 fn every_dangerous_tool_is_explicitly_allowed_or_explicitly_denied() {
     for tier in TIERS {
@@ -280,10 +265,8 @@ fn shell_gets_a_shell_but_not_the_editing_tools() {
     }
 }
 
-/// An unattended run has no legitimate need for network egress, and is
-/// explicitly told nobody is watching — denied at EVERY tier, not just
-/// read-only. (Not a complete egress guard above ReadOnly, which still has
-/// `curl` via Bash — see `ToolTier::denied`.)
+/// Network tools are denied at EVERY tier. Not a complete egress guard above ReadOnly (`curl`; see
+/// `ToolTier::denied`).
 #[test]
 fn no_tier_allows_the_network_tools() {
     for tier in TIERS {
@@ -304,10 +287,7 @@ fn no_tier_can_spawn_a_subagent() {
     }
 }
 
-/// A shell can write, so `Shell` is checkpointed exactly like `Write`.
-/// Gating the snapshot on "has Edit/Write" is the bug `needs_checkpoint`
-/// replaces. Provider-independent: Codex's `workspace-write` sandbox is just
-/// as mutation-capable as Claude's `Bash`.
+/// A shell can write, so `Shell` is checkpointed like `Write`, on Codex too.
 #[test]
 fn every_mutation_capable_tier_is_checkpointed() {
     assert!(!ToolTier::ReadOnly.needs_checkpoint());
@@ -394,10 +374,8 @@ fn preflight_allows_writes_on_a_dirty_git_repo() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A shell can write, so it is repo-gated exactly like `Write` — and
-/// **refused** rather than quietly downgraded to read-only. A silent
-/// downgrade still "succeeds": the task comes back `needs_review` with an
-/// answer the agent assembled from whatever it could reach instead.
+/// `Shell` is repo-gated like `Write` and **refused**, not downgraded, since a downgrade still
+/// "succeeds" with an unreliable answer.
 #[test]
 fn preflight_refuses_a_shell_run_outside_a_git_repo() {
     let conn = crate::db::schema::test_conn();
@@ -446,10 +424,8 @@ fn preflight_refuses_a_codex_write_run_outside_a_git_repo() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// `bg_writes_allowed` wins over `bg_shell_allowed` — writes already imply
-/// a shell, so the pair is a precedence, not a combination. Pinned because
-/// the tier is what picks the tool grant, and reading it the other way
-/// around would hand a write-enabled task the shell-only list.
+/// `bg_writes_allowed` takes precedence over `bg_shell_allowed`, or a write task gets the
+/// shell-only grant.
 #[test]
 fn writes_outrank_shell_when_both_are_set() {
     let conn = crate::db::schema::test_conn();
@@ -580,11 +556,7 @@ fn a_zero_token_cap_means_no_ceiling_not_the_default() {
     assert_eq!(token_cap_for(&t, &s), 0, "0 is a value, not an absence");
 }
 
-/// The per-task clamp must match the global one. A task allowed to store 500
-/// minutes while `budget_settings` clamps to 120 would let the run outlive the
-/// clock `sweep_abandoned` judges it by — invariant 20's failure with extra
-/// steps. Enforced at the DB boundary as a refusal, so it can't be stored at
-/// all rather than being silently clamped somewhere later.
+/// The per-task clamp must match the global one (invariant 20), refused at the DB boundary.
 #[test]
 fn an_out_of_range_budget_is_refused_rather_than_clamped() {
     let conn = crate::db::schema::test_conn();
@@ -630,22 +602,15 @@ enum FakeMode {
     Error,
 }
 
-/// Write a stand-in for `codex` that speaks the same protocol.
-///
-/// A script rather than a mock object on purpose: the parts most likely to
-/// break — pipe draining, the timeout kill, exit-code handling, reading the
-/// `--output-last-message` file back — only exist when there is a real child
-/// process, and a mock would assert that they were skipped correctly.
+/// A `codex` stand-in script, not a mock: pipe draining, timeout kill, exit codes and
+/// `--output-last-message` need a real child.
 fn fake_codex(name: &str, mode: FakeMode) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("cxtasks-fake-codex-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("codex");
 
-    // Records the argv so a test can assert on what the runner actually passed.
-    // Separated by RS (0x1e), NOT newlines: the prompt is multi-line, so a
-    // newline-delimited record would split it across "arguments" and every
-    // assertion about the prompt would silently be testing its last line.
+    // Argv is recorded separated by RS (0x1e), not newlines, because the prompt is multi-line.
     let preamble = r#"#!/bin/sh
 printf '%s\036' "$@" > "$(dirname "$0")/argv.txt"
 # Mimic the real CLI: the value of --output-last-message is the file to write.
@@ -921,18 +886,10 @@ fn the_timeout_kills_a_hung_child() {
     std::fs::remove_dir_all(&repo).ok();
 }
 
-/// The per-run token ceiling has to KILL, for the same reason the wall clock
-/// does — and it has to fire while the wall clock still has plenty of room, or
-/// it is just a slower timeout.
-///
-/// **This necessarily exercises the Codex parse path** (there is no
-/// `fake_claude`), which is the one that needs `live_total`'s normalization: the
-/// stream reports `input_tokens` including its cached prefix. So the ceiling is
-/// set at 1500 — above the honest 1050 this run costs, below the 1850 a naive
-/// four-bucket sum would read. A double-counting implementation kills here and
-/// fails this test; the correct one runs on and is killed by the wall clock.
-/// The second half then pins that the recorded spend matches what the daily
-/// counter will charge, which is the number the guard would otherwise misreport.
+/// The token ceiling must KILL while the wall clock has room.
+/// Exercises Codex's parse, where `input_tokens` includes cache: the ceiling of 1500 sits between
+/// the honest 1050 and a double-counted 1850. Then recorded spend must match what the daily counter
+/// charges.
 #[test]
 fn the_token_ceiling_kills_a_run_and_records_what_the_budget_will_charge() {
     let conn = crate::db::schema::test_conn();
@@ -985,14 +942,8 @@ fn the_token_ceiling_kills_a_run_and_records_what_the_budget_will_charge() {
     std::fs::remove_dir_all(&repo).ok();
 }
 
-/// **A spend guard must not immediately spend more.** The absence of a second
-/// spawn is not something a reader would notice was deliberate, so the decision
-/// is a named function with this assertion on it rather than an `if` buried in
-/// `run_one_inner`.
-///
-/// The timeout case is the other half: after a wall-clock kill the transcript
-/// can hold a `tool_use` with no matching `tool_result`, which makes `--resume`
-/// a 400 — not a thing to discover at the end of a twenty-minute run.
+///  *A spend guard must not immediately spend more**, and a timeout kill can't `--resume` (dangling
+/// *`tool_use`, 400).
 #[test]
 fn only_a_turn_cutoff_salvages_a_handoff() {
     let cutoff = Some(providers::StopReason::MaxTurns {
@@ -1099,20 +1050,16 @@ fn a_codex_run_receives_the_codex_prompt() {
 
 // what a finished run does to its task
 
-/// **A one-shot arming, not a sticky preference.** Without the reset, every
-/// subsequent dispatch of the task is a review — so the second one audits the
-/// first one's verdict, forever, and the user has no way to get back to the
-/// work except noticing and un-ticking a control they thought was spent.
+///  *Review arming is one-shot**: without the reset every later dispatch reviews the previous
+/// *verdict.
 #[test]
 fn a_finished_run_disarms_the_review_so_the_next_dispatch_is_work_again() {
     let patch = super::after_run_patch(Some("in_progress"), "succeeded", None).expect("advances");
     assert_eq!(patch.status.as_deref(), Some("in_review"));
     assert_eq!(patch.bg_intent, Some(crate::intent::BackgroundIntent::Work));
 
-    // NOT on the failure branch: a review that died at spawn never happened, so
-    // consuming the arming would send the user back to re-queue a review they
-    // never got. The task parks under a hold (`todo` + `blocked_reason`), so a
-    // still-armed review cannot surprise anyone in the meantime.
+    // No reset on failure: the review never happened, and the hold keeps the armed review from
+    // surprising anyone.
     for failed in ["failed", "timeout", "cancelled"] {
         let patch = super::after_run_patch(Some("in_progress"), failed, None).expect("advances");
         assert_eq!(patch.status.as_deref(), Some("todo"), "{failed}");
@@ -1179,10 +1126,8 @@ fn a_run_stopped_by_one_of_our_guards_says_which_one_on_the_task() {
     );
 }
 
-/// The reset lives INSIDE the `should_advance` guard. That guard exists so a
-/// human's mid-run decision wins over the runner's — and `bg_intent` is the
-/// field a human is most likely to have just changed, so a reset that fired
-/// regardless would override exactly what the guard protects.
+/// The reset lives INSIDE `should_advance`, or it would override a human's mid-run change to
+/// `bg_intent`.
 #[test]
 fn a_task_a_human_moved_mid_run_keeps_its_intent_as_well_as_its_status() {
     for moved in [Some("done"), Some("todo"), Some("queued"), Some("in_review"), None] {
@@ -1254,11 +1199,8 @@ fn fake_claude_check(name: &str, final_message: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("claude");
-    // JSON-encode the message so newlines and quotes survive the round trip —
-    // and emit it with `printf '%s'`, NOT `echo`: macOS `/bin/sh` is bash in
-    // POSIX mode with `xpg_echo`, so `echo` expands the `\n` inside the JSON
-    // string into a real newline and the result event arrives as two invalid
-    // lines. Found by the verdict silently reading as "no VERDICT line".
+    // Emit JSON with `printf '%s'`, NOT `echo`: macOS `/bin/sh` `echo` expands `\n` inside the
+    // string and breaks the line.
     let encoded = serde_json::to_string(final_message).unwrap();
     let body = format!(
         r#"#!/bin/sh
@@ -1375,10 +1317,8 @@ fn an_agent_tripwire_is_evaluated_by_a_fake_claude_and_trips() {
     std::fs::remove_dir_all(&repo).ok();
 }
 
-/// The recorded path: a run row with `intent = check` that is the lease,
-/// tokens visible in BOTH counters, admission refusing a second check, and
-/// the verdict landing on the tripwire — while the task's history stays
-/// blind to it.
+/// The recorded path: the `intent = check` run row is the lease, tokens show in both counters, a
+/// second check is refused and history ignores it.
 #[test]
 fn a_recorded_check_is_the_lease_counts_in_both_budgets_and_leaves_no_history() {
     let mut conn = crate::db::schema::test_conn();
@@ -1545,11 +1485,8 @@ fn interpret_task(conn: &Connection, name: &str) -> Task {
     .unwrap()
 }
 
-/// **The grant that makes a repo-less run on the Mac safe.** Zero allowed
-/// tools, and the deny list names the READ tools as well as every dangerous
-/// one — because `--allowedTools` is additive over the user's own
-/// `permissions.allow` (invariant 7), so leaving `Read` out of the grant
-/// accomplishes exactly nothing.
+///  *What makes a repo-less Mac run safe**: nothing allowed, and READ tools denied too, since
+/// *`--allowedTools` is additive (invariant 7).
 #[test]
 fn an_interpretation_is_granted_nothing_and_is_denied_the_read_tools_by_name() {
     assert_eq!(ToolTier::allowed_for_interpret(), "", "an interpretation has no tools");

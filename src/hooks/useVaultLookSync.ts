@@ -8,18 +8,9 @@ import { ONYX_URL, useUiStore } from "@/stores/uiStore";
 const POLL_MS = 60_000;
 
 /**
- * Keep the vault palette current while anyone is looking at it — cxmail's hook
- * of the same name, ported.
- *
- * Asks Onyx now, whenever the window regains focus (the moment someone who just
- * changed their Obsidian theme comes back to look), and once a minute — but
- * only while the theme is `vault` or Settings is open. Otherwise CXTasks never
- * talks to Onyx at all, so a machine without it sees no traffic and no option
- * it cannot use.
- *
- * Every answer goes through `parseVaultPalette` and `setVaultLook`, which keeps
- * the last good palette when Onyx does not answer and repaints only when the
- * palette actually changed.
+ * Keeps the vault palette current (on focus and once a minute), only while the theme is `vault` or
+ * Settings
+ * is open, so a machine without Onyx sees no traffic. `setVaultLook` keeps the last good palette.
  */
 export function useVaultLookSync(): void {
   const theme = useUiStore((s) => s.theme);

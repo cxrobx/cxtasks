@@ -53,11 +53,11 @@ describe("the markdown surface", () => {
     expect(container.querySelector("pre")?.textContent).toContain("cargo test");
   });
 
-  /** This text is written by an UNATTENDED agent against a repo's contents,
-   *  so there is no human in the loop to notice markup that shouldn't be
-   *  there. Inline HTML mounts since 2026-09-22 — through a sanitize
-   *  allowlist (`lib/markdownSchema.ts`) — so the guard is the schema, and
-   *  this test pins what it must never let through. */
+  /**
+   * Written by an UNATTENDED agent, with no human to notice bad markup. Inline HTML mounts through
+   * a sanitize
+   * allowlist (`lib/markdownSchema.ts`); this pins what it must never let through.
+   */
   it("mounts safe inline HTML but strips anything that can run", () => {
     const { container } = render(
       <Markdown>{[

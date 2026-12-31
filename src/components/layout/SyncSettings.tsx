@@ -4,16 +4,9 @@ import { api, type ReconcileReport, type SyncStatus } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
 /**
- * How often the panel re-reads its own status while it is open.
- *
- * The app reconciles on a timer now (`sync::auto`), so this pane is the one
- * place the result of a pass nobody triggered can be seen — and a pane that
- * only refreshed on mount would show a five-minute-old answer for as long as
- * you sat looking at it, which is the staleness this whole feature exists to
- * remove, one layer up. Matches `BudgetPanel`'s cadence.
- *
- * It re-reads `sync_status` only. It never reconciles: a panel that synced by
- * being looked at would make "open Settings" a hidden side effect.
+ * How often the open panel re-reads `sync_status`, matching `BudgetPanel`, since `sync::auto` runs
+ * on a timer.
+ * It never reconciles: syncing by being looked at would be a hidden side effect.
  */
 const STATUS_POLL_MS = 15_000;
 
@@ -40,18 +33,9 @@ function ago(iso: string | null): string | null {
 }
 
 /**
- * Sync, from the Mac's side.
- *
- * The interesting control here is the one that turns it OFF. A rollback that
- * needs a terminal is not a rollback you own, and the whole safety story for
- * pairing is that coming back is one toggle — so the toggle has to be somewhere
- * you can find it while the thing you are worried about is happening.
- *
- * Three states, and they need different words:
- *   never paired  a setup prompt, not a failure
- *   paused        a decision you made; the peer, the outbox and the lease
- *                 are all still here and resuming reconciles normally
- *   on            actually talking to a node
+ * Sync from the Mac's side. Turning it off must be one toggle, since that is the rollback for
+ * pairing.
+ * States: never paired (setup prompt), paused (your decision; peer, outbox and lease kept), on.
  */
 export function SyncSettings() {
   const [status, setStatus] = useState<SyncStatus | null>(null);
@@ -99,10 +83,8 @@ export function SyncSettings() {
       return `${r.failed.length} change(s) were refused, so nothing was pulled — staying behind is recoverable, being rolled back is not.`;
     }
     const moved = r.pulled.inserted_or_updated + r.pulled.deleted;
-    // Images are counted separately from rows because they are a separate
-    // channel with its own failure mode — one unreachable file is a missing
-    // thumbnail, not a failed sync, and folding it into "received 12" would
-    // make that indistinguishable from everything having arrived.
+    // Images are counted separately from rows: one unreachable file is a missing thumbnail, not a
+    // failed sync.
     const images = (r.blobs?.uploaded ?? 0) + (r.blobs?.downloaded ?? 0);
     const stranded = r.blobs?.failed.length ?? 0;
     if (r.pushed === 0 && moved === 0 && images === 0 && stranded === 0) {
@@ -146,16 +128,9 @@ export function SyncSettings() {
             )}
           </p>
 
-          {/*
-            The automatic pass, said out loud.
-
-            This line is the feature. Sync ran manual-only for months and the
-            Mac fell four days behind with nothing erroring anywhere, because
-            "up to date" and "nobody has pressed the button since Tuesday" look
-            identical from outside. So the panel reports the attempt, not just
-            the pull: an error line here means it is trying and failing, and a
-            "never" means the loop is not running at all.
-          */}
+          {/* Report the sync attempt, not just the pull: an error means trying and failing, "never"
+              means the loop
+              is not running. */}
           <AutoLine status={status} />
 
           <div className="flex flex-wrap gap-1.5">

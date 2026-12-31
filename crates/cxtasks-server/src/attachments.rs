@@ -1,45 +1,9 @@
-//! The bytes behind an attachment row, over HTTP.
-//!
-//! Three routes, and the design argument for all of them lives in
-//! `cxtasks_core::sync::blobs`. What is decided *here* is who may call them and
-//! what a name is allowed to be.
-//!
-//! # Reading is board scope; writing is full scope
-//!
-//! The asymmetry is deliberate and is NOT an oversight to tidy up later.
-//!
-//! `auth::Scope` states the rule the split follows: **spending money and
-//! starting an agent are the two things a lost device must not be able to do;
-//! everything else on the board is recoverable.** A board token already reads
-//! titles, bodies and comments — an image attached to one of those is the same
-//! class of thing, and refusing it is not a tighter posture, it is a broken
-//! image on the phone. So `GET /attachments/{name}` and
-//! `GET /attachments/missing` accept any authenticated scope.
-//!
-//! `POST` does not, and for a different reason than the verbs
-//! `Scope::may_call` refuses. It writes bytes into the master store, which is
-//! the copy every other node treats as canonical (invariant 23) — so a lost
-//! phone must not be able to put a file there, and nothing on iOS uploads
-//! today anyway. A capability nobody uses costs nothing to withhold and would
-//! cost a great deal to have granted.
-//!
-//! # A name is a filename, and nothing else
-//!
-//! `stored_name` arrives from the network and is joined onto a directory. That
-//! is a path traversal waiting to happen, in a `POST` handler, so the check is
-//! an **allowlist** (`cxtasks_core::attachments::is_safe_stored_name`) rather
-//! than a hunt for `..`: `%2e%2e`, a backslash, a NUL and a bare slash are four
-//! ways to write the same attack and a denylist has to know all of them. The
-//! join itself only happens inside `managed_path`, which applies that check —
-//! so there is no route to the filesystem that skips it.
-//!
-//! # Bytes are never stored for a row this node does not have
-//!
-//! `POST` refuses an unknown `stored_name`. That is what makes this node's own
-//! orphan-file pruning sound: an untracked file here can only be a partial
-//! write or a row that was deleted, never bytes waiting for a row to arrive.
-//! The client cooperates — it uploads only what `GET /attachments/missing`
-//! asked for — but cooperation is not the guarantee; this refusal is.
+//! Attachment bytes over HTTP (design in `cxtasks_core::sync::blobs`).
+//!  *Reading is board scope; writing is full scope**, deliberately: the master store is canonical
+//! *(invariant 23), so a lost phone must not write to it.
+//! Names are checked with an **allowlist** (`cxtasks_core::attachments::is_safe_stored_name`)
+//! inside `managed_path`, against path traversal.
+//! `POST` refuses an unknown `stored_name`, which keeps orphan-file pruning sound.
 
 use std::sync::Arc;
 
@@ -52,22 +16,14 @@ use serde_json::json;
 use crate::auth::{self, Scope};
 use crate::ServerState;
 
-/// Any authenticated caller may READ bytes.
-///
-/// The scope is still resolved rather than ignored: this is "you are one of
-/// the two tokens", not "the route is open". `scope_for` is what makes an
-/// absent or wrong bearer a 401 here exactly as it is everywhere else.
+/// Any authenticated caller may READ; `scope_for` still makes a missing or wrong bearer a 401.
 fn require_read<B>(req: &Request<B>, state: &ServerState) -> Result<Scope, axum::response::Response> {
     auth::scope_for(req, &state.config.token_full, state.config.token_board.as_deref())
         .ok_or_else(|| refuse(auth::UNAUTHORIZED, "not authorized".into()))
 }
 
-/// Only a full-scope caller may WRITE bytes into the store.
-///
-/// Its own gate rather than `sync::require_full`, because the sentence differs
-/// and the sentence is the useful part: a board token being refused here is
-/// not "you may not replicate the database", it is "you may read this image
-/// and not replace it".
+/// Only full scope may WRITE bytes. Its own gate, so the message says a board token may read the
+/// image but not replace it.
 fn require_write<B>(req: &Request<B>, state: &ServerState) -> Result<(), axum::response::Response> {
     match require_read(req, state)? {
         Scope::Full => Ok(()),
@@ -80,11 +36,7 @@ fn require_write<B>(req: &Request<B>, state: &ServerState) -> Result<(), axum::r
     }
 }
 
-/// Managed filenames this node has a row for and no file for.
-///
-/// The peer asks *us* what we are missing rather than deciding from its own
-/// inventory, because only this end knows which rows it has. See
-/// `sync::blobs`.
+/// Filenames this node has a row but no file for; only this end knows its rows (see `sync::blobs`).
 pub async fn missing(
     State(state): State<Arc<ServerState>>,
     req: Request<axum::body::Body>,
@@ -106,13 +58,8 @@ pub async fn missing(
     }
 }
 
-/// Serve one managed file.
-///
-/// The only route in this server whose success is not the `{ok|err}` envelope —
-/// wrapping 25 MB of PNG in JSON would mean base64, which is a third more bytes
-/// and a second encoding to get wrong. A **refusal** still answers the
-/// envelope, so the peer's sentence survives either way, and the client tells
-/// the two apart by status.
+/// Serves one file as raw bytes, the only success without the `{ok|err}` envelope; refusals still
+/// use it, told apart by status.
 pub async fn get(
     State(state): State<Arc<ServerState>>,
     Path(stored_name): Path<String>,
@@ -135,10 +82,8 @@ pub async fn get(
 
     match cxtasks_core::attachments::read_bytes(&stored_name) {
         Ok(bytes) => {
-            // The stored MIME type, or a type that promises nothing. A header
-            // value built from a database string has to be validated, not
-            // assumed — an invalid one would make the whole response fail to
-            // build, which reads as "the peer is down".
+            // Validate the MIME type from the database: an invalid header fails the response,
+            // which looks like the peer is down.
             let content_type = HeaderValue::from_str(&record.mime_type)
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
             ([(header::CONTENT_TYPE, content_type)], bytes).into_response()
@@ -241,14 +186,8 @@ mod tests {
         refusal.err().map(|r| r.status())
     }
 
-    /// **The split, asserted in both directions.**
-    ///
-    /// The same shape as `auth::tests::a_board_token_cannot_spend_money_or_start_an_agent`
-    /// and its "...but it must still be able to run the board" twin, because
-    /// the failure modes are the two halves of one rule: a gate that denies too
-    /// much is a gate nobody uses (the failure mode being Chris putting the
-    /// full token on his phone), and one that denies too little hands a lost
-    /// device the master store.
+    ///  *The split, asserted both ways**: denying too much pushes the full token onto the phone;
+    /// *too little hands a lost device the master store.
     #[test]
     fn a_board_token_may_read_an_attachment_and_may_not_write_one() {
         let state = state();

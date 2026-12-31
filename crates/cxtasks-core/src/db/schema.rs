@@ -8,24 +8,9 @@ use rusqlite::{Connection, Result};
 /// Bump this and add a `create_tables_vN` when the schema changes.
 pub const CURRENT_VERSION: i32 = 32;
 
-/// The version of the **wire protocol** between this build and a sync peer.
-///
-/// Deliberately sitting next to [`CURRENT_VERSION`], because the two answer
-/// different questions and the failure mode is confusing them. The schema
-/// version describes a database file that every binary on this machine shares
-/// and migrates in lockstep-ish fashion. This one describes a conversation
-/// between two **separately deployed artifacts** — the app in `/Applications`
-/// and a server on another machine — which do not upgrade together and will
-/// skew, because you will ship a build and forget the container for weeks.
-///
-/// Without a wire version that skew shows up as rows served with fields the
-/// other end doesn't know about: silent, and diagnosed by staring at JSON. A
-/// version exchanged in a `/health` handshake turns it into a refusal that
-/// names both numbers.
-///
-/// Bump on any breaking change to a request or response shape. Nothing reads
-/// it yet; it is here so that when something does, the constant it needs is
-/// already in the place a reader would look for it.
+/// Wire protocol version with a sync peer, distinct from [`CURRENT_VERSION`]: app and server
+/// upgrade separately and skew. Bump on any breaking request or response change. Nothing reads it
+/// yet.
 pub const SYNC_PROTOCOL_VERSION: u32 = 1;
 
 /// Open-time setup + migrations. Safe to call from the app, the MCP binary and
@@ -151,47 +136,20 @@ pub fn initialize(conn: &Connection) -> Result<(), AppError> {
         create_tables_v32(conn)?;
     }
 
-    // Stamp FORWARD only. Three binaries share this DB and they don't upgrade
-    // in lockstep — an older `cxtasks-runner` left over from a previous build
-    // would otherwise re-stamp a v2 database back to v1, and the next new-binary
-    // launch would re-run migrations against columns that already exist.
-    // (cxmail hit the same shape: "a pre-v40 binary opening a v40 DB re-stamps
-    // schema_version to its own version".)
+    // Stamp FORWARD only: an older binary sharing this DB would re-stamp it back and re-run
+    // migrations on existing columns.
     if version < CURRENT_VERSION {
         set_schema_version(conn, CURRENT_VERSION)?;
     }
 
-    // **Outside the version gate on purpose.** This is both the v6 backfill and
-    // the ongoing skew heal, and they are the same code path: three binaries
-    // share this DB and don't upgrade in lockstep, so a leftover pre-v6
-    // `cxtasks-mcp` or `cxtasks-runner` goes on INSERTing rows with a NULL
-    // `short_id` until the ship cycle replaces it. Gating this on `version < 6`
-    // would leave those rows permanently unnumbered — unaddressable as "T42"
-    // and invisible to `search_tasks("T…")` — with nothing on screen to explain
-    // why some tasks have a reference and some don't.
+    // Outside the version gate on purpose: leftover pre-v6 binaries keep inserting NULL `short_id`
+    // rows, so this backfill must always run.
     crate::db::tasks::backfill_short_ids(conn)?;
-    // Outside the gate for exactly the reason above: a leftover pre-v12
-    // `cxtasks-mcp` goes on writing `'next'` / `'needs_review'` / `'cancelled'`
-    // until the ship cycle replaces it, and an unknown status renders as a blank
-    // pill with nothing to explain it. Gating this on `version < 12` would leave
-    // those rows stranded on a vocabulary nothing else speaks.
+    // Outside the gate: a leftover pre-v12 binary keeps writing old statuses, which render as
+    // blank pills.
     crate::db::tasks::heal_legacy_statuses(conn)?;
-    // Outside the gate, and an ongoing heal rather than a one-shot backfill,
-    // for both of the reasons above at once.
-    //
-    // The v13 `repo_path` backfill is gated because a blank workspace is a
-    // *choice* — refilling it forever would be an argument with the user. An
-    // UNLISTED tag with no tasks left is nobody's choice, so collecting one can
-    // never overrule a decision. `gc` leaves listed labels alone.
-    //
-    // And it has to keep running, because a leftover pre-GC `cxtasks-mcp` goes
-    // on orphaning tags through `tag_task` until the ship cycle replaces it —
-    // those orphans would never be reached by a migration that has already run.
-    // This is also what sweeps up whatever accumulated before GC existed.
-    //
-    // Note this does NOT make the write-path calls redundant: startup alone
-    // would leave a collected tag sitting in the sidebar for the rest of the
-    // session, which is the staleness the whole feature is against.
+    // Ongoing tag GC: leftover pre-GC `cxtasks-mcp` keeps orphaning tags. Only unlisted, taskless
+    // tags go. Write-path calls are still needed, or a collected tag lingers until restart.
     crate::db::tags::gc(conn)?;
     // Outside every version gate, and for a sharper reason than the heals
     // above: this one un-wedges the runner. `runner::gate` counts `running`
@@ -321,13 +279,8 @@ fn create_tables_v1(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v2 — honest token accounting + per-task model choice.
-///
-/// v1 recorded only `output_tokens`, which understates consumption by roughly
-/// two orders of magnitude: a measured run that emitted **4** output tokens
-/// touched **56,349** tokens once the reloaded `CLAUDE.md` context is counted
-/// (40.8k cache-write + 15.5k cache-read). A budget guard reading the wrong
-/// number is worse than no guard, since it reads as reassuring.
+/// v2: token accounting and per-task model. v1's `output_tokens` understated usage by two orders of
+/// magnitude (cache writes and reads).
 fn create_tables_v2(conn: &Connection) -> Result<()> {
     // ALTER TABLE ADD COLUMN is idempotent-safe only if we tolerate the
     // duplicate-column error, which is how a re-run on a partially migrated DB
@@ -493,31 +446,10 @@ fn create_tables_v4(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v5 — Trash (recoverable soft delete) and Archive.
-///
-/// Both are **nullable timestamps, deliberately not new `status` values.** A
-/// trashed task has to remember it was `in_progress` or `blocked` so restoring
-/// it puts it back where it was; folding either state into `status` destroys
-/// exactly the information restore depends on and turns every recovery into a
-/// guess.
-///
-/// Two independent columns give four states, and the fourth — archived *and*
-/// trashed — is intentional rather than a hole in the model: trash something
-/// out of the Archive and restoring it returns it to the Archive it came from,
-/// because `archived_at` was never touched.
-///
-/// Both are written at **millisecond** precision (`%f`), matching
-/// `task_comments.created_at` rather than the second-resolution
-/// `datetime('now')` used by the other bookkeeping columns — so the Trash can
-/// order two deletions made inside the same second, same as gotcha #12.
-///
-/// v5 also made `deleted_at` double as the **batch key** tying a subtree's
-/// deletion together, on the theory that milliseconds were fine enough to keep
-/// two deletions apart. They were not: see [`create_tables_v8`], which moves
-/// batch identity onto its own column and leaves these two as plain timestamps.
-///
-/// Pure `ADD COLUMN` — every pre-existing task is live, so there is nothing to
-/// backfill and no way for this migration to lose data.
+/// v5 Trash and Archive: nullable timestamps, not `status` values, so restore keeps the prior
+/// status; archived and trashed restores to Archive. Millisecond precision (`%f`) orders
+/// same-second deletes (gotcha #12).
+/// Batch identity moved to its own column in [`create_tables_v8`].
 fn create_tables_v5(conn: &Connection) -> Result<()> {
     for stmt in [
         "ALTER TABLE tasks ADD COLUMN deleted_at TEXT",
@@ -564,10 +496,8 @@ fn create_tables_v6(conn: &Connection) -> Result<()> {
     for stmt in [
         "ALTER TABLE tasks ADD COLUMN short_id INTEGER",
         "ALTER TABLE projects ADD COLUMN health TEXT",
-        // A section carrying a `target_date` IS a milestone — no new grouping
-        // concept, no third table. Stored as full ISO-8601 UTC with a trailing
-        // `Z`, like `due_at`: a bare `YYYY-MM-DD` renders a day early or late
-        // once JS parses it as local time.
+        // A section with `target_date` IS a milestone. Full ISO-8601 UTC with `Z`, since a bare
+        // date renders a day off in JS.
         "ALTER TABLE sections ADD COLUMN target_date TEXT",
         // Manual: a milestone is done when someone says it is, not when the
         // task count happens to hit zero.
@@ -707,56 +637,12 @@ fn create_tables_v8(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v9 — `delete_batch` / `archive_batch`: the batch key stops being the clock.
-///
-/// **Why this is v9 and not folded into v8, which shipped in the same build.**
-/// It was folded in, briefly, on exactly the v6 reasoning — one build, one bump,
-/// don't widen the window where three binaries disagree. That was wrong on the
-/// facts: v8 had *already escaped*. A dev build carrying only the Codex half had
-/// been run against the real database, which was therefore stamped `8` with
-/// `bg_executor` present and no batch columns. `create_tables_v8` is gated on
-/// `version < 8`, so on that database it never runs again and the two columns
-/// would never be added — every query naming them failing at runtime, on the one
-/// machine that matters.
-///
-/// The rule this is an instance of: **a version number is spent the moment any
-/// binary stamps it on a real database.** Folding into an existing migration is
-/// only safe while its number is still unshipped, and "unshipped" means no
-/// `tauri dev` run either. When in doubt, take a new number — the cost is one
-/// integer, and the failure it prevents is a silently missing column.
-///
-/// v5 used `deleted_at` itself as the key tying a subtree's deletion together,
-/// which made batch identity a function of *when* rather than *which*. Two
-/// `trash()` calls landing in the same millisecond therefore produced a
-/// byte-identical stamp and merged into one batch — restoring either one
-/// resurrected the other, which is precisely what the batch key exists to
-/// prevent. Millisecond precision only narrowed the window; it never closed it,
-/// and the regression test for the property failed roughly four runs in five.
-/// Reachable from the app any time two tasks are trashed in quick succession —
-/// a loop over the MCP, or a fast multi-delete.
-///
-/// A UUID needs no coordination to be unique, so the collision cannot come back
-/// under a faster machine or a coarser clock. `deleted_at` keeps its
-/// millisecond precision and stays a plain timestamp — it is still what
-/// `purge_expired` compares and what the Trash counts down from — but it no
-/// longer carries identity as a side job.
-///
-/// **`COALESCE(batch, stamp)` is the effective key everywhere** (see
-/// `db::tasks::Hidden::batch_key`), which is what makes this safe against the
-/// same binary skew the Codex columns are guarding against: a leftover pre-v9
-/// `cxtasks-mcp` or `cxtasks-runner` goes on writing `deleted_at` with a NULL
-/// batch, and those rows simply fall back to v5's timestamp-keyed behaviour
-/// rather than becoming one giant NULL batch where restoring anything restores
-/// everything. That fallback is also why this needs no ongoing backfill in the
-/// style of `short_id`: the rows heal on their own the next time they are
-/// restored and re-trashed, and until then they behave exactly as they did
-/// before.
-///
-/// The one-shot backfill below is for the rows already sitting in the Trash at
-/// upgrade time. It copies each row's existing stamp into the batch column, so
-/// batches that exist today survive the migration byte for byte — including any
-/// two that had already collided, which is not repairable after the fact and
-/// must at least not change under them.
+/// v9 `delete_batch` / `archive_batch`: timestamp keys merged batches deleted in the same
+/// millisecond, so use a UUID. `COALESCE(batch, stamp)` is the key everywhere
+/// (`db::tasks::Hidden::batch_key`) so pre-v9 writers don't make one giant NULL batch.
+/// The backfill keeps existing Trash batches unchanged.
+/// Not folded into v8, which had already stamped a real database: a version number is spent once
+/// any binary stamps it.
 fn create_tables_v9(conn: &Connection) -> Result<()> {
     for stmt in [
         // Nullable with no default: NULL means "written by a pre-v9 binary",
@@ -1281,10 +1167,7 @@ fn create_tables_v20(conn: &Connection) -> Result<()> {
         // No DEFAULT, deliberately. A default would make every legacy row claim
         // a host, which is the backfill this migration exists to avoid.
         "ALTER TABLE task_runs ADD COLUMN host TEXT",
-        // Liveness, not age. `sweep_abandoned` currently asks "has this run
-        // exceeded its timeout", which is answerable about a local process and
-        // meaningless about a remote one — a healthy run on another machine
-        // looks identical to a dead one. A heartbeat is the difference.
+        // Liveness, not age: a healthy remote run looks dead by age.
         "ALTER TABLE task_runs ADD COLUMN heartbeat_at TEXT",
     ] {
         if let Err(e) = conn.execute(stmt, []) {
@@ -1411,16 +1294,9 @@ fn create_tables_v21(conn: &Connection) -> Result<()> {
 fn create_tables_v23(conn: &Connection) -> Result<()> {
     for stmt in [
         "ALTER TABLE tasks ADD COLUMN bg_remote_allowed INTEGER NOT NULL DEFAULT 0",
-        // Cancellation has to CROSS hosts now. The file remains the interface —
-        // `process.rs` is unchanged and still polls a path — but a file cannot
-        // be seen from another machine, so the request needs a transport, and
-        // the transport is the row that is already replicating.
-        //
-        // Note what this forces, which is gotcha #36 exactly: `task_runs` is
-        // swept on MAX(started_at, heartbeat_at, finished_at), so a column
-        // written on its own would never move the watermark and the request
-        // would never travel. The sweep expression grows to include it — the
-        // same fix `heartbeat_at` needed for the same reason.
+        // Cross-host cancel travels on the row. `task_runs` is swept on MAX(started_at,
+        // heartbeat_at, finished_at), so this column must join that expression or it never syncs
+        // (gotcha #36).
         "ALTER TABLE task_runs ADD COLUMN cancel_requested_at TEXT",
     ] {
         if let Err(e) = conn.execute(stmt, []) {
@@ -1537,13 +1413,8 @@ fn create_tables_v25(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v26 — typed task relations for conclusions worth preserving.
-///
-/// `task_relations` stores only the two relationships whose absence was losing
-/// information: a directional `supersedes` edge and a symmetric `relates_to`
-/// edge. A superseded task stays a task — including its runs and comments —
-/// but stops being handed out as work. Pure plan churn should still be deleted;
-/// this table is for work that carries a conclusion worth preserving.
+/// v26 task relations: directional `supersedes` and symmetric `relates_to`. A superseded task keeps
+/// runs and comments but isn't handed out as work.
 fn create_tables_v26(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS task_relations (
@@ -1583,14 +1454,8 @@ fn create_tables_v27(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v28 — `task_comments.edited_at`, so an edited comment syncs.
-///
-/// Comments are edited in place, and the sync sweep found changed rows by
-/// `created_at` alone — so an edit applied locally, was never pushed, and the
-/// next pull put the old text back. Nullable and written only by
-/// `comments::edit`, in the same UPDATE as the body (gotcha #36: a column on a
-/// swept table must be written WITH the change it describes). Additive, so a
-/// pre-v28 binary keeps working; its edits just don't stamp it.
+/// v28 `task_comments.edited_at`: sync found changes by `created_at` alone, so edits were reverted
+/// by the next pull. Written only by `comments::edit`, in the same UPDATE as the body (gotcha #36).
 fn create_tables_v28(conn: &Connection) -> Result<()> {
     if let Err(e) = conn.execute("ALTER TABLE task_comments ADD COLUMN edited_at TEXT", []) {
         let msg = e.to_string();
@@ -1622,19 +1487,10 @@ fn create_tables_v29(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v30: a task can name the machine it runs on, and one machine takes the rest.
-///
-/// `tasks.run_on` is a host id, NULL for "whichever machine takes unassigned
-/// work". `hosts.takes_unassigned` is that machine, and there must be exactly
-/// one: a claim is a transaction in one replica's database, so two hosts draining
-/// the same rows could each start the same task inside a sync interval.
-///
-/// The backfill has to reach the same answer on every replica, because each runs
-/// this alone and none of them writes `updated_at`: the oldest host with a live
-/// workspace, which is the machine that was already doing this work.
-/// v31: `tasks.archive_at`, the retire date `db::tasks::auto_archive_due`
-/// acts on. Nullable with no default, so a pre-v31 binary neither writes nor
-/// needs it, and no backfill is required.
+/// v30: `tasks.run_on` (NULL = unassigned); exactly one host has `takes_unassigned`, or two could
+/// start the same task. Backfill is deterministic on every replica: oldest host with a live
+/// workspace.
+/// v31: `tasks.archive_at` for `db::tasks::auto_archive_due`; nullable, no backfill.
 fn create_tables_v31(conn: &Connection) -> Result<()> {
     if let Err(e) = conn.execute("ALTER TABLE tasks ADD COLUMN archive_at TEXT", []) {
         let msg = e.to_string();
@@ -1855,11 +1711,8 @@ mod tests {
         );
     }
 
-    /// The fingerprint must never be allowed to become trivially empty.
-    ///
-    /// Belt and braces: if `include_str!` ever picked up an empty or truncated
-    /// file, the test above would pass with flying colours while checking
-    /// nothing at all.
+    /// Guard against `include_str!` picking up an empty or truncated file, which would pass the
+    /// fingerprint test.
     #[test]
     fn the_fingerprint_is_not_vacuously_satisfied() {
         let n = include_str!("schema_fingerprint.txt")
@@ -1984,10 +1837,8 @@ mod tests {
         assert_eq!(status_of(&conn, "b"), "in_review");
     }
 
-    /// v27: a `blocked` row keeps its reason and returns to `todo`. Twice —
-    /// once through the gated migration, once through the ungated heal that
-    /// catches a pre-v27 binary still writing the old status — because the
-    /// row's fate must not depend on which binary opened the DB first.
+    /// v27: `blocked` rows keep their reason and return to `todo`, tested via both the gated
+    /// migration and ungated heal.
     #[test]
     fn v27_turns_the_blocked_status_into_a_hold_and_keeps_healing_it() {
         let conn = test_conn();
@@ -2039,11 +1890,8 @@ mod tests {
         assert!(completed.is_none());
     }
 
-    /// The skew heal, which is the half that runs forever. A leftover pre-v12
-    /// `cxtasks-mcp` keeps writing the old vocabulary after the DB is stamped
-    /// 12, and `version < 12` never fires again — so an unhealed row would sit
-    /// there permanently on a status nothing else speaks, rendering as a blank
-    /// pill. Same reasoning as `backfill_short_ids`.
+    /// The ungated skew heal: pre-v12 binaries keep writing old statuses after the DB is stamped
+    /// 12.
     #[test]
     fn a_stale_binary_writing_a_pre_v12_status_is_healed_on_the_next_open() {
         let conn = v11_conn_with_legacy_statuses();
@@ -2181,10 +2029,8 @@ mod tests {
         );
     }
 
-    /// The state the real database was found in: `bg_daily_token_cap` stored at
-    /// the old default, so bumping the Rust constant alone would have raised
-    /// nothing. And the other half — a cap somebody set on purpose is left
-    /// exactly where they set it.
+    /// The stored old-default `bg_daily_token_cap` must be raised, while a deliberately set cap
+    /// stays.
     #[test]
     fn v15_lifts_a_default_token_cap_and_leaves_a_chosen_one_alone() {
         use crate::db::meta::{
@@ -2270,16 +2116,8 @@ mod tests {
         );
     }
 
-    /// v9 has to migrate tasks that are **already in the Trash**, and the
-    /// batches they are sitting in have to survive it byte for byte — a
-    /// migration that re-cut them would mean a parent and its children come back
-    /// separately, or two unrelated deletions come back together, on the one
-    /// upgrade where nobody would think to check.
-    ///
-    /// Starts from a **fully-stamped v8** database, Codex columns and all, which
-    /// is not an arbitrary choice: that is exactly the state the real database
-    /// was found in, and the state that makes folding these columns into v8
-    /// silently useless (`version < 8` never fires again, so they never arrive).
+    /// v9 must keep existing Trash batches intact. Starts from a fully stamped v8 database, the
+    /// state that made folding into v8 useless.
     #[test]
     fn v9_backfills_batches_from_the_stamps_already_in_the_trash() {
         let conn = Connection::open_in_memory().unwrap();
@@ -2470,15 +2308,8 @@ mod tests {
         );
     }
 
-    /// v11's backfill seeds the repo mapping from **evidence** — pairs a task
-    /// already carries — and refuses to guess where the evidence conflicts.
-    ///
-    /// Worth a test despite running once: a wrong row here is not a wrong
-    /// *display*, it is a wrong answer from the table every future `file_task`
-    /// resolves against, and it would land silently on the one database that
-    /// matters. The ambiguous path is left unmapped on purpose — unmapped is a
-    /// state the UI can show and a human can fix, where a confidently wrong
-    /// owner is one nobody thinks to look at.
+    /// v11 backfill seeds repos only from task evidence; conflicts stay unmapped, since a
+    /// confidently wrong owner would silently misroute every `file_task`.
     #[test]
     fn v11_maps_only_the_repos_the_existing_tasks_agree_on() {
         let conn = test_conn();
@@ -2772,10 +2603,7 @@ mod tests {
         );
     }
 
-    /// v16's columns are additive with the safe value as the default, so every
-    /// pre-existing task and run reads as `work` with nothing to backfill. A
-    /// NULL or wrongly-defaulted column here means every historical run renders
-    /// as a critique in the block the next agent trusts most.
+    /// v16 columns default to the safe value so old rows read as `work`, not critiques.
     #[test]
     fn v16_leaves_every_existing_task_and_run_on_work() {
         let conn = test_conn();
@@ -2809,10 +2637,8 @@ mod tests {
         );
     }
 
-    /// The other half of the skew: a pre-v8 *writer* omits both new columns.
-    /// Unlike `short_id` there is nothing to heal, because the column default
-    /// and the safe value are the same — the row lands as an ordinary Claude
-    /// task at the most restrictive Codex setting.
+    /// A pre-v8 writer omits the new columns; defaults give a Claude task at the most restrictive
+    /// Codex setting.
     #[test]
     fn a_pre_v8_writer_row_is_a_plain_claude_task() {
         let conn = test_conn();
@@ -2913,12 +2739,8 @@ mod tests {
         );
     }
 
-    /// The lease ledger cannot record the same start twice.
-    ///
-    /// The stronger guarantee — that ranges never OVERLAP — belongs to the
-    /// allocator, which always carves above `MAX(hi)`. This is the cheap
-    /// structural half: two rows claiming the same `lo` is a bug that the
-    /// database itself can refuse.
+    /// The ledger can't record the same start twice; non-overlap is the allocator's job (it carves
+    /// above `MAX(hi)`).
     #[test]
     fn two_leases_cannot_share_a_start() {
         let conn = test_conn();

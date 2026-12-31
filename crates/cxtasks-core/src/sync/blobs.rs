@@ -1,54 +1,11 @@
-//! The bytes behind an attachment row.
-//!
-//! # Why this is not just another synced table
-//!
-//! Everything else in this module travels as JSON: a row is a handful of
-//! strings and the whole database gzips to a few hundred KB. An attachment is
-//! up to 25 MB of binary, and `snapshot::to_json` **refuses a BLOB on purpose**
-//! rather than base64-ing one — "a silent lossy encoding is exactly the kind of
-//! thing that works in testing and corrupts an attachment in production". So
-//! the bytes need a channel of their own, and this is it.
-//!
-//! # Where bytes are canonical
-//!
-//! **On the canonical node.** A local node's `attachments/` directory is a
-//! CACHE: every file in it can be re-fetched, and deleting the whole directory
-//! on a paired host costs nothing but a reconcile. Three things make that claim
-//! true rather than aspirational:
-//!
-//! * `stored_name` is a UUID minted once and never reused, so it addresses one
-//!   immutable byte sequence for the life of the row;
-//! * `task_attachments.sha256` (v22) is the CONTENT address, so a cached file
-//!   can be checked rather than assumed;
-//! * [`crate::attachments::store_bytes`] verifies before it writes and writes
-//!   atomically, so a file that exists is a file that is complete.
-//!
-//! Without the third, "the file is present" would eventually mean "a truncated
-//! download is present", permanently, because nothing would ever look again.
-//!
-//! # How a missing file is fetched
-//!
-//! At reconcile, and only at reconcile. [`reconcile_bytes`] asks the peer what
-//! it is missing, sends those, then fetches everything this node has a row for
-//! and no file for. There is deliberately **no lazy per-render fetch**: the app
-//! renders attachments through scoped `asset:` URLs that Rust never sees, so a
-//! fetch hung off a read would have to be hung off `list_task_attachments` —
-//! putting a network round trip, and a hang when the peer is down, on a read
-//! verb. The cost is that a newly pulled image appears at the next reconcile
-//! rather than instantly; the alternative is a task detail pane that blocks on
-//! a NAS.
-//!
-//! # Rows first, then bytes
-//!
-//! [`crate::sync::reconcile::reconcile`] pushes rows before it moves bytes, and
-//! the peer only ever accepts bytes for a row it already holds. That ordering
-//! is chosen for its failure mode. Reversed, a crash between "bytes uploaded"
-//! and "row pushed" leaves the peer holding a file nothing claims — which its
-//! own pruning would collect, destroying the only copy that ever left this
-//! machine. This way the window holds a row with no bytes instead: a missing
-//! image, visible, and refilled by the next reconcile. Staying behind is
-//! recoverable; losing the bytes is not — the same trade the push-before-pull
-//! rule makes one layer up.
+//! The bytes behind an attachment row, sent separately because `snapshot::to_json` **refuses a BLOB
+//! on purpose**.
+//! Bytes are canonical on the canonical node; local `attachments/` is a CACHE: `stored_name` is an
+//! immutable UUID, `sha256` verifies content, and [`crate::attachments::store_bytes`] writes
+//! atomically.
+//! Fetched only at reconcile ([`reconcile_bytes`]), never lazily, so reads never block on the peer.
+//! Rows go before bytes: otherwise the peer's pruning could collect an unclaimed file, destroying
+//! the only uploaded copy.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -62,18 +19,11 @@ use crate::error::AppError;
 use crate::paths;
 use crate::sync::pair::Peer;
 
-/// How many files move per direction per reconcile.
-///
-/// Bounded for `reconcile::PUSH_BATCH`'s reason: a host coming back after a
-/// long gap must not build one enormous transfer that times out and is then
-/// rebuilt identically forever. The next reconcile takes the next batch.
+/// Files per direction per reconcile, bounded so a long-offline host doesn't build a transfer that
+/// times out forever.
 pub const BLOB_BATCH: usize = 50;
 
-/// ...and how many bytes, because a count alone is not a bound.
-///
-/// Fifty files is a small number and 50 × 25 MB is not. The budget is what
-/// makes "one reconcile" a predictable amount of work regardless of what is in
-/// the queue.
+/// ...and a byte budget, because a count alone isn't a bound (files can be 25 MB).
 pub const BLOB_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What a byte-transfer pass did.
@@ -88,12 +38,8 @@ pub struct BlobReport {
 }
 
 impl BlobReport {
-    /// Did anything appear on screen? Only a download can.
-    ///
-    /// An upload changes nothing here, so counting it would redraw the UI every
-    /// time this host had something to send — and a redraw discards
-    /// in-progress edits (gotcha #24). Same rule as
-    /// `ReconcileReport::changed`, for the same reason.
+    /// Only a download counts: counting uploads would redraw the UI and discard in-progress edits
+    /// (gotcha #24).
     pub fn changed(&self) -> bool {
         self.downloaded > 0
     }
@@ -105,16 +51,8 @@ pub struct BlobFailure {
     pub err: String,
 }
 
-/// Managed filenames this database has a row for and no file for.
-///
-/// **Presence, not the digest.** Hashing every attachment on every reconcile
-/// would put a full read of the whole store on a path that runs on a timer, to
-/// re-check bytes that were already verified when they were written. The
-/// verification lives at the two boundaries where it is cheap and where being
-/// wrong is expensive instead: on the way in (`store_bytes` refuses a body that
-/// does not match the row) and on the way out ([`reconcile_bytes`] will not
-/// upload a file whose digest disagrees, because a bad upload poisons the
-/// master copy rather than one cache).
+/// Attachment rows with no file. **Presence, not digest**: hashing on a timer is wasteful; digests
+/// are verified on the way in (`store_bytes`) and out, since a bad upload poisons the master copy.
 pub fn wanted_here(conn: &Connection) -> Result<Vec<String>, AppError> {
     wanted_here_in(&paths::attachments_dir(), conn)
 }
@@ -138,17 +76,8 @@ pub fn wanted_here_in(dir: &Path, conn: &Connection) -> Result<Vec<String>, AppE
     Ok(wanted)
 }
 
-/// Move bytes in both directions, as far as one pass is allowed to.
-///
-/// # Failures are reported, never raised
-///
-/// One unreachable file must not fail a reconcile whose rows all landed. A peer
-/// that has the row and lost the file, a name that arrived from a build with a
-/// different idea of what is storable, a transfer that timed out — each is one
-/// missing image, and each is retried on the next pass because the work is
-/// re-derived from state rather than from a queue. Raising instead would mean a
-/// single corrupt attachment could stop the whole database syncing, which is
-/// the failure this design is least willing to have.
+/// Move bytes both ways, up to one pass's limit. Failures are reported, never raised, so one bad
+/// attachment can't stop the database syncing; they retry next pass.
 pub fn reconcile_bytes(conn: &Connection, peer: &dyn Peer) -> Result<BlobReport, AppError> {
     reconcile_bytes_in(&paths::attachments_dir(), conn, peer)
 }
@@ -163,10 +92,7 @@ pub fn reconcile_bytes_in(
     let mut budget = BLOB_BUDGET_BYTES;
 
     // out
-    // Uploads go first because they are the direction that can LOSE something:
-    // a file only this machine holds is one power cut from being the only copy
-    // that never existed anywhere else. A download is a cache refill and can
-    // always wait for the next pass.
+    // Uploads first: they can LOSE something (the only copy), while a download is a cache refill.
     let wanted_there = peer.wanted_blobs()?;
     if !wanted_there.is_empty() {
         let by_name = held_here(conn)?;

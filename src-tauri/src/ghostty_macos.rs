@@ -1,15 +1,7 @@
-//! Opening a dispatched session in Ghostty.
-//!
-//! Split out of `dispatch.rs` because it is the only part of that module that
-//! is macOS-specific — it shells `/usr/bin/osascript` and hardcodes
-//! `/Applications/Ghostty.app`. Everything else in `dispatch.rs` (the seed
-//! prompt, the scratch dir, repo resolution) is platform-neutral and has moved
-//! to `cxtasks-core`.
-//!
-//! There is no Linux counterpart and there should not be one. Foreground
-//! dispatch means "a human is at this machine watching the window", which is
-//! false by construction on a headless host — see invariant 12 and the
-//! background path's `repo_path` rules.
+//! Opening a dispatched session in Ghostty. This is the macOS-only part of dispatch.
+//! There is no Linux counterpart and there should not be one: foreground dispatch means a human is
+//! watching
+//! the window, which is false on a headless host (invariant 12).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,40 +23,28 @@ pub fn find_ghostty_app() -> Option<PathBuf> {
     None
 }
 
-/// Ask an ALREADY-RUNNING Ghostty for a new window running `launch_path`.
-///
-/// The good path for foreground dispatch: a window inside the instance the user
-/// already has, rather than a whole second Ghostty in the Dock. Returns
-/// `Err(reason)` whenever this route isn't available so the caller can fall
-/// back to `open -na` — see `commands::dispatch` for what each branch buys.
-///
-/// Ghostty 1.3 exposes an AppleScript dictionary (`Ghostty.sdef`, gated on
-/// `macos-applescript`, default true). Note it is `new window` and not
-/// `new tab`: `new tab` answers `errAEEventNotHandled` in 1.3.1 even with no
-/// arguments at all, so there is nothing to pass differently.
+/// Ask an ALREADY-RUNNING Ghostty (1.3 AppleScript) for a new window running `launch_path`.
+/// `Err(reason)` means fall back to `open -na`.
+/// It is `new window` and not `new tab`: `new tab` answers `errAEEventNotHandled` in 1.3.1 even
+/// with no arguments.
 pub fn open_in_running_ghostty(repo: &Path, launch_path: &Path) -> Result<(), String> {
     let command = ghostty_command(launch_path);
     let output = Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg("on run argv")
-        // `is running` is answered by Launch Services rather than by an Apple
-        // Event, so this asks the question WITHOUT launching Ghostty as a side
-        // effect (verified against a quit app). That distinction is the whole
-        // guard: launching Ghostty cold restores its saved windows, which is
-        // the multi-window mess the fallback needs `--window-save-state=never`
-        // to avoid. A cold start therefore belongs on the fallback, which
-        // already handles it — and lands exactly one clean instance that every
-        // later dispatch can then reuse through this path.
+        // `is running` asks Launch Services, so it does not launch Ghostty. A cold start restores
+        // saved windows, so it
+        // belongs on the fallback, which passes `--window-save-state=never` and leaves one
+        // instance later dispatches reuse.
         .arg("-e")
         .arg(
             r#"if application id "com.mitchellh.ghostty" is not running then error "Ghostty isn't running" number -128"#,
         )
         .arg("-e")
         .arg(r#"tell application id "com.mitchellh.ghostty""#)
-        // `wait after command:false` deliberately MATCHES the fallback: the
-        // window closes when the session ends, exactly as it does today. Set it
-        // true and a dispatch would start behaving differently depending on
-        // which branch it took, which is the one thing this must not do.
+        // `wait after command:false` deliberately MATCHES the fallback: the window closes when the
+        // session ends.
+        // A dispatch must not behave differently depending on which branch it took.
         .arg("-e")
         .arg(
             "new window with configuration {initial working directory:(item 1 of argv), \
@@ -74,15 +54,10 @@ pub fn open_in_running_ghostty(repo: &Path, launch_path: &Path) -> Result<(), St
         .arg("end tell")
         .arg("-e")
         .arg("end run")
-        // The paths travel as ARGUMENTS, never interpolated into the script
-        // source. AppleScript string literals escape nothing the way a shell
-        // does, so a repo path holding a quote or a backslash would be a syntax
-        // error at best. Both are absolute, so neither can be mistaken for an
-        // osascript option.
-        //
-        // The two are quoted DIFFERENTLY and must stay that way — see
-        // `ghostty_command`. The working directory is handed to Ghostty raw
-        // because it is applied directly; only the command reaches a shell.
+        // The paths travel as ARGUMENTS, never interpolated into the script source, because
+        // AppleScript literals escape
+        // nothing like a shell. They are quoted DIFFERENTLY and must stay so: the working
+        // directory is applied directly, only the command reaches a shell.
         .arg(repo)
         .arg(&command)
         .output()
@@ -99,21 +74,11 @@ pub fn open_in_running_ghostty(repo: &Path, launch_path: &Path) -> Result<(), St
     })
 }
 
-/// The `command` value for a Ghostty surface configuration: the launch script,
-/// **shell-quoted**.
-///
-/// Ghostty does not exec this string — it runs it through a login shell,
-/// `login -flp <user> /bin/bash --noprofile --norc -c exec -l <command>`, so
-/// **bash word-splits it**. Every dispatch hits this, because the scratch dir
-/// lives under `~/Library/Application Support/…` and that space is not optional:
-/// unquoted, bash tries to exec `~/Library/Application` and Ghostty reports
-/// "failed to launch the requested command".
-///
-/// Note the asymmetry with `initial working directory`, which is applied
-/// directly by Ghostty and must therefore be passed RAW — quoting that one puts
-/// literal `'` characters into the path and breaks a `cd` that currently works.
-/// One field reaches a shell and the other doesn't; they are not interchangeable
-/// however similar they look sitting next to each other in the record.
+/// The `command` value for a Ghostty surface configuration must be **shell-quoted**: Ghostty runs
+/// it through
+/// bash, which word-splits it, and the scratch dir path has a space.
+/// `initial working directory` is applied directly and must be passed RAW; quoting it breaks the
+/// `cd`.
 fn ghostty_command(launch_path: &Path) -> String {
     shell_quote(&launch_path.to_string_lossy())
 }
@@ -124,19 +89,11 @@ mod tests {
     use crate::dispatch::shell_quote;
     use std::process::Command;
 
-    /// The property `open_in_running_ghostty` depends on: a path handed to
-    /// `osascript` as an ARGUMENT arrives byte-identical, whatever is in it.
-    ///
-    /// This is the guard against the tempting "simplification" of interpolating
-    /// the repo path into the script source with `format!`. AppleScript string
-    /// literals have their own escaping — nothing like a shell's, and
-    /// [`shell_quote`] is the wrong tool for them — so an interpolated path
-    /// holding a quote or a backslash is a *compile* error inside osascript,
-    /// which surfaces as this route silently failing over to spawning a second
-    /// Ghostty instance. Exercising the real `osascript` is the only assertion
-    /// that means anything; the script here is deliberately inert (it echoes an
-    /// argument and talks to no application) so the test opens no windows and
-    /// needs no automation consent.
+    /// Guards that a path passed to `osascript` as an ARGUMENT arrives byte-identical, against
+    /// interpolating it with `format!`.
+    /// An interpolated quote or backslash is a compile error that silently falls over to a second
+    /// Ghostty instance.
+    /// The script is inert, so the test opens no windows and needs no automation consent.
     #[test]
     fn osascript_arguments_arrive_verbatim_however_they_are_quoted() {
         for evil in [
@@ -165,17 +122,10 @@ mod tests {
         }
     }
 
-    /// Ghostty's `command` reaches a shell, so it is word-SPLIT — and the real
-    /// launch script always sits under `~/Library/Application Support/…`, so
-    /// the space is guaranteed rather than exotic. Unquoted, bash tries to exec
-    /// `~/Library/Application` and the dispatch dies in a window that says
-    /// "Ghostty failed to launch the requested command". It shipped that way
-    /// once, because the probe used to develop this lived in a path with no
-    /// spaces — which is why this test uses the REAL scratch location's shape.
-    ///
-    /// Asserting "one word out, equal to the path in" rather than on the quoted
-    /// string's shape, for the same reason as
-    /// `shell_quote_is_inert_when_a_real_shell_expands_it` above.
+    /// The launch script always sits under `~/Library/Application Support/…`, and unquoted the
+    /// space makes the
+    /// dispatch die with "Ghostty failed to launch the requested command". So the test uses the
+    /// REAL location's shape.
     #[test]
     fn the_ghostty_command_is_one_word_after_the_shell_splits_it() {
         for path in [

@@ -9,16 +9,9 @@ const FIELD =
   "w-full rounded-md border border-border bg-input px-2 py-1 text-content placeholder:text-content-faint";
 
 /**
- * "Waiting on": the ONE place the pane says why a task is held, whatever the
- * cause. Three of the four holds are derived elsewhere on the pane — a defer
- * date, an armed tripwire, an open dependency — and each is repeated here as a
- * read-only line, because a task that is plainly waiting on a condition with a
- * field that reads "nothing" is a lie the reader has to disprove by scrolling.
- * The fourth, the written reason, is the only editable part.
- *
- * Shape follows `DateField`: nothing to show → one dashed affordance, and the
- * input only exists once there is a value (or the affordance was clicked).
- * Empty on blur is the release.
+ * "Waiting on": the ONE place saying why a task is held. Defer, tripwire and dependency holds
+ * repeat here
+ * read-only; only the written reason is editable, and empty on blur releases it.
  */
 export function HoldField({
   task,
@@ -38,11 +31,9 @@ export function HoldField({
   const [draft, setDraft] = useState(task.blocked_reason ?? "");
   const [editing, setEditing] = useState(initialEditing);
 
-  // A live-refresh can replace the task under us, exactly as in TaskDetail.
-  // Only on a real CHANGE of task or version: the mount already starts in that
-  // state, and resetting there would throw `initialEditing` away on the first
-  // frame. Compared by value rather than skipped by a "first run" flag, which
-  // StrictMode's double-invoked mount effect would defeat.
+  // A live refresh can replace the task under us (as in TaskDetail). Reset only on a real CHANGE,
+  // compared by value:
+  // a "first run" flag is defeated by StrictMode's double-invoked mount effect.
   const seen = useRef(`${task.id}|${task.updated_at}`);
   useEffect(() => {
     const key = `${task.id}|${task.updated_at}`;

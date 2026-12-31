@@ -52,10 +52,8 @@ BACKFILL_TIMEOUT = 4.0
 
 MAX_RESULTS = 15
 RRF_K = 60
-# Measured on the live tasks (2026-09-25): a paraphrase of a task scores
-# 0.64–0.72 against it, while unrelated tasks sit at 0.55–0.60 for almost any
-# query. So a hit must clear an absolute floor AND sit near the best score —
-# a fixed floor alone padded every list with the same eight noise rows.
+# Paraphrases score 0.64–0.72 and unrelated tasks 0.55–0.60, so a hit needs an absolute floor AND
+# to be near the best score.
 SEMANTIC_FLOOR = 0.57
 SEMANTIC_WINDOW = 0.06
 SEMANTIC_TOP = 8

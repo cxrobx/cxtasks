@@ -1,21 +1,7 @@
-//! The whole database, as post-images.
-//!
-//! # Why a whole-table snapshot and not a delta
-//!
-//! At ~2.7 MB the whole thing gzips to a few hundred KB over a tailnet, and a
-//! delta is not worth its correctness risk. Three concrete reasons, each of
-//! which produces silent divergence rather than an error:
-//!
-//! * a watermark cannot see a HARD DELETE — the row is simply gone, so a
-//!   `WHERE updated_at > ?` returns nothing and the receiver keeps it forever;
-//! * `datetime('now')` is second-resolution, so a `>` cursor skips any row
-//!   written in the same second as the cursor;
-//! * `tags`, `task_tags`, `task_deps` and `project_repos` have **no
-//!   `updated_at` at all** — there is nothing to compare.
-//!
-//! The `since` parameter exists anyway and is always answered "full". Designing
-//! the shape now costs nothing; retrofitting a cursor onto a deployed protocol
-//! costs a version bump on both ends.
+//! The whole database as post-images, not a delta, because a watermark can't see HARD DELETEs,
+//! `datetime('now')` is second-resolution, and `tags`, `task_tags`, `task_deps`, `project_repos`
+//! have no `updated_at`.
+//! `since` exists but is always answered "full", so a cursor needs no later protocol bump.
 
 use std::collections::BTreeMap;
 
@@ -27,11 +13,7 @@ use serde_json::Value;
 use crate::error::AppError;
 use crate::sync::tables;
 
-/// One table's rows, column-oriented header plus positional rows.
-///
-/// Positional rather than a map per row, because the row count is in the
-/// thousands and repeating every column name per row triples the payload for
-/// nothing. The header is what makes it readable at the other end.
+/// A column header plus positional rows, which avoids repeating column names per row.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TableSnapshot {
     pub columns: Vec<String>,
@@ -62,15 +44,9 @@ fn read_table(conn: &Connection, table: &str) -> Result<TableSnapshot, AppError>
     read_table_where(conn, table, None, &[])
 }
 
-/// The same read, optionally narrowed.
-///
-/// Shared with the sweep rather than copied, because the column-skipping and
-/// the JSON encoding are the parts that must not diverge: a sweep that emitted
-/// `reminded_at` would push a host-local column the snapshot is careful to
-/// withhold, and nothing downstream would notice.
-///
-/// `where_sql` is built from the caller's own string constants — never from
-/// anything a user typed — and the values it compares against are bound.
+/// Shared with the sweep so encoding and column skipping can't diverge (e.g. pushing
+/// `reminded_at`).
+/// `where_sql` comes only from the caller's constants, never user input; values are bound.
 pub(crate) fn read_table_where(
     conn: &Connection,
     table: &str,
@@ -79,10 +55,7 @@ pub(crate) fn read_table_where(
 ) -> Result<TableSnapshot, AppError> {
     let skip: Vec<&str> = tables::skipped_columns(table).collect();
 
-    // Column names come from the STATEMENT rather than from a hand-written
-    // list, so a migration that adds a column starts syncing it with no edit
-    // here. That is the half of "classify at the table level" that keeps
-    // working after the classification is written.
+    // Column names come from the STATEMENT, so new migration columns sync without edits here.
     let clause = where_sql.map(|w| format!(" WHERE {w}")).unwrap_or_default();
     let mut stmt = conn.prepare(&format!("SELECT * FROM {table}{clause}"))?;
     let all: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
@@ -101,13 +74,8 @@ pub(crate) fn read_table_where(
     Ok(TableSnapshot { columns, rows })
 }
 
-/// A SQLite value as JSON.
-///
-/// A BLOB is a deliberate hard error rather than a base64 fallback. No synced
-/// table has one today, the schema fingerprint means one cannot appear
-/// unnoticed, and a silent lossy encoding is exactly the kind of thing that
-/// works in testing and corrupts an attachment in production. If a BLOB column
-/// is ever wanted, decide its encoding on purpose.
+/// A BLOB is a deliberate hard error, not base64. Decide its encoding on purpose if one is ever
+/// wanted.
 fn to_json(value: ValueRef<'_>, table: &str, column: &str) -> Result<Value, AppError> {
     Ok(match value {
         ValueRef::Null => Value::Null,
@@ -194,12 +162,8 @@ mod tests {
         }
     }
 
-    /// **The refusal the plan names by name.**
-    ///
-    /// Each of these does a specific, silent kind of damage on arrival:
-    /// `schema_version` clobbers a receiver on a different build,
-    /// `next_short_id` rewinds a cursor whose numbers are already in commit
-    /// messages, and `sync_*` makes a peer think it is paired with itself.
+    /// These must never travel: `schema_version` clobbers another build, `next_short_id` rewinds
+    /// used numbers, `sync_*` makes a peer paired with itself.
     #[test]
     fn the_snapshot_refuses_to_emit_the_dangerous_meta_keys() {
         let conn = seeded();

@@ -64,16 +64,12 @@ pub const TICK: Duration = Duration::from_secs(20);
 /// push for it would only be noise — on a first deploy, a flood of it.
 pub const WINDOW: chrono::Duration = chrono::Duration::minutes(15);
 
-/// How far back a trip still earns a push. Wider than [`WINDOW`] because a
-/// trip is stamped on the Mac that ran the check and reaches this node by
-/// sync, which can lag by hours while that Mac sleeps. A trip older than this
-/// is already on the board; a push for it would be news from yesterday.
+/// How old a trip may be and still push: wider than [`WINDOW`] because sync from a sleeping Mac can
+/// lag hours.
 pub const TRIP_WINDOW: chrono::Duration = chrono::Duration::hours(6);
 
-/// How long a fresh trip waits for its brief before it is pushed without one.
-/// The runner that tripped it writes the brief right after (a few seconds of
-/// model time, at most `BRIEF_TIMEOUT_MINUTES` plus a wait for a slot). A trip
-/// that syncs in later than this goes out at once, with whatever it has.
+/// How long a fresh trip waits for its brief before pushing without it. A trip that syncs in later
+/// goes at once.
 pub const BRIEF_WAIT: chrono::Duration = chrono::Duration::minutes(4);
 
 /// The longest evidence line a trip push carries. The full finding is in the
@@ -186,11 +182,8 @@ pub struct Device {
 }
 
 impl Push {
-    /// `None` when push is not configured, which is a normal state: a node
-    /// without `CXTASKS_APNS_KEY_FILE` simply does not push, and every phone
-    /// keeps its local reminders. A key that is SET but unusable is logged
-    /// loudly and also yields `None` — a reminder feature is not a reason to
-    /// refuse to serve the task list.
+    /// `None` when push is unconfigured (normal; phones keep local reminders). A set but unusable
+    /// key is logged loudly, also `None`, without blocking the server.
     pub fn from_env(data_dir: &Path) -> Option<Arc<Self>> {
         let key_file = std::env::var("CXTASKS_APNS_KEY_FILE").ok().filter(|v| !v.is_empty())?;
         match Self::load(data_dir, Path::new(&key_file)) {

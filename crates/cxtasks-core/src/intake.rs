@@ -60,25 +60,12 @@ use crate::runner::ToolTier;
 /// project, which favours whichever project simply has the most tasks.
 const VOTE_WINDOW: usize = 12;
 
-/// The winning project must hold this share of all the weight in the window.
-///
-/// # Why a share and not an absolute score
-///
-/// bm25 is corpus-relative: its IDF term depends on how many documents contain
-/// each word, so the SAME sentence scores differently on a database with 900
-/// tasks than on one with 11. This bar started life as an absolute floor of
-/// 15.0, fitted against the live database, and the unit tests caught what that
-/// costs — "rerun seo report for globex" scores 23.1 live and 9.64 against the
-/// test fixture, so the floor would have declined to route anything at all on
-/// a fresh install and quietly started working once enough tasks accumulated.
-/// A share is scale-free and means the same thing on both.
+/// The winner needs this share of all weight in the window. A share, not an absolute bm25 score,
+/// because bm25 is corpus-relative and a fixed floor would route nothing on a fresh install.
 const MIN_SHARE: f64 = 0.5;
 
-/// ...supported by at least this many distinct tasks.
-///
-/// This is the bar "buy milk" actually fails (2 tasks), and it is the most
-/// honest of the three: one freak match should never route anything. Also
-/// scale-free — a count of documents is a count of documents.
+/// ...supported by at least this many distinct tasks, so one freak match never routes anything
+/// ("buy milk" has 2).
 const MIN_SUPPORT: usize = 3;
 
 /// ...and lead the runner-up by this factor.
@@ -93,12 +80,7 @@ const MIN_NAME_WORD: usize = 3;
 /// Where a title stops and the body begins.
 const TITLE_CHARS: usize = 72;
 
-/// How many of a project's own words enrich its Jev criterion.
-///
-/// The criteria map takes free text, not a bare name, so a project can be
-/// described to the judge by the vocabulary its tasks actually use. This is the
-/// "more evidence on the row" the launcher note prescribes, applied at the one
-/// place a judge can still act on it.
+/// How many of a project's own task words enrich its Jev criterion (free text).
 const CRITERION_TERMS: usize = 8;
 
 /// What decided the project.
@@ -118,16 +100,8 @@ pub enum Basis {
     Thread,
 }
 
-/// What kind of place a candidate is.
-///
-/// # Why a repo can be a destination on its own
-///
-/// A task carries a `project` and a `repo_path`, and they are independent: 46 of
-/// the 217 live tasks had a repo and no project at all. Routing that only knew
-/// projects could not see any of them, so "lock mobile zoom on telly" — telly
-/// being a repo — matched nothing, the history vote landed on four unrelated
-/// projects, and the screen had no chip that was right. A repo no project owns
-/// is a place work can be filed and run; it just has no grouping above it.
+/// A repo can be a destination on its own: `project` and `repo_path` are independent, and many
+/// tasks have a repo but no project.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DestKind {
@@ -137,11 +111,8 @@ pub enum DestKind {
     Repo,
 }
 
-/// One place that could be the answer, and how strongly.
-///
-/// `score` is only comparable within a single `basis` — a name match's score is
-/// matched characters, a history match's is summed bm25 — which is why [`route`]
-/// resolves the bases in order rather than merging their numbers.
+/// `score` is only comparable within one `basis`, so [`route`] resolves the bases in order instead
+/// of merging numbers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
     /// What to call it: a project's name, or for a bare repo its folder name.
@@ -240,13 +211,8 @@ pub struct BareRepo {
     pub path: String,
 }
 
-/// Is this a directory an unattended run could be bounded to?
-///
-/// Rejects the filesystem root and anyone's home directory. Invariant 12: `$HOME`
-/// is not a workspace, and a task whose only repo is `/Users/chris` has made no
-/// decision about where it belongs. The check is structural rather than "is it
-/// MY home" because the server that answers a phone runs on the NAS and reads
-/// paths written on the Mac.
+/// Rejects the filesystem root and anyone's home directory (invariant 12). Structural, not "MY
+/// home", because the NAS server reads paths written on the Mac.
 fn is_workspace(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
     match parts.as_slice() {
@@ -260,12 +226,8 @@ fn folder_label(path: &str) -> String {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string()
 }
 
-/// Every repo the tasks use that no project owns, most-used first.
-///
-/// Read from the tasks themselves rather than a registry, because there is no
-/// registry: a repo becomes known by a task naming it. A repo a project owns is
-/// left out on purpose — it is reached through that project, and listing it a
-/// second time would offer two chips for one place.
+/// Repos the tasks use that no project owns, most-used first; there is no registry. Owned repos are
+/// omitted to avoid two chips for one place.
 pub fn bare_repos(conn: &Connection) -> Result<Vec<BareRepo>, AppError> {
     let sql = format!(
         "SELECT repo_path, COUNT(*) AS n FROM tasks
@@ -291,14 +253,9 @@ pub fn bare_repos(conn: &Connection) -> Result<Vec<BareRepo>, AppError> {
     Ok(out)
 }
 
-/// How well a repo's folder name is present in the text. 0 = not at all.
-///
-/// The WHOLE name has to appear — as one word (`telly`, `cxtasks`) or with every
-/// hyphenated part present (`globex-course-studio` needs globex, course AND studio).
-/// A project name matches on any one of its words, and that is tolerable for a
-/// name somebody chose; a folder name is chosen by the toolchain and made of
-/// generic parts, and "studio" alone must not file a music request under a
-/// video-course repo.
+/// The WHOLE folder name must appear, as one word or with every hyphenated part
+/// (`globex-course-studio` needs all three). Folder names are generic, so "studio" alone must not
+/// match.
 fn repo_name_score(label: &str, hay: &[String]) -> usize {
     let parts = words(label);
     let compact: String = parts.concat();
@@ -313,11 +270,7 @@ fn repo_name_score(label: &str, hay: &[String]) -> usize {
     }
 }
 
-/// Places whose own name appears in the text, scored by matched characters.
-///
-/// Character count rather than word count so a longer, more specific name wins:
-/// "review the pocketbuddy paywall" matches both `pocketbuddy` (11) and
-/// `Apollo Outreach Review` (6, on "review"), and the specific one should win.
+/// Scored by matched characters, not words, so the longer, more specific name wins.
 fn name_candidates(projects: &[Project], repos: &[BareRepo], text: &str) -> Vec<Candidate> {
     let hay = words(text);
     let mut out: Vec<Candidate> = projects
@@ -348,18 +301,10 @@ fn name_candidates(projects: &[Project], repos: &[BareRepo], text: &str) -> Vec<
     out
 }
 
-/// An FTS5 expression that ORs every usable token.
-///
-/// Deliberately not [`crate::db::search::build_match_expr`], which ANDs: search
-/// wants every word present, routing wants the rare word to dominate. bm25's
-/// IDF then does the work a stopword list would otherwise have to — "for" and
-/// "the" match half the database and score near nothing, "globex" matches four
-/// rows and scores high — so no stopword list exists here on purpose.
-///
-/// Quoting follows the same rule as search (gotcha #26): every token is quoted
-/// so FTS5 operators in user input are literal text, and an interior `"` is
-/// doubled. Raw interpolation turns "budget (" into a syntax error that
-/// surfaces as a silent no-match.
+/// ORs the tokens, unlike [`crate::db::search::build_match_expr`]: bm25's IDF downweights common
+/// words, so there is deliberately no stopword list.
+/// Quote every token and double an interior `"` (gotcha #26), or input like "budget (" is a syntax
+/// error that silently matches nothing.
 fn or_match_expr(text: &str) -> Option<String> {
     let parts: Vec<String> = text
         .split_whitespace()
@@ -378,19 +323,10 @@ fn has_fts(conn: &Connection) -> bool {
     .unwrap_or(false)
 }
 
-/// Places that already own tasks matching this text, by summed bm25.
-///
-/// The sum is computed in Rust rather than SQL because `bm25()` is an
-/// fts5 auxiliary function and SQLite refuses it inside an aggregate
-/// ("unable to use function bm25 in the requested context").
-///
-/// A task votes for where it LIVES: its project, or failing that the project
-/// that owns its repo, or failing that the repo itself. Tasks with neither are
-/// excluded. They are numerous — four of the eight tasks mentioning "globex" on
-/// the live database have no project — and counting them would let the absence
-/// of a decision vote on the decision. A task with a repo and no project HAS
-/// decided where it goes, which is why it votes now: leaving it out made every
-/// repo-only task invisible to routing.
+/// Places that already own tasks matching this text. bm25 is summed in Rust because SQLite refuses
+/// `bm25()` inside an aggregate.
+/// A task votes for its project, else the project owning its repo, else the repo itself. Tasks with
+/// neither are excluded, so the absence of a decision can't vote on it.
 fn history_candidates(conn: &Connection, text: &str) -> Result<Vec<Candidate>, AppError> {
     if !has_fts(conn) {
         return Ok(Vec::new());
@@ -435,14 +371,8 @@ fn history_candidates(conn: &Connection, text: &str) -> Result<Vec<Candidate>, A
         }
     };
 
-    // TWO windows, filled independently, and that is what keeps the flagship
-    // case working. One shared window let tasks that live in a bare repo take
-    // slots from the project's own tasks and dilute its share: "rerun the seo
-    // report for globex" fell from 23.1 to 18.1 for CXVentures once the
-    // `globex-course-studio` folder's tasks started voting, dropped under
-    // [`MIN_SHARE`], and the sentence the whole router was built for started
-    // asking. Projects vote exactly as they did before; a bare repo has its own
-    // window and is weighed against them in [`route_with`].
+    // TWO windows, filled independently: in one shared window, bare-repo tasks take slots from a
+    // project's own tasks and dilute its share below [`MIN_SHARE`]. [`route_with`] weighs the two.
     let mut tally: Vec<(Dest, f64, usize)> = Vec::new();
     let (mut project_votes, mut repo_votes) = (0, 0);
     for (project, repo, weight) in rows {
@@ -480,23 +410,15 @@ fn history_candidates(conn: &Connection, text: &str) -> Result<Vec<Candidate>, A
     Ok(out)
 }
 
-/// Decide the destination, or decline.
-///
-/// Name beats history unconditionally. That ordering is not a preference, it is
-/// the fix for a measured failure: "acme demo follow up" gives the history vote
-/// to `CXVentures` (22.0) while the correct answer, `Acme / Intake`, finishes last
-/// at 4.45 — because four years of Acme work is discussed in CXVentures tasks.
-/// The project's own name is the stronger evidence whenever it is present.
+/// Decide the destination, or decline. Name beats history unconditionally, because work for one
+/// project is often discussed in another project's tasks and the history vote then picks the wrong
+/// one.
 pub fn route(conn: &Connection, text: &str, projects: &[Project]) -> Result<Routing, AppError> {
     route_with(conn, text, projects, true)
 }
 
-/// Names only — what [`route`] would say without the history vote.
-///
-/// This is how a typed ANSWER is read ("Telly", "telly is the project"). An
-/// answer names the place; the request it answers was already routed by
-/// history and got nowhere, and letting the same evidence vote a second time
-/// would put the answer back where the question came from.
+/// Names only, for reading a typed ANSWER: history already failed on the request, and letting it
+/// vote again would put the answer back where the question came from.
 pub fn route_names(conn: &Connection, text: &str, projects: &[Project]) -> Result<Routing, AppError> {
     route_with(conn, text, projects, false)
 }
@@ -526,10 +448,7 @@ fn route_with(
         let top = votes.first()?;
         let runner_up = votes.get(1).map_or(0.0, |c| c.score);
         let total: f64 = votes.iter().map(|c| c.score).sum();
-        // `total` can be zero when every hit scores 0.0, which bm25 does return.
-        // Guarding it keeps the share from being NaN, which compares false
-        // against everything and would fail in the safe direction by accident
-        // rather than on purpose.
+        // bm25 can score every hit 0.0; guarding `total` keeps the share from being NaN.
         (total > 0.0
             && top.score / total >= MIN_SHARE
             && top.support >= MIN_SUPPORT
@@ -540,11 +459,8 @@ fn route_with(
         history.iter().filter(|c| c.kind == DestKind::Project).collect();
     let repo_votes: Vec<&Candidate> =
         history.iter().filter(|c| c.kind == DestKind::Repo).collect();
-    // A project wins on the terms it always did. A bare repo is only picked when
-    // no project clears the bar AND the repo outweighs the strongest project —
-    // a folder with three matching tasks must not beat a project that matched
-    // nearly as well, because that is the mistake of filing under the folder
-    // what belongs to the project that owns the topic.
+    // A bare repo is only picked when no project clears the bar AND the repo outweighs the
+    // strongest project, so a small folder can't take work from the project that owns the topic.
     let history_pick = clears(&project_votes).or_else(|| {
         let best_project = project_votes.first().map_or(0.0, |c| c.score);
         clears(&repo_votes).filter(|c| c.score >= best_project * MIN_RATIO)
@@ -567,12 +483,8 @@ fn route_with(
     })
 }
 
-/// Describe each place to Jev in the vocabulary its own tasks use.
-///
-/// The criteria map takes free text, so `CXVentures` can be presented as
-/// "CXVentures — recent: globex, seo, dmarc, apollo" instead of a bare name. This
-/// is the only lever that addresses the vocabulary gap for a judge, and it is
-/// cheap: one indexed query per place against titles already in the database.
+/// Describes each place to Jev in its own tasks' vocabulary, the only lever on a judge's vocabulary
+/// gap.
 fn describe(conn: &Connection, dest: &Dest) -> String {
     let (head, titles): (String, Vec<String>) = match dest {
         Dest::Project(project) => {
@@ -712,11 +624,8 @@ pub fn assess(conn: &Connection, text: &str) -> Result<Assessed, AppError> {
     let projects = db::projects::list(conn, false)?;
     let mut routing = route(conn, text, &projects)?;
 
-    // Jev is offered projects first, then the repos no project owns — the same
-    // places the deterministic route knows. It used to see projects only, which
-    // is why a request about a bare repo could never be answered by it either.
-    // Its answer maps back to the real place by position: `assess_capture`
-    // returns whichever string it was handed, and the strings are enriched.
+    // Jev is offered projects first, then unowned repos. Its answer maps back by position, since
+    // `assess_capture` returns whichever enriched string it was handed.
     let dests: Vec<Dest> = projects
         .iter()
         .map(|p| Dest::Project(p.name.clone()))
@@ -803,14 +712,9 @@ fn title_of(text: &str) -> String {
     }
 }
 
-/// Queue the task if it was armed, or say why it was not.
-///
-/// A refusal to queue is data here, not a failed request: by this point the
-/// task is filed and the sentence is safe, and the caller is better served by
-/// "filed, but it cannot run yet because …" than by an error that loses the
-/// task reference. Only a `Dispatch` refusal is folded this way — those are
-/// the guards in `queue_for_background`, which all run before it writes
-/// anything. A database error still fails the request.
+/// Queue the task if armed, or say why not. A `Dispatch` refusal is returned as data, since the
+/// task is already filed and those guards run before any write. A database error still fails the
+/// request.
 fn arm(
     conn: &mut Connection,
     task: Task,
@@ -907,14 +811,8 @@ fn underway(task: &Task) -> bool {
     matches!(task.status.as_str(), "queued" | "in_progress")
 }
 
-/// A replayed request for a task that already has a place.
-///
-/// Changes nothing: not the place (the tap that got here may name a different
-/// one, and honouring it would need a decision nobody asked for), and not the
-/// status of a run in flight — queueing a task that is `in_progress` puts it
-/// back at `queued`, where a second claim wins against the run already going.
-/// It reports what is true of the row, so the screen never shows a project the
-/// task is not in.
+/// A replayed request for an already placed task changes nothing: queueing an `in_progress` run
+/// would put it back at `queued`, where a second claim wins against the running one.
 fn replay(
     conn: &mut Connection,
     task: Task,
@@ -944,19 +842,9 @@ fn replay(
     Ok(IntakeResult { task, routing, queued, session: None, held })
 }
 
-/// A held request answered late: give an unplaced task its place.
-///
-/// # Why this exists
-///
-/// `db::tasks::create` is idempotent on a client id — a replay returns the
-/// existing row and changes nothing. That is right for a retried capture and
-/// wrong for a chip tap, which re-files the SAME id with a project attached:
-/// the tap silently did nothing, the task stayed unplaced, and queueing it
-/// failed with "add a repo path first". Every "Which project?" chip has been
-/// dead since the Ask tab shipped.
-///
-/// Only a task with neither project nor repo is placed. One that already has a
-/// place is left alone, so a replay of a finished request stays a replay.
+/// Gives an unplaced task its place on a late answer: `db::tasks::create` is idempotent on a client
+/// id, so a chip tap re-filing the SAME id would otherwise do nothing.
+/// Only a task with neither project nor repo is placed.
 fn place(
     conn: &Connection,
     task: Task,
@@ -981,15 +869,9 @@ fn place(
 }
 
 /// Free text to a filed, routed, optionally running task.
-///
-/// # Nothing here touches the network
-///
-/// Routing is name matching plus one indexed FTS query, so this holds the write
-/// lock for microseconds. Jev's judgment comes from [`assess`], which the client
-/// calls first and passes back through `project` / `priority` / `status`. A
-/// caller that skips it still gets the deterministic route — which is what makes
-/// a one-shot capture from a Shortcut work, and why Jev being off, expired or
-/// unreachable never costs anybody a captured sentence.
+/// Nothing here touches the network, so the write lock is held only briefly. Jev's judgment comes
+/// from [`assess`] via `project` / `priority` / `status`; Jev being unreachable never loses a
+/// captured sentence.
 pub fn intake(conn: &mut Connection, req: &IntakeRequest) -> Result<IntakeResult, AppError> {
     let text = req.text.trim();
     if text.is_empty() {
@@ -1034,10 +916,8 @@ pub fn intake(conn: &mut Connection, req: &IntakeRequest) -> Result<IntakeResult
         route(conn, text, &projects)?
     };
 
-    // A project made around a repo owns it from then on, so the next sentence
-    // that names the project lands there without being told. Refused, with the
-    // current owner named, when another project already has it — before any row
-    // is written.
+    // A project made around a repo owns it from then on. Refused, naming the current owner, before
+    // any row is written if another project has it.
     if let (Some(p), Some(r)) = (project, &repo) {
         db::projects::add_repo(conn, p, r, false)?;
     }
@@ -1080,16 +960,10 @@ pub fn intake(conn: &mut Connection, req: &IntakeRequest) -> Result<IntakeResult
     Ok(IntakeResult { task, routing, queued, session: None, held })
 }
 
-/// The next thing said in a thread: comment on the task, then work it again.
-///
-/// The comment IS the instruction. `dispatch::history_block` replays comments
-/// and the last run's handoff, and a continuation prompt says pick up where the
-/// previous run stopped — so the second run starts from the first one's answer
-/// instead of from nothing, which is what a reply to an agent means.
-///
-/// A task that is queued or running is only commented on. Queueing it again
-/// would let a second claim win against a run already in flight; the message
-/// says so, and the comment is there for the next run.
+/// The next thing said in a thread: the comment IS the instruction, replayed by
+/// `dispatch::history_block`.
+/// A queued or running task is only commented on, or a second claim could win against the run in
+/// flight.
 fn follow_up(
     conn: &mut Connection,
     req: &IntakeRequest,
@@ -1137,15 +1011,10 @@ fn follow_up(
     Ok(IntakeResult { task, routing, queued, session: None, held })
 }
 
-/// A reply that runs in T3: into the thread of `continue_run`, or a new thread
-/// on the same task when that run never got one.
-///
-/// A busy thread is not a reason to hold it, unlike the runner's: T3 queues the
-/// message as the thread's next turn. A done task is reopened, because the
-/// session lane won't open closed work and a reply says there is more to do.
-///
-/// One message is one comment and one run, both named after the phone's id for
-/// it, so sending it again finds them instead of saying it twice.
+/// A reply that runs in T3: into `continue_run`'s thread, or a new one. A busy thread doesn't hold
+/// it, since T3 queues the message. A done task is reopened, because the session lane won't open
+/// closed work.
+/// The comment and run are both named after the phone's id, so a resend doesn't say it twice.
 fn reply_in_t3(
     conn: &Connection,
     req: &IntakeRequest,
@@ -1224,15 +1093,9 @@ mod tests {
     use super::*;
     use crate::db::schema::test_conn;
 
-    /// A fixture shaped like the real database, because the thresholds were
-    /// fitted against it.
-    ///
-    /// The four sentences below are the ones measured on the live DB on
-    /// 2026-09-19; the titles here are abbreviated versions of real tasks, kept
-    /// only dense enough to reproduce each outcome. What must survive is the
-    /// SHAPE: `Globex` is a client with no project of its own whose work lives in
-    /// `CXVentures`, and `Acme / Intake` is a project whose subject is also
-    /// discussed in CXVentures tasks.
+    /// Fixture shaped like the real database, which the thresholds were fitted against. Keep the
+    /// SHAPE: `Globex` has no project and its work lives in `CXVentures`; `Acme / Intake`'s subject
+    /// is also discussed there.
     fn seeded() -> Connection {
         let conn = test_conn();
         let file = |title: &str, project: &str| {
@@ -1265,35 +1128,23 @@ mod tests {
         route(conn, text, &projects).unwrap().pick
     }
 
-    /// The case the whole module exists for.
-    ///
-    /// "globex" appears in no project NAME, so a judge shown only names cannot get
-    /// this right — it is the vocabulary gap from `vault-mcp/docs/launcher.md`.
-    /// History has the answer because the tasks are already filed.
+    /// The case the module exists for: "globex" is in no project NAME, so only history can answer.
     #[test]
     fn a_client_named_in_no_project_routes_by_history() {
         let conn = seeded();
         assert_eq!(pick(&conn, "rerun seo report for globex").as_deref(), Some("CXVentures"));
     }
 
-    /// The measured failure that made name matching outrank the history vote.
-    ///
-    /// On the live database this sentence gave `CXVentures` 22.0 and left the
-    /// correct answer, `Acme / Intake`, last at 4.45 — because years of Acme work is
-    /// discussed in CXVentures tasks. The project's own name is the stronger
-    /// evidence whenever it is present.
+    /// Why name matching outranks history: the history vote gave `CXVentures` this sentence and
+    /// ranked the correct `Acme / Intake` last.
     #[test]
     fn a_project_named_outright_beats_whatever_history_says() {
         let conn = seeded();
         assert_eq!(pick(&conn, "acme demo follow up").as_deref(), Some("Acme / Intake"));
     }
 
-    /// The measured failure that put an absolute floor under the vote.
-    ///
-    /// "buy milk" led its runner-up by 3.0x on the live database — clear of
-    /// [`MIN_RATIO`] — on the strength of two weak matches. A ratio test alone
-    /// would have filed a grocery errand under a software project. Declining is
-    /// the correct answer and costs the user one tap.
+    /// Why there is an absolute floor: "buy milk" cleared [`MIN_RATIO`] on two weak matches.
+    /// Declining is correct.
     #[test]
     fn an_errand_belonging_to_no_project_is_declined_not_guessed() {
         let conn = seeded();
@@ -1330,11 +1181,8 @@ mod tests {
         assert_eq!(pick(&conn, "move alpha over to gamma"), None);
     }
 
-    /// FTS5 operators in a captured sentence are literal text, never syntax.
-    ///
-    /// Invariant 2's rule, restated for the OR expression this module builds:
-    /// raw interpolation turns an ordinary sentence into a query error, and the
-    /// symptom is a silent no-match rather than anything that looks wrong.
+    /// FTS5 operators in a captured sentence are literal text (invariant 2), or a query error shows
+    /// up as a silent no-match.
     #[test]
     fn punctuation_in_the_sentence_cannot_break_the_query() {
         let conn = seeded();
@@ -1482,12 +1330,8 @@ mod tests {
 
     const TELLY: &str = "/Users/chris/Projects/telly";
 
-    /// `seeded()` plus the shape that broke: repos no project owns.
-    ///
-    /// `telly` is the phone sentence that started this — three tasks, all with a
-    /// repo and none with a project. `globex-course-studio` is a folder whose name
-    /// is made of generic words. The home-directory task is what `T222` really
-    /// is: a repo of `$HOME`, which decided nothing.
+    /// `seeded()` plus repos no project owns: `telly`, a generic-worded `globex-course-studio`, and
+    /// a task whose repo is `$HOME`, which decided nothing.
     fn seeded_with_repos() -> Connection {
         let conn = seeded();
         let repo_task = |title: &str, repo: &str| {

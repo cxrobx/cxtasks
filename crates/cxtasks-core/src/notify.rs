@@ -1,30 +1,7 @@
-//! Where the runner hands off a "your run finished" banner.
-//!
-//! The runner used to call `notify_macos::show_notification` directly, and that
-//! single line was the only thing stopping `runner/` from building for Linux.
-//!
-//! # Why a process-global hook and not a trait parameter
-//!
-//! The obvious alternative is a `&dyn Notifier` threaded down to
-//! `finish_run`. It would need to pass through five signatures, and ~30 tests
-//! construct those by hand — so the diff would be dominated by test bodies
-//! gaining an argument they do not care about. That is exactly the churn the
-//! split is trying to avoid, and it would make the "no test body changed"
-//! review gate useless precisely where it is most needed.
-//!
-//! A `OnceLock` set once at startup is the same shape `notify_macos::APP_HANDLE`
-//! already uses for the same reason, so it is also the shape a reader of this
-//! codebase already knows.
-//!
-//! # Why the default is silence
-//!
-//! An unset notifier drops the banner. On Linux that is not a degradation, it
-//! is the truth: nobody is standing at the NAS to see a notification, and the
-//! run's outcome is on the task either way. Notification is a courtesy to
-//! someone at the machine; a machine with no one at it owes no courtesy.
-//!
-//! It is emphatically NOT a substitute for recording the outcome — that goes
-//! through `db::runs::finish`, which has nothing to do with this module.
+//! The runner's banner hook, keeping `runner/` buildable for Linux; a process-global `OnceLock`
+//! like `notify_macos::APP_HANDLE`.
+//! Unset means silence, which is right on the NAS. It is NOT a substitute for recording the outcome
+//! (`db::runs::finish`).
 
 use std::sync::OnceLock;
 
@@ -36,11 +13,7 @@ pub trait Notifier: Send + Sync {
 
 static NOTIFIER: OnceLock<Box<dyn Notifier>> = OnceLock::new();
 
-/// Install the process's notifier. First call wins.
-///
-/// Returns whether it was installed. A second call is a no-op and says so
-/// rather than panicking: losing a banner is not worth taking down a run, and
-/// a silent overwrite would make "which notifier is live" unanswerable.
+/// First call wins; returns whether it installed. A second call is a no-op, not a panic.
 pub fn set_notifier(notifier: Box<dyn Notifier>) -> bool {
     let installed = NOTIFIER.set(notifier).is_ok();
     if !installed {
@@ -63,12 +36,8 @@ mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// The no-op default must not panic. This is the Linux path, and it is
-    /// reached on the unhappy branch of a run that has already failed — the
-    /// worst possible moment to discover an unwrap.
-    ///
-    /// Deliberately asserts nothing about delivery, so it holds whether or not
-    /// the test below has already claimed the `OnceLock`.
+    /// The no-op default must not panic: it is the Linux path, reached after a failed run. Asserts
+    /// no delivery, so it holds whoever claimed the `OnceLock`.
     #[test]
     fn posting_with_no_notifier_installed_is_silent_not_fatal() {
         post("task-1", "title", "body");
@@ -82,14 +51,8 @@ mod tests {
         }
     }
 
-    /// An installed notifier actually receives the banner.
-    ///
-    /// Worth its lines because the failure it catches is invisible: the hook
-    /// compiles, the runner calls it, every test passes, and notifications
-    /// simply stop — a regression nobody reports, because nothing looks broken.
-    ///
-    /// This is the only test that installs a notifier, so the `OnceLock` is
-    /// uncontended and the assertion is deterministic.
+    /// An installed notifier receives the banner; otherwise notifications could stop silently. The
+    /// only test that installs one, so the `OnceLock` is uncontended.
     #[test]
     fn an_installed_notifier_receives_the_banner() {
         assert!(set_notifier(Box::new(Counting)), "nothing else may install one");

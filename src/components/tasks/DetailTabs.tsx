@@ -10,27 +10,12 @@ import { linkCount, TaskLinks } from "@/components/tasks/TaskLinks";
 type Tab = "activity" | "subtasks" | "links";
 
 /**
- * Everything below Notes and the CX Code block, as three tabs.
- *
- * It was seven headed sections — Tags, Subtasks, Blocked by, Continuity, Runs,
- * Comments, and the set-aside footer — rendering whether or not they held
- * anything. On a bare task, the common case, three of them existed only to say
- * so ("Nothing blocking this.", "No continuity links.", "Never dispatched."),
- * two inputs were always open, and the half ran ~600px below the note. Tags
- * moved up into the property strip, Archive/Trash behind the pane's ⋯, and
- * the rest is here: the half is only ever as tall as ONE tab.
- *
- * **Each tab's count is what keeps a closed tab honest.** "Is anything in
- * there" is answered without opening it, and the Links count goes red while a
- * blocker is open — a blocker is the one link that changes what you can do,
- * and it must not be hidden by being on a tab you didn't pick. (The property
- * strip's Waiting chip says it too.)
- *
- * **The tab is per-task**, like the agent setup's collapse: the parent
- * form is keyed on `task.id`, so a new task starts from its own default. The
- * default is DERIVED until you pick — the first tab with something in it —
- * because runs, comments and relations load after the pane mounts, and a
- * default fixed at mount would be decided against empty lists.
+ * Everything below Notes and the CX Code block, as three tabs: subtasks, blockers, continuity
+ * links, runs and comments. Tags live in the property strip and Archive/Trash behind the pane's ⋯.
+ * Each tab's count keeps a closed tab honest, and the Links count goes red while a blocker is
+ * open, so a blocker is never hidden on a tab you didn't pick.
+ * The tab is per-task (the parent form is keyed on `task.id`). The default is DERIVED until you
+ * pick, because runs, comments and relations load after the pane mounts.
  */
 export function DetailTabs({
   task,

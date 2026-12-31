@@ -1,36 +1,12 @@
-//! Whether a piece of agent prose will READ well in the app — what the pane
-//! will drop, and what will arrive as a wall.
-//!
-//! Notes, comments and run results render in the app through one markdown
-//! surface that mounts inline HTML and SVG through a sanitize allowlist
-//! (`src/lib/markdownSchema.ts`, gotcha #28). Whatever is not on that list
-//! vanishes from the pane without a trace, and the author never finds out: an
-//! agent writes `Vec<String>` outside backticks, the parser reads `<String>` as
-//! a tag, and the note says "Vec". The only moment anyone can fix that is at
-//! write time, and nearly every write arrives through the MCP — so the MCP's
-//! write tools run [`check`] and say, in their reply, what will not show.
-//!
-//! It REPORTS and never rewrites. The body is stored exactly as sent: a check
-//! that "fixed" text would be a second renderer with opinions. What the reply
-//! tells the agent to do about it depends on the path ([`Channel`]), because
-//! only notes can be rewritten — a comment or a completion result cannot.
-//!
-//! **The allowlist is shared, not copied.** `markdown_allowlist.json` holds
-//! every tag and every attribute, read here and imported by the frontend
-//! schema, so the warning and the pane cannot disagree about what renders.
-//! The one thing the JSON cannot say is a value constraint (`input` may only be
-//! a checkbox); the TypeScript keeps those, and this check does not model them.
-//!
-//! The scan is deliberately a scan, not a parser. Code is excluded the way the
-//! renderer excludes it (fenced blocks and inline code spans are literal
-//! text), and anything that is not unambiguously a tag — an autolink, an
-//! email, `a < b` — is left alone. A false negative costs one silent drop, the
-//! status quo; a false positive teaches agents to ignore the check, so the
-//! bias is towards saying nothing.
-//!
-//! [`audit`] runs the same check over a week of writes, for the weekly
-//! `script:prose-audit` tripwire (`cxtasks-runner --prose-audit`): the check
-//! only helps if agents act on it, and that is measured rather than assumed.
+//! Whether agent prose will render in the app: markdown goes through a sanitize allowlist
+//! (`src/lib/markdownSchema.ts`, gotcha #28) and anything off it vanishes, so the MCP's write tools
+//! run [`check`].
+//! It REPORTS and never rewrites; the reply depends on the [`Channel`], since only notes can be
+//! rewritten.
+//! `markdown_allowlist.json` is shared with the frontend, not copied; value constraints stay in
+//! TypeScript.
+//! A scan, not a parser, biased towards silence, since false positives teach agents to ignore it.
+//! [`audit`] backs `script:prose-audit` (`cxtasks-runner --prose-audit`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -65,11 +41,8 @@ impl Allowed {
     }
 }
 
-/// An HTML attribute as written (`stroke-width`, `xlink:href`, `class`) and
-/// the hast property name the JSON uses (`strokeWidth`, `xLinkHref`,
-/// `className`) compare equal once lower-cased with `-` and `:` removed. The
-/// two exceptions `property-information` makes are the only ones that matter
-/// in prose: `class` and `for`.
+/// HTML attribute names and the JSON's hast property names compare equal lower-cased without `-`
+/// and `:`, except `class` and `for`.
 fn normalize_attr(name: &str) -> String {
     let lower: String = name
         .chars()
@@ -425,10 +398,8 @@ fn attributes(inner: &str) -> Vec<(&str, &str)> {
     out
 }
 
-/// `md` with every fenced block and inline code span blanked out, so markup
-/// that renders as literal code is never mistaken for markup that renders.
-/// Line structure is kept, so a blank line stays a blank line for `tag_end`
-/// and a fence still separates the paragraphs around it for `walls`.
+/// `md` with code blocks and spans blanked, so literal code isn't flagged. Line structure is kept
+/// for `tag_end` and `walls`.
 fn outside_code(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
     let mut fence: Option<(u8, usize)> = None;
@@ -565,10 +536,8 @@ impl Audit {
     }
 }
 
-/// Every note, agent comment and run result written in the last `days` days,
-/// scored with [`check`]. Notes count from the task's creation: a body edited
-/// later is not dated on its own, and dating it by `updated_at` would re-score
-/// an old note every time its status moved.
+/// Scores every note, agent comment and run result from the last `days` days. Notes are dated by
+/// task creation, since `updated_at` would re-score them on every status move.
 pub fn audit(conn: &rusqlite::Connection, days: i64) -> rusqlite::Result<Audit> {
     let window = format!("-{days} days");
     let label = "COALESCE('T' || t.short_id, t.id)";

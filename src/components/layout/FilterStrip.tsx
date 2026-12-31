@@ -1,21 +1,9 @@
 /**
- * The filter strip: everything the list is applying, said on screen.
- *
- * Its own row under the header rather than chips inside the search box, which
- * is what this used to be. A view's locked chip is a sentence ("Due later,
- * deferred, or on a tripwire"), and a sentence plus two filters plus the
- * controls does not fit a 30rem field — it wrapped to a second row at the
- * third chip, in an area, which is the common case.
- *
- * Three kinds of thing live here, and the distinction is the design:
- *
- * - **Locked chips** are the view's identity. No ×, because taking "Held back"
- *   off Waiting leaves a title making a claim the list no longer supports.
- * - **Filter pills** are one per (facet, operator), values joined — `Status
- *   is not Done, In review` rather than two pills saying half of it each.
- *   Clicking one edits it; × removes the whole pill.
- * - **Two icon buttons**, save and sort. Icons because a text button is what
- *   forced the second row; state is carried by colour and named in the title.
+ * The filter strip: everything the list is applying, on its own row under the header.
+ * Locked chips are the view's identity and have no ×, or the title claims something the list no
+ * longer does.
+ * Filter pills are one per (facet, operator) with values joined; × removes the whole pill.
+ * Save and sort are icon buttons, since text buttons forced a second row.
  */
 import { Bookmark, ArrowUpDown, ChevronLeft, ChevronRight, Check, Lock } from "lucide-react";
 import {
@@ -46,13 +34,8 @@ import type {
 } from "@/types/task";
 
 /**
- * Statuses the strip offers — all seven, `queued` included.
- *
- * Deliberately NOT `USER_STATUSES`, which exists to keep `queued` from being
- * *set* by hand (it's the runner's atomic claim key — invariant 16). Filtering
- * by it is a read: "what's sitting in the drain queue" is a legitimate
- * question, and hiding the option here would make it unanswerable for safety
- * reasons that only apply to writes.
+ * All seven statuses, `queued` included. Unlike `USER_STATUSES`, which blocks *setting* `queued`
+ * (the runner's claim key, invariant 16), filtering by it is only a read.
  */
 const FILTER_STATUSES: TaskStatus[] = [
   "todo",
@@ -167,12 +150,9 @@ export function FilterStrip() {
   const [sortOpen, setSortOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Click-outside closes both popovers. **Capture phase**, because Tauri's
-  // injected `drag.js` registers a BUBBLE-phase `mousedown` on `document` and
-  // calls `stopImmediatePropagation()` for anything landing in a drag region
-  // (gotcha #15) — which is the whole header above this strip. A bubble
-  // listener never sees those clicks, so the popover stayed open over the top
-  // of the app with nothing on screen to say why.
+  // Click-outside uses **capture phase**: Tauri's `drag.js` calls `stopImmediatePropagation()` on
+  // bubble-phase
+  // `mousedown` in drag regions (gotcha #15), so a bubble listener never sees header clicks.
   useEffect(() => {
     if (!pane && !sortOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -548,11 +528,8 @@ function MenuRow({
 }
 
 /**
- * `is` / `is not`, on top of every value pane.
- *
- * The date facets keep `before`/`after` instead — the same control saying the
- * thing a date bound actually means, which is why `FilterOp` has four members
- * rather than a separate negation flag.
+ * `is` / `is not` atop each value pane; date facets use `before`/`after` instead, hence four
+ * `FilterOp` members.
  */
 function OpToggle({
   facet,
@@ -679,12 +656,9 @@ function ValueList({
 }
 
 /**
- * Before/after date entry for one facet.
- *
- * The input is SEEDED with today rather than starting empty, because an empty
- * `type="date"` in WKWebView paints a plausible grey sample date instead of a
- * placeholder — the exact looks-like-data trap `DateField` documents. Seeding
- * means the field always shows a value that IS the value.
+ * Seeded with today, because an empty `type="date"` in WKWebView paints a grey sample date that
+ * looks like data
+ * (see `DateField`).
  */
 function DatePane({
   facet,

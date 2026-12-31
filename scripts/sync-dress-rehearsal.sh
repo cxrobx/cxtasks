@@ -1,19 +1,7 @@
 #!/usr/bin/env bash
-# The whole pairing, against a COPY, with the cutover's verification gate.
-#
-# WHY THIS EXISTS
-#
-# Pairing is the highest-risk operation in this project: it is the moment a
-# database that has been standalone for a year starts taking writes from
-# somewhere else. The plan's mitigations — a backup, and a rollback that is one
-# toggle — are both about surviving a failure. This is about not having one. It
-# runs the entire sequence against a `.backup` copy and applies the same gate
-# the real cutover uses.
-#
-# It NEVER touches the live database and never talks to the real canonical node.
-# Seeding the real node from a copy would stamp it with the COPY's host id, and
-# the Mac would then be refused by the very check that exists to protect it.
-# Both ends here are throwaway.
+# The whole pairing against a `.backup` COPY, with the cutover's verification gate.
+# NEVER touches the live database or the real node: seeding it from a copy would stamp the COPY's
+# host id and get the Mac refused.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -50,10 +38,7 @@ cp "$WORK/canon/tok" "$WORK/mac/tok"
 chmod 600 "$WORK/canon/tok" "$WORK/mac/tok"
 auth_header() { printf 'header = "Authorization: Bearer %s"\n' "$(cat "$WORK/canon/tok")"; }
 
-# A SECOND, board-scoped token — the one a phone would carry. It exists here
-# only so the scope split on `/attachments/*` is proven at the wire rather than
-# in a unit test: reading an image is reading a task, writing bytes into the
-# master store is not.
+# A second, board-scoped token, to prove the `/attachments/*` scope split at the wire.
 ( umask 077; openssl rand -hex 32 > "$WORK/canon/board-tok" )
 cp "$WORK/canon/board-tok" "$WORK/mac/board-tok"
 chmod 600 "$WORK/canon/board-tok" "$WORK/mac/board-tok"
@@ -78,10 +63,7 @@ start() {
   CXTASKS_ROLE="$role" \
     "$REPO/target/debug/cxtasks-server" > "$WORK/$dir.log" 2>&1 &
   PIDS+=("$!")
-  # Disowned so the shell does not print "Terminated: 15" when cleanup kills it.
-  # That notice arrives AFTER the PASS banner and makes a clean run look like a
-  # failure — which matters more than usual here, because this script is the
-  # gate somebody reads right before deciding to cut over.
+  # Disowned so "Terminated: 15" doesn't appear after the PASS banner and look like a failure.
   disown "$!" 2>/dev/null || true
 }
 
@@ -187,10 +169,7 @@ reconcile >/dev/null
 echo "    push (delete): ok"
 
 # attachments: the row travels as state, the BYTES follow
-#
-# The live database holds zero attachment rows, so this section MAKES one — a
-# file under the data root and a row naming it, exactly the pair the app writes.
-# Everything after that is the real code path.
+# The live database has no attachment rows, so this makes a file and row as the app would.
 
 say "attachments — bytes are canonical on the node, and the Mac keeps a cache"
 mkdir -p "$WORK/mac/attachments"

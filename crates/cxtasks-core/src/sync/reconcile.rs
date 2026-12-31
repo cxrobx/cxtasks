@@ -1,20 +1,6 @@
-//! One code path for a five-second gap and a five-day one.
-//!
-//! There is no "catch up" mode and no separate first-run path. A host that has
-//! been shut in a bag for a week runs exactly what a host that reconciled ten
-//! seconds ago runs — sweep, push, pull — because a second code path is a
-//! second set of bugs that only appear after the situation nobody can reproduce
-//! on purpose.
-//!
-//! # The ordering rule that keeps work
-//!
-//! Push **before** pull, and **do not pull at all if anything failed to push.**
-//!
-//! A pull applies post-images and deletes local rows the peer does not have.
-//! So pulling on top of an un-pushed change does not merely leave it behind —
-//! it actively reverts it, or deletes the row entirely, and the user watches
-//! work they saw succeed disappear with no error anywhere. Staying behind is
-//! recoverable; being silently rolled back is not.
+//! One code path (sweep, push, pull) for any gap length.
+//! Push **before** pull, and **do not pull at all if anything failed to push**: a pull would revert
+//! or delete un-pushed work.
 
 use rusqlite::Connection;
 
@@ -25,11 +11,8 @@ use crate::sync::outbox::PushFailure;
 use crate::sync::pair::Peer;
 use crate::sync::{leases, outbox, state, sweep};
 
-/// How many intents go up per round trip.
-///
-/// Bounded so a host returning from a long offline stretch does not build one
-/// enormous request that times out and then rebuilds it identically forever.
-/// The next reconcile takes the next batch.
+/// Intents per round trip, bounded so a long-offline host doesn't build a request that times out
+/// forever.
 const PUSH_BATCH: u32 = 500;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -50,19 +33,10 @@ pub struct ReconcileReport {
 }
 
 impl ReconcileReport {
-    /// Did anything change HERE? The UI redraws on this.
-    ///
-    /// Only the pull counts. A push is outbound and alters nothing locally, so
-    /// including it would redraw the screen every time this host had something
-    /// to say — and a redraw resets in-progress edits (gotcha #24). The symptom
-    /// would be losing characters while typing, on a timer, whenever you had
-    /// just made a change.
+    /// Only the pull counts; redrawing after a push would discard in-progress edits (gotcha #24).
     pub fn changed(&self) -> bool {
-        // A DOWNLOAD counts and an upload does not, for the reason above: an
-        // image appearing where a broken thumbnail was is a visible change,
-        // while sending one alters nothing here. It cannot loop, either — a
-        // file that arrived is no longer missing, so the next pass has nothing
-        // to fetch and reports quiet.
+        // Downloads count, uploads don't. It can't loop, since an arrived file is no longer
+        // missing.
         self.pulled.changed() || self.blobs.changed()
     }
 }
@@ -80,14 +54,8 @@ fn data_version(conn: &Connection) -> Result<i64, AppError> {
     Ok(conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
 }
 
-/// Hash every synced table's visible columns straight from SQLite without
-/// allocating JSON values.
-///
-/// Used on the slow path when `PRAGMA data_version` reports another connection
-/// committed during the HTTP round trips: a host-local write (`run_events`
-/// streaming during a run, `tasks.reminded_at`) leaves this fingerprint
-/// unchanged so it does not starve pulls, while any write to a synced table
-/// changes it and aborts the stale snapshot apply.
+/// Fingerprint of synced tables' visible columns. When `data_version` moved during HTTP calls,
+/// host-local writes leave it unchanged while synced writes change it and abort the stale apply.
 fn synced_fingerprint(conn: &Connection) -> Result<u64, AppError> {
     use rusqlite::types::ValueRef;
     use std::hash::{Hash, Hasher};
@@ -150,12 +118,9 @@ pub fn reconcile(conn: &mut Connection, peer: &dyn Peer) -> Result<ReconcileRepo
 
     let mut pulled_and_committed = false;
     for _attempt in 0..MAX_PULL_ATTEMPTS {
-        // 1. Sweep, so changes that bypassed the verb table — the MCP's, the
-        //    runner's — become intents before anything is sent.
-        //    Capture `PRAGMA data_version` and a fingerprint of synced state
-        //    under the same write lock so step 3 can tell whether another
-        //    connection mutated a synced table while the HTTP calls were in
-        //    flight (closing invariant 32's between-sweep-and-pull window).
+        // 1. Sweep, so MCP and runner writes become intents before sending.
+        // Capture `PRAGMA data_version` and a fingerprint under the same write lock, so step 3
+        // detects writes made during the HTTP calls (invariant 32).
         let (version_after_sweep, fp_after_sweep) = {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             report.swept += sweep::run(&tx)?;
@@ -177,12 +142,8 @@ pub fn reconcile(conn: &mut Connection, peer: &dyn Peer) -> Result<ReconcileRepo
             }
         }
 
-        // 3. Pull — but only when nothing is left behind.
-        //
-        // `outbox::count` rather than `report.failed.is_empty()`: the peer stops at
-        // its first failure, so everything after it is still queued and equally
-        // un-represented upstream. Asking the outbox covers both, and covers a
-        // batch that was merely larger than PUSH_BATCH.
+        //    Pull, only when nothing is left behind. Check `outbox::count`, not `report.failed`:
+        // 3. the peer stops at its first failure, and batches can exceed PUSH_BATCH.
         if outbox::count(conn)? > 0 {
             report.held_back = true;
             return Ok(report);
@@ -190,13 +151,9 @@ pub fn reconcile(conn: &mut Connection, peer: &dyn Peer) -> Result<ReconcileRepo
 
         let snapshot = peer.snapshot()?;
 
-        // 3a. Apply atomically — only if no other connection wrote a synced row
-        //     or queued an outbox verb while push/snapshot were in flight.
-        //     Fast path: unchanged `data_version` proves no other connection
-        //     committed anything, so we skip hashing. Slow path: re-hash synced
-        //     tables so host-local writes (`run_events`, `reminded_at`) don't
-        //     cause needless retries, while a synced write aborts this stale
-        //     apply and loops back to sweep + push it.
+        // 3a. Apply atomically, only if no other connection wrote a synced row or queued a verb
+        // meanwhile. Unchanged `data_version` skips hashing; otherwise re-hash, and on a synced
+        // write loop back to sweep and push.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let outbox_grew = outbox::count(&tx)? > 0;
         let synced_moved = outbox_grew
@@ -208,10 +165,8 @@ pub fn reconcile(conn: &mut Connection, peer: &dyn Peer) -> Result<ReconcileRepo
         }
 
         report.pulled = crate::sync::apply::apply_snapshot_in_tx(&tx, &snapshot)?;
-        // What just arrived is the peer's, not ours — see `adopt_digests`.
-        // Runs inside the same write lock as the apply so a local write to a
-        // Whole-swept table right after commit can never be absorbed into the
-        // peer's digest.
+        // What arrived is the peer's (see `adopt_digests`). Inside the apply's write lock, so a
+        // later local write can't be absorbed into the peer's digest.
         sweep::adopt_digests(&tx)?;
         crate::db::meta::set(
             &tx,
@@ -228,14 +183,9 @@ pub fn reconcile(conn: &mut Connection, peer: &dyn Peer) -> Result<ReconcileRepo
         return Ok(report);
     }
 
-    // 3b. Attachment bytes, AFTER the rows — see `sync::blobs`. The peer only
-    //     accepts bytes for a row it already holds, so this has to follow both
-    //     the push (which gave it our rows) and the pull (which gave us its).
-    //
-    //     Its failures are reported and never raised: one unreachable file is
-    //     one missing image, and it must not fail a reconcile whose rows all
-    //     landed. The next pass retries it, because the work is re-derived
-    //     from what is on disk rather than from a queue.
+    // 3b. Attachment bytes AFTER the rows (see `sync::blobs`): the peer only accepts bytes for
+    // rows it holds.
+    // Failures are reported, never raised, and retried next pass.
     report.blobs = crate::sync::blobs::reconcile_bytes(conn, peer)?;
 
     // 4. Top the lease up while the peer is known to be reachable. Doing it
@@ -268,11 +218,8 @@ mod tests {
         /// matter — the property under test is that ANY failure stops the pull.
         refuse: bool,
         pushes: RefCell<usize>,
-        /// The twin's attachment bytes. In memory rather than on disk because
-        /// `paths::attachments_dir()` is process-global — two "nodes" inside
-        /// one test binary cannot have two of them, and a test must never write
-        /// into the real Mac's store. The local half of the transfer still goes
-        /// through the real filesystem code, against a temp directory.
+        /// In memory because `paths::attachments_dir()` is process-global and a test must never
+        /// write the real Mac's store.
         blobs: RefCell<std::collections::HashMap<String, Vec<u8>>>,
     }
 
@@ -571,20 +518,9 @@ mod tests {
         assert!(!leases::needs_refill(&conn).unwrap());
     }
 
-    /// **Bytes follow rows, and a byte that cannot be found does not sink the
-    /// reconcile.**
-    ///
-    /// The attachment row travels as a post-image like any other, and the peer
-    /// then *asks* for the file — which is the ordering `sync::blobs` argues
-    /// for, observed end to end. Here neither end holds the bytes, so the
-    /// fetch fails; the reconcile must still succeed, because one missing
-    /// image must never stop a database syncing.
-    ///
-    /// It deliberately moves no bytes: `reconcile` resolves the local store
-    /// through `paths::attachments_dir()`, which is process-global and, in a
-    /// test binary, is the real Mac's. The transfer itself is proven against a
-    /// temp directory in `sync::blobs`, and end to end by
-    /// `scripts/sync-dress-rehearsal.sh`.
+    /// **Bytes follow rows, and a missing byte doesn't sink the reconcile.**
+    /// Deliberately moves no bytes, since `paths::attachments_dir()` here is the real Mac's;
+    /// transfer is proven in `sync::blobs` and `scripts/sync-dress-rehearsal.sh`.
     #[test]
     fn an_attachment_row_travels_and_the_peer_then_asks_for_its_bytes() {
         let mut conn = local();
@@ -655,10 +591,8 @@ mod tests {
         assert_eq!(parent_of(&conn).as_deref(), Some("products"), "and the pull did not revert it");
     }
 
-    /// **A chosen icon travels.** `set_project_appearance` / `set_tag_appearance`
-    /// edit rows made long ago — the case a `created_at` watermark never sees —
-    /// so this pins that the appearance rides the same whole-table digest the
-    /// drag-into-an-area fix put `projects` and `tags` behind (v29).
+    ///  *A chosen icon travels**: appearance edits to old rows ride the whole-table digest, which a
+    /// *`created_at` watermark would miss.
     #[test]
     fn a_chosen_icon_reaches_the_peer_and_survives_the_pull() {
         let mut conn = local();
@@ -931,12 +865,8 @@ mod tests {
         }
     }
 
-    /// **Invariant 32's same-second window, reproduced end to end.**
-    ///
-    /// A dependency added on another connection (e.g. `cxtasks-mcp`) while a
-    /// reconcile is fetching the hub's snapshot used to be deleted by
-    /// `delete_absent` as soon as that stale snapshot applied. It must now
-    /// survive locally and be swept + pushed on the retry.
+    ///  *Invariant 32's same-second window**: a dependency added during the snapshot fetch must
+    /// *survive and be pushed on retry, not deleted by `delete_absent`.
     #[test]
     fn a_dependency_added_during_a_pull_survives_and_reaches_the_peer() {
         let tmp = TempDb::new();
@@ -1100,10 +1030,8 @@ mod tests {
         }
     }
 
-    /// Host-local writes (`run_events` streaming from a live background run, or
-    /// `tasks.reminded_at`) bump SQLite's `data_version` without touching any
-    /// synced data. The fingerprint distinguishes them so a streaming run does
-    /// not starve or repeatedly retry pulls.
+    /// Host-local writes bump `data_version`; the fingerprint keeps a streaming run from starving
+    /// pulls.
     #[test]
     fn a_host_local_write_during_a_pull_does_not_retry_the_pull() {
         let tmp = TempDb::new();

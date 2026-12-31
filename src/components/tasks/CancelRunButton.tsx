@@ -4,19 +4,9 @@ import { api } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
 /**
- * Stop an in-flight background run.
- *
- * **"Stopping…" is not a spinner waiting on a promise — the promise resolves
- * immediately.** Cancelling writes a flag the runner reads at its next 250ms
- * poll (see `paths::cancel_flag_path`), so the only thing the call confirms is
- * that the request was *accepted*, never that the process is dead. The label
- * therefore stays until the run's status actually changes and this unmounts,
- * which is the only honest signal that it worked.
- *
- * No confirm. The gesture is already deliberate, the run keeps whatever text it
- * had produced, and a write-enabled run has a checkpoint — so "Undo this run"
- * next door is the real undo, and a dialog here would only add friction to the
- * one control you reach for when something is going wrong.
+ * Cancel only sets a flag the runner polls every 250ms (`paths::cancel_flag_path`), so "Stopping…"
+ * stays until
+ * the run's status changes. No confirm: partial text is kept and "Undo this run" is the real undo.
  */
 export function CancelRunButton({
   runId,

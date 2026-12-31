@@ -1,8 +1,5 @@
-//! Normalized execution traces for background runs.
-//!
-//! These rows are deliberately small and safe to render. Provider-native JSON,
-//! reasoning, tool output and arbitrary inputs stay out of the application DB:
-//! they are both much larger and much more likely to contain sensitive data.
+//! Run traces, small and safe to render: provider JSON, reasoning, tool output and arbitrary inputs
+//! stay out of the db (large and likely sensitive).
 
 use crate::error::AppError;
 use rusqlite::{params, Connection, Row};
@@ -58,10 +55,8 @@ fn row_to_event(row: &Row) -> rusqlite::Result<RunEvent> {
     })
 }
 
-/// Append one event, returning `None` when the same provider call/phase was
-/// already recorded. One writer owns a run in normal operation; the SQL still
-/// calculates the next sequence inside the insert so recovery and tests cannot
-/// accidentally reuse one.
+/// Append an event, `None` if that call/phase exists. The next sequence is computed inside the
+/// insert so it can't be reused.
 pub fn append(
     conn: &Connection,
     run_id: &str,

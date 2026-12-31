@@ -1,34 +1,7 @@
-//! One verb table.
-//!
-//! Every operation the app can perform, in a single `match`, keyed by the same
-//! names the frontend already invokes. `#[tauri::command]` is RPC with named
-//! arguments — `invoke(name, argsObject)` — so this is a transcription of a
-//! shape that already existed, not a new design.
-//!
-//! # Why this exists
-//!
-//! A sync server needs to execute these verbs. Without one table it would need
-//! its own implementation of every one, and two implementations of "complete a
-//! task" drift within a month — the second copy forgets that completion
-//! materializes the next recurrence instance, or that a `project` change
-//! prefills `repo_path`. Routing the Tauri commands through here as well is
-//! what makes drift impossible rather than merely discouraged: there is
-//! nowhere for a second answer to live.
-//!
-//! # Why not just expose `db::*`
-//!
-//! Wrong grain. `complete_task` is `recurrence::complete_with_recurrence` —
-//! two db calls plus materialization — and `create_task` validates the
-//! recurrence rule before writing. Exposing the db layer means every caller
-//! reimplements those compositions, which is the mistake invariant 17
-//! documents in a different key.
-//!
-//! # Argument convention
-//!
-//! **snake_case, always.** Tauri accepts camelCase from JavaScript and converts
-//! it, so `crate::commands` receives typed parameters and builds the JSON here
-//! with snake_case keys. camelCase never reaches this module, and the wire
-//! format matches the database and the rest of the API.
+//! One verb table for every app operation, used by Tauri commands and a sync server so their
+//! behavior can't drift (such as recurrence on completion).
+//! Don't expose `db::*`: verbs compose several db calls and validation (invariant 17).
+//! Arguments are always snake_case; camelCase never reaches this module.
 
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
@@ -38,23 +11,16 @@ use serde_json::Value;
 use crate::db;
 use crate::error::AppError;
 
-/// What completing a task produced.
-///
-/// `next` is the materialized recurrence instance, if the task repeats — a
-/// separate row with its own id and date, which is why the caller cannot derive
-/// it and why `complete_task` cannot be `update(status = done)`.
+/// `next` is the materialized recurrence instance, a separate row the caller can't derive, so
+/// `complete_task` can't be `update(status = done)`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompletionResult {
     pub completed: db::tasks::Task,
     pub next: Option<db::tasks::Task>,
 }
 
-/// The serializable face of `dispatch::QueueOutcome`.
-///
-/// The runner facts travel back WITH the task rather than being left for the
-/// user to discover: gotcha #18 is that queueing into a runner that isn't
-/// running looks exactly like queueing into one that is, and the task then sits
-/// at `queued` forever with nothing on screen to explain it.
+/// Serializable `dispatch::QueueOutcome`. Runner facts travel with the task because queueing into a
+/// stopped runner looks identical and leaves it `queued` forever (gotcha #18).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct QueueResult {
     pub task: db::tasks::Task,
@@ -82,21 +48,9 @@ pub struct TaskRelations {
     pub is_superseded: bool,
 }
 
-/// Verbs that mean nothing away from the machine that owns the files.
-///
-/// A sync server must refuse these rather than execute them, because executing
-/// them would act on the SERVER's disk while the caller meant theirs. They fall
-/// into three groups:
-///
-/// * **A human is at the machine** — `dispatch_foreground` opens a terminal
-///   window for someone to watch (invariant 12).
-/// * **It reads or writes local paths** — `suggest_repos` scans `~/Projects`;
-///   `run_diff` and `restore_checkpoint` resolve a git ref in a local checkout
-///   (and `restore_checkpoint` resets a working tree); the two attachment ADD
-///   verbs take source paths on local disk, which is why upload needs its own
-///   HTTP route rather than this table.
-/// * **It is about this process or this OS** — the runner's launchd
-///   registration, `run_queue_once`, native appearance, the notification latch.
+/// Verbs a sync server must refuse, since they'd act on the SERVER's disk or process: those needing
+/// a human (`dispatch_foreground`, invariant 12), those reading or writing local paths
+/// (`restore_checkpoint` resets a tree; attachment ADDs), and process/OS verbs.
 pub const HOST_LOCAL: &[&str] = &[
     "dispatch_foreground",
     "suggest_repos",
@@ -114,19 +68,12 @@ pub const HOST_LOCAL: &[&str] = &[
     // the phone would be offering scripts the phone cannot see, so it stays
     // here and the phone types a name (which the Mac's runner then judges).
     "tripwire_scripts",
-    // Both probe THIS machine. `executor_available` runs `Provider::preflight()`
-    // against the local CLI; `get_dispatch_prompt` resolves a repo path through
-    // `resolve_repo_or_home`. Until they were listed here a remote caller got
-    // "unknown command" for two verbs that exist — the exact misleading refusal
-    // this list is for.
+    // Both probe THIS machine (local CLI preflight and repo path), so they're listed to give
+    // remote callers the right refusal instead of "unknown command".
     "executor_available",
     "get_dispatch_prompt",
-    // Sync CONFIGURATION — who this machine talks to. Running one of these
-    // through a server would configure the server instead, and `/rpc`'s board
-    // scope refuses only three verbs by name, so a phone's token would
-    // otherwise be able to unpair the Mac it syncs with. The protocol itself
-    // stays on the server as `/sync/*`; this is how a node is told who to talk
-    // to, which is nobody else's business.
+    // Sync configuration: run via a server it would configure the server, and a phone token could
+    // unpair the Mac it syncs with. The protocol stays on the `/sync/` routes.
     "sync_status",
     "sync_pair",
     "sync_now",
@@ -171,12 +118,8 @@ fn ok<T: Serialize>(value: T) -> Result<Value, AppError> {
     serde_json::to_value(value).map_err(|e| AppError::General(format!("could not encode result: {e}")))
 }
 
-/// Validate a recurrence rule before it is stored.
-///
-/// Both `create_task` and `update_task` do this, and neither may skip it: an
-/// unparseable rule stored on a task is a completion that silently fails to
-/// materialize the next instance, discovered days later when the task simply
-/// does not come back.
+/// Both `create_task` and `update_task` must validate recurrence rules: an unparseable one silently
+/// fails to materialize the next instance.
 fn check_recurrence(rule: &str) -> Result<(), AppError> {
     if rule.trim().is_empty() {
         return Ok(());
@@ -207,10 +150,8 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             }
             ok(db::tasks::create(conn, &task)?)
         }
-        // Free text from a client that has no project picker — see
-        // `crate::intake`. `intake_route` is READ-ONLY on purpose: it is the
-        // half that may call Jev, and a write verb runs inside `BEGIN
-        // IMMEDIATE`.
+        // Free-text intake (`crate::intake`). `intake_route` is READ-ONLY because it may call Jev,
+        // and a write verb runs inside `BEGIN IMMEDIATE`.
         "intake_route" => ok(crate::intake::assess(conn, &arg::<String>(args, "text")?)?),
         "intake_resolve" => ok(crate::intake::resolve(conn, &arg::<String>(args, "text")?)?),
         "intake_places" => ok(crate::intake::places(conn)?),
@@ -244,25 +185,10 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             crate::attachments::remove_managed_records(&attachments);
             ok(())
         }
-        // **Replays as a QUERY, not as a list, and that is a real divergence.**
-        //
-        // The recorded intent carries `{}`, because that is what the caller
-        // sent. Replayed on the peer it runs the same `DELETE … WHERE
-        // deleted_at IS NOT NULL` against the PEER's trash, which need not hold
-        // the same rows: a task the phone trashed and this host has not pulled
-        // yet is destroyed by an action the user took against a set that did
-        // not include it.
-        //
-        // Left as-is deliberately rather than papered over. Fixing it properly
-        // means recording the resolved ids, which means `dispatch_synced` being
-        // able to rewrite an intent's arguments from a verb's result, and
-        // `empty_trash` returning ids instead of the count the UI shows in its
-        // toast. That is a real change to three things, and the right time to
-        // make it is when the apply path exists to test it against — not
-        // mid-phase, on a guess about what the applier will look like.
-        //
-        // Bounded meanwhile: everything it can over-destroy was already in a
-        // trash, and both ends converge to the same empty trash afterwards.
+        // Replays as a QUERY: on the peer it empties the PEER's trash, possibly destroying rows
+        // the user never saw. Left deliberately; a proper fix records resolved ids, needing
+        // `dispatch_synced` changes.
+        // Bounded: only trashed rows are affected and both ends converge.
         "empty_trash" => {
             let attachments = db::attachments::for_trashed_tasks(conn)?;
             let n = conn.execute("DELETE FROM tasks WHERE deleted_at IS NOT NULL", [])?;
@@ -277,14 +203,8 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
         "trash_countdowns" => ok(trash_countdowns(conn)?),
         "reorder_tasks" => {
             let ids: Vec<String> = arg(args, "ids")?;
-            // A SAVEPOINT, not a transaction. Identical semantics on its own —
-            // SQLite starts a transaction for a savepoint taken outside one, and
-            // rusqlite rolls both back on drop — but a savepoint NESTS, and a
-            // transaction does not. Once sync wraps every verb so the local
-            // write and its outbox entry commit together, an arm that opened
-            // its own transaction would fail with "cannot start a transaction
-            // within a transaction". Pinned by
-            // `a_verb_that_opens_its_own_transaction_still_works_inside_an_outer_one`.
+            // A SAVEPOINT, not a transaction, because it nests under sync's outer transaction.
+            // Pinned by `a_verb_that_opens_its_own_transaction_still_works_inside_an_outer_one`.
             let tx = conn.savepoint()?;
             for (i, id) in ids.iter().enumerate() {
                 tx.execute(
@@ -350,12 +270,8 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             conn, &arg::<String>(args, "host")?,
         )?.into_iter().map(|r| r.id).collect::<Vec<_>>()),
 
-        // ── hosts ──────────────────────────────────────────────────────────
-        // A READ. It does not register this machine, deliberately: a host row
-        // means "a machine that runs tasks", and the only process entitled to
-        // write one is the runner. `cxtasks-server` calls this too, and it
-        // cannot execute anything — a row from it would claim to do everything
-        // and drain nothing.
+        // A READ that deliberately doesn't register this machine: a host row means "runs tasks",
+        // writable only by the runner (`cxtasks-server` calls this too and drains nothing).
         "list_hosts" => {
             let hosts = db::hosts::list(conn)?;
             let mut out = Vec::with_capacity(hosts.len());
@@ -364,10 +280,7 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
                 let remote = db::hosts::mirror_remote(conn, &h.id)?;
                 out.push(serde_json::json!({
                     "capability": h,
-                    // Alongside rather than inside `HostCapability`, because
-                    // `satisfies` takes it separately and putting it on the
-                    // struct would invite somebody to read it from there and
-                    // skip the parameter.
+                    // Kept outside `HostCapability` because `satisfies` takes it separately.
                     "mirrors": mirrors,
                     "mirror_remote": remote,
                     "is_this_host": h.id == crate::host::host_id(),
@@ -406,11 +319,8 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             conn,
             opt::<u32>(args, "limit")?.unwrap_or(24),
         )?),
-        // A lookup, not a list. `recent_runs` was the only verb returning runs,
-        // so `cxtasks://run/<id>` could not resolve anything older than its
-        // window — and the fix is a verb that takes an id, not a bigger window.
-        // Returns the same `RunWithTask` shape the list does, so a deep link
-        // and a tapped row render through one code path on the client.
+        // Lookup by id so `cxtasks://run/<id>` resolves runs older than `recent_runs`' window.
+        // Same `RunWithTask` shape as the list.
         "get_run" => ok(db::runs::get_with_task(conn, &arg::<String>(args, "run_id")?)?),
         "budget_status" => ok(db::meta::budget_status(conn)?),
         "save_budget_settings" => {
@@ -421,10 +331,8 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             db::meta::reset_budget_window(conn)?;
             ok(db::meta::budget_status(conn)?)
         }
-        // Acts on the host that EXECUTES it — the kill switch is a file in that
-        // host's data dir. That is the right semantics for a runner pausing
-        // itself, and the reason per-host pause needs its own surface rather
-        // than this verb reaching across hosts.
+        // Acts on the executing host (the kill switch is a file in its data dir); per-host pause
+        // needs its own surface.
         "set_background_paused" => {
             let paused: bool = arg(args, "paused")?;
             let path = crate::paths::kill_switch_path();
@@ -442,12 +350,8 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             ok(crate::paths::background_paused())
         }
         "cancel_run" => ok(cancel_run(conn, &arg::<String>(args, "run_id")?)?),
-        // "Open on Mac mini" from the phone. NOT host-local, unlike
-        // `dispatch_foreground`: it opens nothing here. It records a
-        // `requested` foreground run addressed to the machine that runs the
-        // task, sync carries it there, and that machine's runner opens it in
-        // Herdr (`runner::session`). The write is an ordinary row, so it
-        // travels as a post-image like every other state change.
+        // "Open on Mac mini" from the phone. NOT host-local: it records a `requested` foreground
+        // run, which sync carries to the target machine's runner to open in Herdr.
         "request_session" => ok(crate::session::request(
             conn,
             &arg::<String>(args, "task_id")?,
@@ -460,11 +364,8 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             &crate::ask_thread::records_dir(),
             &arg::<String>(args, "run_id")?,
         )),
-        // Canonical, unlike its foreground sibling: queueing is a database
-        // write plus a set of guards, none of which need a human at the
-        // machine. `queue_for_background` takes a connection-lending closure
-        // because the Tauri caller re-locks per access; here there is one
-        // connection, so the closure just hands it over.
+        // Canonical, unlike foreground dispatch: queueing is just a db write with guards. The
+        // closure hands over the one connection.
         "queue_background" => {
             let task_id: String = arg(args, "task_id")?;
             let outcome = crate::dispatch::queue_for_background(
@@ -533,11 +434,8 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             db::relations::RelationKind::parse(&arg::<String>(args, "kind")?)?,
         )?),
 
-        // tripwires
-        // Read-only: the volatile row for every live tripwire task, keyed by
-        // task id — the `task_tag_map` shape, one call for the whole board.
-        // Setting, re-arming and "check now" all go through `update_task`;
-        // evaluating goes through the runner and nowhere else.
+        // Read-only tripwire runtime rows keyed by task id. Setting, re-arming and "check now" go
+        // through `update_task`; only the runner evaluates.
         "list_tripwire_runtime" => ok(db::tripwires::runtime_map(conn)?),
 
         "list_comments" => ok(db::comments::for_task(conn, &arg::<String>(args, "task_id")?)?),
@@ -712,11 +610,7 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             opt::<u32>(args, "limit")?.unwrap_or(50),
         )?),
 
-        // ── refusals ────────────────────────────────────────────────────────
-        //
-        // Named separately from "unknown verb" so a caller learns WHICH kind of
-        // mistake it made. "That verb only runs on the machine that owns the
-        // files" is actionable; "unknown command" sends you looking for a typo.
+        // Refuse host-local verbs separately from unknown ones, so callers don't hunt for a typo.
         other if is_host_local(other) => Err(AppError::Validation(format!(
             "'{other}' can only run on the host that owns the files, not through the verb table"
         ))),
@@ -724,19 +618,10 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
     }
 }
 
-/// Verbs that only READ.
-///
-/// Being wrong here is safe in exactly one direction, which is why the list can
-/// exist at all. A mutating verb missing from it takes the transactional path —
-/// correct, marginally slower. A read verb missing from it does the same. The
-/// only harmful mistake is listing a verb that actually writes, and
-/// [`tests::every_verb_called_read_only_really_changes_nothing`] runs each one
-/// against a seeded database and fails if it changes a single row.
-///
-/// It exists purely so that reading a task does not take a write lock on a file
-/// four processes share.
-/// Every verb the table answers. Used only by tests, and kept beside the table
-/// so the two are edited together.
+/// Verbs that only READ, so reading doesn't write-lock a file four processes share. Listing a
+/// writer is the only harmful mistake, guarded by
+/// [`tests::every_verb_called_read_only_really_changes_nothing`].
+/// ALL_VERBS below is test-only, kept beside the table so they're edited together.
 pub const ALL_VERBS: &[&str] = &[
     "list_tasks", "get_task", "list_subtasks", "create_task", "update_task", "complete_task",
     "trash_task", "restore_task", "archive_task", "unarchive_task", "destroy_task", "empty_trash",
@@ -779,46 +664,15 @@ const READ_ONLY: &[&str] = &[
     "runs_finished_elsewhere",
 ];
 
-/// Verbs whose effect belongs to the machine that ran them, so replaying them
-/// elsewhere would be wrong even though they change rows.
-///
-/// Short by construction: most host-local effects are files rather than rows
-/// (`set_background_paused`, `cancel_run`), and a verb that changes nothing is
-/// never recorded in the first place.
-/// Verbs that REMOVE rows, and therefore the only ones recorded as intents.
-///
-/// # Why state does not travel as a verb
-///
-/// Replaying a state-creating verb on the peer and sweeping its post-image are
-/// not merely redundant — they conflict, and the conflicts are silent:
-///
-/// * `create_task` replayed on the peer makes the peer generate its OWN uuid
-///   and claim its OWN T-number, so the swept post-image of the local row then
-///   collides. It surfaces as `UNIQUE constraint failed: tasks.short_id`, which
-///   is the lucky version.
-/// * `complete_task` on a RECURRING task materializes the next instance. The
-///   peer materializes its own, the sweep delivers the local one, and the
-///   result is a duplicate future task that nothing reports.
-///
-/// A post-image can express every state change there is. The one thing it
-/// cannot express is a row that is **gone** — a swept table reports rows that
-/// exist. So deletions travel as verbs and everything else travels as state,
-/// and the two mechanisms stop overlapping.
-///
-/// # Why this list is discovered rather than declared
-///
-/// [`tests::the_list_of_deleting_verbs_matches_what_the_verbs_actually_do`]
-/// runs every verb against a seeded database and fails naming any that made a
-/// synced table shrink without being listed here. A delete missing from this
-/// list never reaches the peer, and the next pull resurrects what it removed.
+/// Only row-REMOVING verbs are recorded as intents. State travels as post-images because replaying
+/// creates conflicts (new uuid/T-number, duplicate recurrence), but post-images can't express a
+/// deleted row.
+/// A missing delete never reaches the peer and the next pull resurrects it;
+/// [`tests::the_list_of_deleting_verbs_matches_what_the_verbs_actually_do`] discovers them.
 const DELETES_ROWS: &[&str] = &[
     "delete_comment",
-    // **Was missing, and the discovery test could not see it**: the fixture
-    // below never created an attachment row, so this verb ran against a task
-    // with nothing to delete, shrank no table and passed. The consequence was
-    // that removing an attachment on one machine never travelled, and the next
-    // pull resurrected the row — and then the byte transfer dutifully
-    // re-downloaded the image. A delete that undoes itself on a timer.
+    // Without this entry attachment deletion never synced and the next pull resurrected it and
+    // re-downloaded the image; the test missed it because its fixture had no attachment.
     "delete_task_attachment",
     "delete_project",
     "delete_section",
@@ -841,57 +695,26 @@ fn is_read_only(cmd: &str) -> bool {
     READ_ONLY.contains(&cmd)
 }
 
-/// Execute one verb, and record it if sync is on and it changed anything.
-///
-/// # The one transaction
-///
-/// Applying the change and recording the intent must commit together. A crash
-/// between them drops the change silently — the local database moves on, the
-/// peer never hears, and the next pull quietly reverts it. That is the failure
-/// the outbox exists to prevent, so it cannot be two statements.
-///
-/// # Why mutation is DETECTED, not declared
-///
-/// The alternative is a list of writing verbs, which is one more thing to
-/// forget on every new verb — and forgetting means that verb's changes silently
-/// stop syncing, with no call site to grep for. `total_changes()` asks the
-/// database what actually happened, so a verb added next year is recorded
-/// correctly by a function nobody edited.
-///
-/// # With sync off
-///
-/// Straight through to [`dispatch`], no transaction, no lookup beyond one
-/// indexed `app_meta` read. The standalone Mac must behave byte-identically,
-/// and this is the line that guarantees it.
+/// Execute a verb and record it if sync is on and it changed anything. Apply and record must commit
+/// together, or a crash loses the change and the next pull reverts it.
+/// Mutation is detected via `total_changes()`, not declared, so new verbs can't be forgotten.
+/// With sync off it goes straight to [`dispatch`]; the standalone Mac must behave byte-identically.
 pub fn dispatch_synced(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value, AppError> {
-    // The canonical node keeps no outbox: it IS the thing peers reconcile
-    // against, so an intent recorded there would be drained by nobody and the
-    // table would grow forever. It still runs inside the transaction below, so
-    // a verb that half-succeeds still rolls back.
+    // The canonical node keeps no outbox (nobody would drain it), but still runs transactionally
+    // so half-success rolls back.
     let record = crate::sync::state::enabled(conn) && !crate::sync::state::is_canonical(conn);
     if (!crate::sync::state::enabled(conn)) || is_read_only(cmd) {
         return dispatch(conn, cmd, args);
     }
 
-    // IMMEDIATE, not deferred. A deferred transaction takes its write lock on
-    // the first write, and an upgrade that collides with another writer fails
-    // rather than waiting — which would surface as random `database is locked`
-    // errors on ordinary edits, since four processes share this file.
+    // IMMEDIATE: a deferred transaction's lock upgrade fails instead of waiting, causing random
+    // `database is locked` with four processes sharing the file.
     conn.execute_batch("BEGIN IMMEDIATE")?;
 
-    // **A recorded verb is queued behind every row it refers to.** Only the
-    // sweep ever queues a row written outside the verb table (the MCP, the
-    // runner) or a create (which travels as state). Without these two sweeps,
-    // the app retagging a task the MCP had just created put `set_task_tags` in
-    // the outbox ahead of the task, the peer refused it as "not found", and a
-    // push stops at its first failure, so sync stood still for hours behind one
-    // intent (2026-10-02).
-    //
-    // BEFORE the verb: the rows it acts on, so a delete finds its target.
-    // AFTER it: the rows it CREATED, so the replay reuses them rather than
-    // minting its own. `set_task_tags` with a new name makes the tag on each
-    // end under a different uuid, and the next sweep then collides on
-    // `tags.name`. The queue then reads: prior state, new state, verb.
+    // Recorded verbs queue behind the rows they reference (MCP/runner writes and creates travel
+    // only by sweep), or the peer refuses them and push stalls.
+    // Sweep BEFORE for acted-on rows, AFTER for created rows, so replay reuses them instead of
+    // colliding (as on `tags.name`).
     let sweeps = record && DELETES_ROWS.contains(&cmd);
     if sweeps {
         if let Err(e) = crate::sync::sweep::run(conn) {
@@ -948,13 +771,8 @@ fn trash_countdowns(conn: &Connection) -> Result<std::collections::HashMap<Strin
         .collect())
 }
 
-/// Ask a run to stop — on this machine or on another one.
-///
-/// Writes BOTH: the row, which replicates and is how a request reaches a remote
-/// host; and, when the run is local, the file, which is what `process.rs`
-/// actually polls and which acts immediately rather than waiting on a
-/// 3-second control loop. See `db::runs::request_cancel` for why the file
-/// stays the interface.
+/// Stop a run anywhere: write the row (reaches remote hosts) and, if local, the file `process.rs`
+/// polls for immediate effect. See `db::runs::request_cancel`.
 fn cancel_run(conn: &Connection, run_id: &str) -> Result<bool, AppError> {
     let Some(run) = db::runs::get(conn, run_id)? else {
         return Err(AppError::NotFound(format!("run {run_id} not found")));
@@ -1014,16 +832,8 @@ mod tests {
         assert!(done["next"].is_null(), "a non-recurring task has no next instance");
     }
 
-    /// A replayed create returns the SAME row instead of a second one.
-    ///
-    /// This is what makes offline capture safe. A phone that queues a create
-    /// and retries after a timeout cannot know whether the first attempt
-    /// landed — so without a client-supplied id, every retry makes a duplicate
-    /// and nothing afterwards can tell the two apart.
-    ///
-    /// Found by running the real app against the real server: an outbox that
-    /// drained twice produced two identical tasks, and the client id was being
-    /// dropped by serde because `NewTask` had no such field.
+    /// A replayed create returns the SAME row, making offline-capture retries safe; the client id
+    /// was once dropped by serde because `NewTask` lacked the field.
     #[test]
     fn creating_with_the_same_client_id_twice_makes_one_task() {
         let mut c = conn();
@@ -1050,11 +860,8 @@ mod tests {
         assert!(!made["id"].as_str().unwrap().is_empty());
     }
 
-    /// A T-number resolves, because `get_task` uses `resolve_ref`.
-    ///
-    /// Worth pinning: swapping it for `db::tasks::get` would compile, pass
-    /// every other test, and quietly break `cxtasks://task/T42` and every
-    /// "handle T69" reference.
+    /// `get_task` uses `resolve_ref`; `db::tasks::get` would compile and break `cxtasks://task/T42`
+    /// and "handle T69".
     #[test]
     fn get_task_accepts_a_t_number_as_well_as_a_uuid() {
         let mut c = conn();
@@ -1065,11 +872,8 @@ mod tests {
         assert_eq!(by_ref["id"], created["id"]);
     }
 
-    /// Completion of a RECURRING task materializes the next instance.
-    ///
-    /// This is the composition the plan cites for why the table wraps verbs
-    /// rather than exposing `db::*`: a caller reaching for `db::tasks::update`
-    /// with `status = done` gets a task that never comes back.
+    /// Completing a recurring task materializes the next instance; `db::tasks::update` with `status
+    /// = done` would not.
     #[test]
     fn completing_a_recurring_task_materializes_the_next_one() {
         let mut c = conn();
@@ -1108,11 +912,9 @@ mod tests {
         assert!(err.contains("invalid recurrence"), "{err}");
     }
 
-    /// `get_run` answers by id, which is what a deep link has.
-    ///
-    /// `recent_runs` is a window and cannot answer `cxtasks://run/<id>` for
-    /// anything older than its limit. The two assertions are a pair: the window
-    /// must NOT contain the run, or this proves nothing.
+    /// `get_run` answers by id, which is what a `cxtasks://run/<id>` deep link has; `recent_runs`
+    /// is a window and misses anything older than its limit.
+    /// The two assertions are a pair: the window must NOT contain the run, or this proves nothing.
     #[test]
     fn get_run_resolves_a_run_the_recent_window_has_dropped() {
         let mut c = conn();
@@ -1158,11 +960,8 @@ mod tests {
         assert_eq!(call(&mut c, "pending_session_request_ids", json!({"host":"mini"})).unwrap(), json!([]));
     }
 
-    /// A host-local verb is refused DIFFERENTLY from an unknown one.
-    ///
-    /// The distinction is the whole value of `HOST_LOCAL`: "that only runs on
-    /// the machine that owns the files" is actionable, and "unknown command"
-    /// sends the caller hunting for a typo that isn't there.
+    /// A host-local verb is refused differently from an unknown one, so the caller doesn't hunt for
+    /// a typo.
     #[test]
     fn a_host_local_verb_is_refused_with_its_own_reason() {
         let mut c = conn();
@@ -1182,10 +981,8 @@ mod tests {
         assert!(err.contains("missing argument 'id'"), "{err}");
     }
 
-    /// Absent and null are the same for an OPTIONAL parameter — and that is
-    /// deliberately not the `TaskPatch` convention, where explicit null means
-    /// "clear this column". These are two different questions and the table
-    /// must not conflate them.
+    /// Absent equals null for OPTIONAL parameters, deliberately unlike `TaskPatch`, where explicit
+    /// null clears a column.
     #[test]
     fn an_optional_argument_treats_absent_and_null_alike() {
         let mut c = conn();
@@ -1218,19 +1015,9 @@ mod tests {
         assert!(got["due_at"].is_null(), "an explicit null must clear it");
     }
 
-    /// The three patch states survive a JSON round trip.
-    ///
-    /// This is the most dangerous thing in the verb table. `TaskPatch` means
-    /// **absent = leave alone, explicit null = clear**, and routing patches
-    /// through JSON puts that contract at the mercy of a serde derive. A plain
-    /// `#[derive(Serialize)]` emits `null` for `None`, which the deserializer
-    /// reads back as `Some(None)` — so every field the caller did not set would
-    /// arrive as an instruction to clear it, and a patch touching one field
-    /// would wipe the rest of the task.
-    ///
-    /// `skip_serializing_if` on every field is what prevents that, and this
-    /// asserts it directly rather than through a symptom, because the symptom
-    /// is silent data loss.
+    /// `TaskPatch`: absent leaves alone, explicit null clears. A plain serde derive would send
+    /// `null` for unset fields and wipe them (silent data loss); `skip_serializing_if` on every
+    /// field prevents it.
     #[test]
     fn a_patch_survives_a_json_round_trip_without_clearing_anything() {
         let patch = db::tasks::TaskPatch {
@@ -1363,13 +1150,8 @@ mod tests {
         conn
     }
 
-    /// **Which verbs REMOVE rows** — discovered, not guessed.
-    ///
-    /// Runs every verb in the table against a seeded database and reports any
-    /// whose execution made a synced table shrink. That set must equal
-    /// `DELETES_ROWS`, because a delete that is not recorded as an intent can
-    /// never travel: post-images describe rows that exist, and the whole point
-    /// of a delete is that one does not.
+    /// Discover which verbs shrink a synced table; must equal `DELETES_ROWS`, since unrecorded
+    /// deletes never travel.
     #[test]
     fn the_list_of_deleting_verbs_matches_what_the_verbs_actually_do() {
         let synced: Vec<&str> = crate::sync::tables::synced_tables().collect();
@@ -1388,11 +1170,8 @@ mod tests {
             call(&mut c, "set_task_tags", json!({ "task_id": &id, "tags": ["a", "b"] })).unwrap();
             let comment = call(&mut c, "add_comment", json!({ "task_id": &id, "body": "hi" })).unwrap();
             call(&mut c, "add_dependency", json!({ "task_id": &id, "blocked_by_id": &other_id })).unwrap();
-            // An attachment row, added through `db::attachments` rather than
-            // the verb table because the two ADD verbs are `HOST_LOCAL` and
-            // take paths on local disk. Without one, `delete_task_attachment`
-            // deletes nothing and this test cannot tell a verb that removes
-            // rows from one that does not — which is exactly how it missed it.
+            // Attachment added via `db::attachments` (ADD verbs are `HOST_LOCAL`); without it
+            // `delete_task_attachment` deletes nothing and escapes detection.
             let attachment = crate::db::attachments::add(
                 &c, &id, None, "shot.png", "image/png",
                 "00000000-1111-2222-3333-444444444444.png", None,
@@ -1419,10 +1198,8 @@ mod tests {
                       else if *cmd == "remove_project_repo" || *cmd == "set_primary_project_repo" { json!(repo_id) }
                       else { json!(id) },
                 "task_id": &id, "blocked_by_id": &other_id, "tags": [], "body": "x",
-                // Tag verbs need a real TAG name, and `rename_tag` needs a
-                // target that already exists — renaming onto an existing tag
-                // MERGES (invariant 17), which removes a row, while renaming
-                // onto a free name is a plain update.
+                // Tag verbs need a real tag name; renaming onto an existing tag merges and removes
+                // a row (invariant 17), onto a free name only updates.
                 "name": if *cmd == "delete_tag" { json!("a") } else { json!("p") },
                 "project": "p", "from": "a", "to": "b", "ids": [&id],
                 "names": ["p"], "repo_path": "/tmp/r", "section_id": json!(null),
@@ -1454,19 +1231,10 @@ mod tests {
         );
     }
 
-    /// **A row deletion outside the verb table never reaches the peer.**
-    ///
-    /// The discovery test above proves every deleting VERB is recorded; it
-    /// cannot see code that deletes without going through a verb at all. The
-    /// MCP did exactly that — `block_task(remove)`, `relate_task(remove)` and
-    /// `tag_task(remove)` called `db::deps::remove`, `db::relations::remove`
-    /// and `db::tags::detach` directly, queued no intent, and the next pull
-    /// from the hub restored what they removed (a dependency came back twice
-    /// on a live task, 2026-12-01). So: outside `db/` (which implements the
-    /// verbs) and this file (which dispatches them), no production code may
-    /// call a row-deleting `db::` function. Route it through
-    /// `api::dispatch_synced` with the verb, or add the site below with the
-    /// reason it cannot sync.
+    /// Deletes outside the verb table never reach the peer: the MCP's direct `db::` removals were
+    /// resurrected by pulls. So outside `db/` and this file, no production code may call a
+    /// row-deleting `db::` function; use `api::dispatch_synced`, or list the site below with its
+    /// reason.
     #[test]
     fn no_row_deletion_bypasses_the_verb_table() {
         // Each entry: (file suffix, call text, why it is allowed).
@@ -1543,13 +1311,8 @@ mod tests {
         );
     }
 
-    /// **The guard that lets `READ_ONLY` exist at all.**
-    ///
-    /// Every verb the wrapper skips the transaction for is run against a seeded
-    /// database and must change zero rows. Listing a verb that actually writes
-    /// is the one harmful mistake available here, and it would be invisible:
-    /// the change would apply locally, never be recorded, and be reverted by
-    /// the next pull.
+    /// Every `READ_ONLY` verb must change zero rows: a writer listed there applies locally, is
+    /// never recorded, and is reverted by the next pull.
     #[test]
     fn every_verb_called_read_only_really_changes_nothing() {
         let mut c = conn();
@@ -1597,15 +1360,8 @@ mod tests {
         assert_eq!(queued.last().unwrap().cmd, "destroy_task", "the verb is queued last");
     }
 
-    /// **A create is NOT recorded**, and that is the architecture rather than an
-    /// omission.
-    ///
-    /// Replayed on the peer it would generate a different uuid and claim a
-    /// different T-number, and the swept post-image of the local row would then
-    /// collide — `UNIQUE constraint failed: tasks.short_id`, which is the
-    /// version that announces itself. `complete_task` on a recurring task is
-    /// the version that does not: both ends materialize a next instance and the
-    /// duplicate is silent.
+    /// A create is deliberately NOT recorded: replay would mint a new uuid/T-number and collide
+    /// with the post-image, and recurring `complete_task` would silently duplicate.
     #[test]
     fn a_create_travels_as_state_rather_than_as_a_replayed_verb() {
         let mut c = synced_conn();
@@ -1649,12 +1405,8 @@ mod tests {
         let _ = id;
     }
 
-    /// A verb refused at the door writes nothing and records nothing.
-    ///
-    /// Deliberately named for what it proves. The recurrence check runs BEFORE
-    /// any write, so this exercises the validation path — it does not prove the
-    /// rollback, which is why the test below exists. (Found by removing the
-    /// `ROLLBACK` and watching this one still pass.)
+    /// A refused verb writes and records nothing. This exercises validation only, not rollback; see
+    /// the next test.
     #[test]
     fn a_verb_refused_before_writing_leaves_nothing_behind() {
         let mut c = synced_conn();
@@ -1672,14 +1424,8 @@ mod tests {
         assert_eq!(crate::sync::outbox::count(&c).unwrap(), 0, "and no intent");
     }
 
-    /// **The atomicity guarantee, tested where it can actually fail.**
-    ///
-    /// If the change lands and the intent does not, the local database has
-    /// moved on, the peer never hears about it, and the next pull silently
-    /// reverts it — the exact data loss the outbox exists to prevent. Dropping
-    /// the table is a blunt way to make the append fail, and it is the only
-    /// failure that matters: everything else about recording an intent is one
-    /// INSERT.
+    /// Atomicity: if the change lands without the intent, the next pull silently reverts it.
+    /// Dropping the outbox table makes the append fail.
     #[test]
     fn a_change_whose_intent_cannot_be_recorded_does_not_survive() {
         let mut c = synced_conn();

@@ -7,23 +7,11 @@ import { shortenPath } from "@/lib/format";
 import { useTaskStore } from "@/stores/taskStore";
 
 /**
- * The project ↔ repository mapping, for one project.
- *
- * This exists because a project's NAME and its directory are different things
- * and neither can be derived from the other: `pocketbuddy` lives at
- * `~/Projects/finance-app`. Before this, three places papered over that by
- * treating the folder name AS the project name, which manufactured a phantom
- * project for every repo whose directory didn't match its product — permanently
- * split from the real one holding the work.
- *
- * Many repos per project, because half the portfolio is a web+iOS pair. At most
- * one project per repo, because that is what makes "which project owns this
- * directory" a question with one answer — which is what a filed task resolves
- * against instead of guessing from the basename.
- *
- * Opaque panel and a near-invisible overlay, matching `SettingsDialog`: popovers
- * portal to the document root, where the backdrop is the transparent window
- * itself (gotcha #22).
+ * Project to repository mapping. A project's name and directory can't be derived from each other
+ * (`pocketbuddy` is `~/Projects/finance-app`); guessing made phantom projects.
+ * Many repos per project, at most one project per repo, so a filed task resolves to one owner.
+ * Opaque panel as in `SettingsDialog`, since popovers portal over the transparent window (gotcha
+ * #22).
  */
 export function ProjectReposDialog({
   project,

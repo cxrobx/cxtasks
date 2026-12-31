@@ -1,18 +1,7 @@
 /**
- * ⌘Z — the undo stack.
- *
- * What this replaced could only take back a delete, and only while its toast
- * was still on screen. Both halves were wrong. The mis-click a todo list
- * actually produces is closing the wrong row, which had no undo at all; and
- * eight seconds is roughly the time it takes to notice, so tying the recovery
- * to the toast meant the recovery expired exactly when it was needed.
- *
- * The two properties most worth pinning are the ones a refactor would quietly
- * break. An inverse must NOT record an inverse of its own, or a second ⌘Z is a
- * redo — indistinguishable from the first one having failed. And undoing the
- * completion of a *recurring* task has to remove the instance that completion
- * materialized, or every undo leaves a duplicate and the list grows by one row
- * each time.
+ * ⌘Z undo stack. An inverse must NOT record its own inverse (or a second ⌘Z is a redo), and
+ * undoing a
+ * recurring completion must remove the instance it created.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -260,19 +249,14 @@ describe("entries that can no longer run", () => {
 });
 
 /**
- * The inverse is diffed from the task the SERVER returned, not from the keys
- * the caller sent — because `db::tasks::update` writes fields nobody asked it
- * to, and an undo blind to those puts the task back in a state that never
- * existed.
+ * Diff the inverse from the task the SERVER returned: `db::tasks::update` writes fields nobody
+ * asked for.
  */
 describe("side effects the caller never asked for", () => {
   /**
-   * **The reachable one.** Moving a task between projects also rewrites
-   * `repo_path` (invariant 17's prefill). Inverting only the applied keys
-   * restored the project name and left the workspace pointing into the project
-   * you just left — recreating the exact stale-workspace dispatch footgun the
-   * prefill exists to prevent, with the launch console showing the wrong repo
-   * as though you had picked it.
+   * Changing project also rewrites `repo_path` (invariant 17), so undo must restore it or a
+   * dispatch targets
+   * the wrong repo.
    */
   it("puts back a workspace the server rewrote when the project changed", async () => {
     useTaskStore.setState({

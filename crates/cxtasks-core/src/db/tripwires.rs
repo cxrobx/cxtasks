@@ -204,13 +204,9 @@ fn rechecks_while_tripped(conn: &Connection, task: &Task) -> Result<bool, AppErr
 /// The lease predicate: nobody holds one, or the one held has expired.
 const LEASE_FREE: &str = "(r.lease_id IS NULL OR datetime(r.lease_expires_at) < datetime('now'))";
 
-/// Armed tripwires whose check is due now, oldest-requested first.
-///
-/// SQL decides everything about the TASK — live, open, armed, past its date —
-/// and the lease; the cadence arithmetic is [`tripwire::is_due`], applied in
-/// Rust so the backoff table is tested as a table. A task with a spec but no
-/// runtime row (hand-written, or a client that knew the column and not the
-/// rule) gets one made here, because `claim` needs a row to CAS against.
+/// Armed tripwires due now, oldest-requested first. SQL decides everything about the task and the
+/// lease; cadence is [`tripwire::is_due`] in Rust.
+/// A spec with no runtime row gets one here, because `claim` needs a row to CAS against.
 pub fn list_due(conn: &Connection, limit: usize) -> Result<Vec<(Task, Runtime)>, AppError> {
     let closed = tasks::closed_list();
     let sql = format!(
@@ -282,21 +278,11 @@ pub fn claim(
     Ok(n == 1)
 }
 
-/// Inactivity starts at the latest real answer or request. A reset has neither,
-/// so its own timestamp starts a fresh clock, never the task's creation date.
-/// Claims may refresh a never-checked clock too: activity is evidence of life.
-/// Settle every agent-check lease whose run was reclaimed as abandoned.
-///
-/// An agent check's lease id IS its run id. When the process running it dies
-/// (a runner restart mid-check, a panic in the parse), [`sweep_abandoned`]
-/// marks the run `abandoned` but nothing touched `tripwire_runtime`, so the
-/// lease sat there until its own expiry and the task could not be checked
-/// again for up to the check's timeout plus grace (2026-11-19: T680 waited 25
-/// minutes behind a run a ship restart had killed). Recorded as an ERROR, not
-/// just released: a check that dies every time must back off and surface after
-/// the usual threshold rather than retry every sweep at a check's full cost.
-/// Only this host's leases — each host settles its own checks.
-///
+/// Inactivity starts at the latest real answer or request; a reset has neither, so its own
+/// timestamp starts a fresh clock, never the task's creation date.
+/// Settles leases of agent checks whose run [`sweep_abandoned`] marked `abandoned` (the lease id IS
+/// the run id), recording an ERROR so a check that always dies backs off and surfaces. Only this
+/// host's leases.
 /// [`sweep_abandoned`]: crate::db::runs::sweep_abandoned
 pub fn settle_abandoned_check_leases(conn: &Connection) -> Result<usize, AppError> {
     let me = crate::host::host_id();
@@ -332,11 +318,10 @@ pub fn inactive_since(rt: &Runtime) -> Option<chrono::DateTime<chrono::Utc>> {
         .or_else(|| tripwire::parse_stamp(&rt.updated_at))
 }
 
-/// A bystander's observation, not a check. Append-only comments already sync
-/// independently of the owner. The deterministic key bounds this to one warning
-/// per spec/assignment/inactivity episode across reporters, including offline ones.
-/// Never change tasks or runtime here: a stale observation must not invalidate
-/// an owner's live attempt, consume a request, or impose failure backoff.
+/// A bystander's observation, not a check; the deterministic key allows one warning per
+/// spec/assignment/inactivity episode across reporters.
+/// Never change tasks or runtime here: a stale observation must not invalidate an owner's live
+/// attempt, consume a request or impose failure backoff.
 pub fn warn_inactive(
     conn: &Connection,
     task: &Task,
@@ -387,33 +372,19 @@ pub enum Transition {
     },
 }
 
-// Test seam: fail inside the transaction after the state has been written,
-// to prove nothing half-applies. Thread-local, because the test harness runs
-// tests in parallel on their own threads and a process-wide flag would fire
-// inside whichever test happened to be mid-`record`.
+// Test seam: fail inside the transaction after the state is written, to prove nothing
+// half-applies. Thread-local so it can't fire in another test running in parallel.
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAIL_AFTER_TRANSITION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Record an attempt's outcome — the ONE transaction.
-///
-/// 1. Re-read: the lease must still be ours, and the task must still be live,
-///    open, armed and carrying the spec we claimed. Anything else is DISCARD —
-///    release the lease, write nothing else. The user finished or changed the
-///    task while the check ran, and their change wins.
-/// 2. CAS-update the runtime row: clear the lease, stamp `checked_at`, record
-///    the outcome, bump or reset `failures`, and clear `requested_at` only if
-///    it is the request this attempt served.
-/// 3. On a trip: `tasks.tripwire_state = 'tripped'`, a comment with the
-///    evidence, and — when the policy says so — `complete_with_recurrence`,
-///    which opens no transaction of its own and so composes here. On the
-///    error that crosses the threshold: `tripwire_state = 'error'` and a
-///    comment. A not-yet touches `tasks` not at all.
-///
-/// Notification is the CALLER's job, after this returns — a banner posted
-/// inside a transaction that then rolls back announces something that did not
-/// happen.
+/// Records an attempt's outcome in ONE transaction. If the lease is no longer ours, or the task is
+/// no longer live, open, armed and on the claimed spec, DISCARD: release the lease only, so the
+/// user's change wins.
+/// Clear `requested_at` only if this attempt served that request. `complete_with_recurrence` opens
+/// no transaction, so it composes here.
+/// Notification is the CALLER's job after return, or a rolled-back trip gets announced.
 pub fn record(
     conn: &Connection,
     task_id: &str,
@@ -575,11 +546,9 @@ fn record_with_run(
                 } else {
                     None
                 };
-                // An `agent:` check's lease IS its run id (`runs::start_check`),
-                // and that run row holds the check's whole final message. The
-                // note above keeps NOTE_CHARS of it, so say where the rest is —
-                // a report longer than a sentence is otherwise unreachable from
-                // a session, which only sees this comment.
+                // An `agent:` check's lease IS its run id (`runs::start_check`), and that run row
+                // holds the whole final message. The note keeps NOTE_CHARS, so say where the rest
+                // is.
                 let report = if crate::db::runs::get(conn, lease_id)?
                     .is_some_and(|r| r.task_id == task_id)
                 {
@@ -675,10 +644,8 @@ fn record_with_run(
     }
 }
 
-/// The start of this task's most recent background WORK run that succeeded
-/// (`ready_for_review` or `succeeded`), as UTC ISO-8601 with a trailing `Z` —
-/// what a run watch's script receives as `CXTASKS_SINCE`. Derived from
-/// `task_runs`, so it needs no column and travels with the run rows.
+/// Start of the latest successful background WORK run (`ready_for_review` or `succeeded`), UTC
+/// ISO-8601 with a trailing `Z`; a run watch's script receives it as `CXTASKS_SINCE`.
 pub fn watch_since(conn: &Connection, task_id: &str) -> Result<Option<String>, AppError> {
     Ok(conn
         .query_row(
@@ -693,10 +660,8 @@ pub fn watch_since(conn: &Connection, task_id: &str) -> Result<Option<String>, A
         .flatten())
 }
 
-/// The evidence of the trip the last successful run handled: the newest
-/// tripwire comment written before that run started. `None` when no run has
-/// succeeded yet. Compared without the agent check's "Full report" pointer,
-/// which names a fresh run id every time.
+/// Evidence of the trip the last successful run handled, or `None` if no run has succeeded.
+/// Compared without the "Full report" pointer, which names a fresh run id each time.
 fn handled_evidence(conn: &Connection, task_id: &str) -> Result<Option<String>, AppError> {
     let Some(since) = watch_since(conn, task_id)? else { return Ok(None) };
     Ok(conn
@@ -784,12 +749,10 @@ fn reopen(conn: &Connection, task_id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Re-arm every monitor that is done but still `tripped` / `error` — the
-/// backstop for a completion that arrived without passing through
-/// `db::tasks::update`'s monitor rule: a post-image synced from an older
-/// build, the iPhone talking to an older server, a hand edit. Through the
-/// same patch the Re-arm button sends, so the runtime row resets identically.
-/// Run by the runner at the top of every tick; returns the ids it re-armed.
+/// Re-arms every done monitor still `tripped` / `error`, for completions that bypassed
+/// `db::tasks::update` (older-build sync, iPhone on an older server, hand edit).
+/// Uses the Re-arm button's patch; the runner calls this every tick, and it returns the ids
+/// re-armed.
 pub fn rearm_handled_monitors(conn: &Connection) -> Result<Vec<String>, AppError> {
     let closed = tasks::closed_list();
     let sql = format!(

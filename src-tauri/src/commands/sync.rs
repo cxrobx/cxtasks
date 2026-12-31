@@ -1,17 +1,6 @@
-//! Pairing, pausing and unpairing, from the app.
-//!
-//! # Why these are host-local
-//!
-//! Every one of them configures THIS machine's relationship to a peer, so
-//! running one through a server would configure the server instead — and worse,
-//! `/rpc`'s board scope only refuses three verbs by name, so a phone's token
-//! would otherwise be able to unpair the Mac it syncs with. They are in
-//! `api::HOST_LOCAL`, which makes that a refusal that says why rather than a
-//! surprise.
-//!
-//! The protocol itself is a different thing and stays on the server:
-//! `/sync/{info,snapshot,push,lease,seed}` is how two nodes talk. This is how
-//! one node is told who to talk to.
+//! Pairing from the app. In `api::HOST_LOCAL` because via a server they would configure the server,
+//! and a phone's board token could unpair the Mac.
+//! The protocol (`/sync/{info,snapshot,push,lease,seed}`) stays on the server.
 
 use serde::Serialize;
 use tauri::State;
@@ -37,12 +26,8 @@ pub struct SyncStatus {
     pub lease_remaining: Option<i64>,
     pub next_short_id: Option<i64>,
     pub host: String,
-    /// When a reconcile was last **attempted**, by the timer or by hand.
-    ///
-    /// The panel shows this beside nothing else, and that is the point: the
-    /// bug this whole loop exists for was a `last_pull_at` four days old with
-    /// no evidence anywhere that nobody had tried. A pull time alone cannot
-    /// tell "we are trying and the NAS refuses" from "nothing is trying".
+    /// Last reconcile **attempt**, by timer or hand; a pull time alone can't show that nothing is
+    /// trying.
     pub last_attempt_at: Option<String>,
     /// Why the last attempt failed, or `None` when it worked.
     pub last_error: Option<String>,
@@ -104,12 +89,8 @@ pub async fn sync_pair(
     })
 }
 
-/// Push, then pull. Returns what moved, so the panel can say something true.
-///
-/// The same `sync::auto::now` the five-minute loop and `--sync-now` call, which
-/// is what keeps the button honest: a manual sync that took a different path
-/// from the automatic one would be the one thing you reach for when the
-/// automatic one is misbehaving, and it would be testing something else.
+/// Push then pull via the same `sync::auto::now` as the loop and `--sync-now`, so the button tests
+/// the real path.
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>) -> Result<reconcile::ReconcileReport, AppError> {
     let mut conn = state.db.safe_lock();
@@ -128,11 +109,8 @@ pub async fn sync_set_enabled(state: State<'_, AppState>, enabled: bool) -> Resu
     state::set_enabled(&conn, enabled)
 }
 
-/// Forget the peer entirely.
-///
-/// Refuses while deletions are still queued rather than discarding them: a task
-/// destroyed here and never pushed comes back the next time these two databases
-/// meet, which is a resurrection nobody would connect to having unpaired.
+/// Refuses while deletions are queued, or those tasks would be resurrected when the databases next
+/// meet.
 #[tauri::command]
 pub async fn sync_unpair(state: State<'_, AppState>, force: bool) -> Result<(), AppError> {
     let conn = state.db.safe_lock();

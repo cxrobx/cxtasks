@@ -1,12 +1,7 @@
 /**
- * The Waiting view and Today's Decide strip — two lists that group by
- * something other than project or section.
- *
- * Waiting groups by WHY a task is held back, in the order the runner judges
- * the gates (date first — invariant 26), ignores the stored grouping
- * preference, and prints under each row the one fact the group can't say: the
- * tripwire's last note, the start date, the blocker. Decide puts the open
- * decisions first on Today and closes one with a typed line as its handoff.
+ * Waiting groups by WHY (date first, invariant 26), ignoring stored grouping, with one fact per
+ * row.
+ * Decide lists open decisions first on Today and closes one with a typed handoff.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";

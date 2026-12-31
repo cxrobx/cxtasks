@@ -1,17 +1,5 @@
-//! Which tables travel, decided ONCE, at the table level.
-//!
-//! # Why the table and not the function
-//!
-//! The alternative is classifying at each of the ~105 write sites, which is 105
-//! chances to forget — and the failure is not a crash but "one field silently
-//! stopped syncing", with no greppable call site to find it from. A table has
-//! exactly one classification, `sqlite_master` enumerates every table, and
-//! [`tests::every_table_is_classified`] fails the build the moment a migration
-//! adds one nobody decided about.
-//!
-//! That last part is the whole point. An unclassified table defaults to
-//! **nothing** — it is neither synced nor deliberately excluded — and this
-//! module refuses to let that state exist quietly.
+//! Sync is classified once per table, not per write site. [`tests::every_table_is_classified`]
+//! fails the build if a migration adds an unclassified table.
 
 /// What happens to a table when a snapshot is taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,22 +18,16 @@ pub enum TableClass {
 /// walk this list in order.
 pub const TABLES: &[(&str, TableClass)] = &[
     // synced
-    // The host registry. It has to travel, because the whole point is that the
-    // Mac can see what the NAS declares and the NAS can read its own row — and
-    // they only ever meet through this database. Every host writes only its
-    // OWN row, so whole-row merge has no contention to resolve: two hosts
-    // cannot produce two versions of one row.
+    // The host registry, so the Mac and NAS see each other. Each host writes only its OWN row, so
+    // there's no contention.
     ("hosts", TableClass::Synced),
     ("projects", TableClass::Synced),
     ("sections", TableClass::Synced),
     ("project_repos", TableClass::Synced),
     ("project_updates", TableClass::Synced),
     ("tasks", TableClass::Synced),
-    // The volatile half of a tripwire (invariant 26). It travels because the
-    // phone must see "last checked" and its "check now" must reach the Mac's
-    // runner — and it is its OWN table precisely so that a not-yet written
-    // every six hours never rewrites the task row somebody is editing. After
-    // `tasks`, which it references.
+    // The volatile half of a tripwire (invariant 26), synced so the phone sees "last checked" and
+    // can "check now". Its own table so checks never rewrite the task row. After `tasks`.
     ("tripwire_runtime", TableClass::Synced),
     ("tags", TableClass::Synced),
     ("task_tags", TableClass::Synced),
@@ -68,9 +50,7 @@ pub const TABLES: &[(&str, TableClass)] = &[
     ("app_meta", TableClass::HostLocal),
 
     // internal
-    // Derived from `tasks` by trigger. Shipping it would mean shipping an index
-    // that the receiving end rebuilds anyway, and invariant 2 says never write
-    // it directly.
+    // Derived from `tasks` by trigger; never write it directly (invariant 2).
     ("tasks_fts", TableClass::Internal),
     // The sync layer's own bookkeeping. What THIS host has not yet sent.
     ("sync_outbox", TableClass::Internal),
@@ -82,26 +62,14 @@ pub const TABLES: &[(&str, TableClass)] = &[
     ("sqlite_sequence", TableClass::Internal),
 ];
 
-/// Columns that stay behind even though their table travels.
-///
-/// **`tasks.reminded_at` is a fact about a MACHINE**, not about the task: it
-/// records that this host has already fired a reminder. Pulling another host's
-/// value either re-arms a reminder that already fired or disarms one that has
-/// not, and both are silent. The iOS client refuses to patch it for the same
-/// reason.
+/// Columns that stay local. **`tasks.reminded_at` is a fact about a MACHINE**: syncing it re-arms
+/// or disarms reminders silently.
 pub const HOST_LOCAL_COLUMNS: &[(&str, &str)] = &[("tasks", "reminded_at")];
 
-/// The only `app_meta` keys that travel.
-///
-/// An allowlist rather than a denylist, because the danger is asymmetric: a
-/// setting that fails to sync is an annoyance, and a key that syncs when it
-/// should not can rewind `next_short_id` or stamp a schema version from a
-/// different build. These are the ones a person deliberately chose.
+/// The only `app_meta` keys that travel. An allowlist, because wrongly syncing a key can rewind
+/// `next_short_id` or stamp another build's schema version.
 pub const SYNCED_META_KEYS: &[&str] = &[
-    // The one that MUST travel. Two hosts enforcing one daily cap against two
-    // different definitions of "today" is the silent over-admission this key
-    // exists to prevent, and leaving it host-local would leave that hole open
-    // in exactly the deployment it was added for.
+    // MUST travel, or hosts enforce one daily cap against different definitions of "today".
     "bg_budget_tz",
     "bg_daily_run_cap",
     "bg_daily_token_cap",
@@ -116,20 +84,10 @@ pub const SYNCED_META_KEYS: &[&str] = &[
     "bg_tripwire_daily_token_cap",
 ];
 
-/// Keys that must NEVER travel, whatever else changes.
-///
-/// Redundant with the allowlist by construction, and kept anyway: this is the
-/// list the refusal test asserts against, so the reason each one is dangerous
-/// is written down next to it rather than inferred from an absence.
-///
-/// * `schema_version` — clobbers the receiver's version across a build skew,
-///   making a newer DB re-run migrations it has already applied.
-/// * `next_short_id` — rewinds the T-number cursor, which reissues numbers that
-///   are already in commit messages. Invariant 14 says never.
-/// * `sync_*` — a node's own pairing state. Copying it makes a peer believe it
-///   is paired with itself.
-/// * `role` — which end is canonical. Copying it produces two canonical nodes.
-/// * `bg_budget_reset_at` — a clock this host is running, not a setting.
+/// Keys that must NEVER travel:
+/// `schema_version` clobbers the receiver's version; `next_short_id` reissues T-numbers (invariant
+/// 14); `sync_*` pairs a node with itself.
+/// `role` would make two canonical nodes; `bg_budget_reset_at` is this host's clock.
 pub const NEVER_SYNCED_META_KEYS: &[&str] = &[
     "schema_version",
     "next_short_id",
@@ -139,11 +97,7 @@ pub const NEVER_SYNCED_META_KEYS: &[&str] = &[
 
 /// Is this `app_meta` key allowed on the wire?
 pub fn meta_key_travels(key: &str) -> bool {
-    // `sync_*` is a prefix rather than an enumeration: the sync layer will grow
-    // keys, and every one of them is this host's own state — the pairing state,
-    // the sweep watermark, the per-table digests. A denylist that had to be
-    // extended for each would eventually miss one, and this is exactly the
-    // growth that would have done it.
+    // `sync_*` is excluded by prefix, so new host-state keys can't be missed.
     !key.starts_with("sync_") && SYNCED_META_KEYS.contains(&key)
 }
 
@@ -187,13 +141,7 @@ mod tests {
             .collect()
     }
 
-    /// **The structural guard.** Every table in the database is classified.
-    ///
-    /// A migration that adds a table nobody classified would otherwise produce
-    /// exactly the failure the whole table-level approach exists to avoid: data
-    /// that silently does not travel, discovered whenever somebody notices it
-    /// missing on the other machine. This turns that into a failing test on the
-    /// commit that adds the table.
+    /// **Every table is classified**, or a new one would silently not travel.
     #[test]
     fn every_table_is_classified() {
         let conn = crate::db::schema::test_conn();

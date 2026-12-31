@@ -1,13 +1,5 @@
-//! The one error type every layer returns.
-//!
-//! There used to be a `Tauri(#[from] tauri::Error)` variant here, and it was
-//! the only thing keeping this file from being platform-neutral. It had no
-//! explicit construction site — it was produced implicitly by a single `?` on
-//! `run_on_main_thread` in `commands/appearance.rs`, which now maps the error
-//! itself. Its `#[error]` string read "Menu error", which had not been true
-//! for some time.
-//!
-//! Nothing else here needs a UI framework, so nothing else moved.
+//! The one error type every layer returns. It stays platform-neutral: nothing here needs a UI
+//! framework.
 
 use serde::Serialize;
 use thiserror::Error;

@@ -35,22 +35,12 @@
   font-display: block;
 }
 
-/* ─── Tailwind v4 theme tokens ────────────────────────────────
-   The palette is OpenAI's, read off Codex's own live design system rather than
-   eyeballed — see the `[data-theme]` blocks for the source token each value
-   came from.
-
-   Three of these are ALPHA-AWARE and two are deliberately not. `base`,
-   `sidebar` and `surface` are *panes*: they carry the window transparency, so
-   they resolve through `--alpha-*`, which `uiStore::applyWindow` sets. `elevated` and
-   `input` stay fully opaque, because they are the things you have to be able
-   to READ — popovers and menus portal to the document root, so their backdrop
-   is the transparent window itself, and a translucent menu at Glass would be
-   text over raw wallpaper with nothing behind it.
-
-   The alpha lives here rather than being baked into the triplets on purpose:
-   the triplets are consumed as `rgb(var(--x) / 0.3)` in a dozen places, and
-   pre-multiplying them would break every one of those slots. */
+/*
+ * Tailwind v4 theme tokens (OpenAI's Codex palette; see the `[data-theme]` blocks).
+ * `base`, `sidebar`, `surface` are panes using `--alpha-*`; `elevated` and `input` stay opaque for
+ * readability.
+ * Don't bake alpha into the triplets: `rgb(var(--x) / 0.3)` consumes them.
+ */
 @theme {
   --color-base: rgb(var(--bg-primary) / var(--alpha-pane));
   --color-sidebar: rgb(var(--bg-sidebar) / var(--alpha-sidebar));
@@ -75,15 +65,10 @@
      it never reads as something to press. */
   --color-info: rgb(var(--info));
 
-  /* Where you ARE, as opposed to what you can DO. The sidebar's selected row
-     used to be a filled accent slab, which is the loudest mark in the window
-     spent on the least surprising fact — the thing you just clicked. Green now
-     means an action (primary buttons, an active filter chip); a selection is a
-     neutral ink lift, the way the surrounding chrome already lifts.
-
-     Full colors rather than triplets, and for the same reason the borders are:
-     these tint whatever pane is behind them, so they must be alpha-on-ink, not
-     a solid grey that would read as a painted tile over the glass. */
+  /*
+   * Selection is a neutral ink lift; green means action. Full colors so they tint the glass, not
+   * paint over it.
+   */
   --color-selected: var(--selected);
 
   --color-success: rgb(var(--success));
@@ -96,23 +81,12 @@
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
 }
 
-/* Codex's dark palette, sampled from the Codex **desktop app** rather than
-   the web build — they are not the same, and the desktop one is the reference.
-   The web app puts a near-black sidebar against a lighter pane; the desktop app
-   inverts that, and the inversion is the whole character of the window:
-
-     content #181818  ·  card #1c1c1c  ·  BAR #2a2b2b  ·  input #2d2d2d
-
-   THE BAR IS LIGHTER THAN THE CONTENT. It reads as chrome laid over the work
-   rather than a gutter cut out of it, and it survives transparency far better
-   than a dark sidebar, which at any real alpha stops looking like a surface and
-   starts looking like a hole punched through to the wallpaper.
-
-   That ordering holds against any backdrop, which is why the lighter base and
-   the lower sidebar alpha can coexist. Over black: bar 42×0.55 = 23 vs content
-   24×0.72 = 17. Over a white wallpaper: bar 113 vs content 73. The base
-   difference dominates the alpha difference in both directions, so the bar
-   never inverts and starts reading as a trench. */
+/*
+ * Dark palette from the Codex **desktop app**: content #181818, card #1c1c1c, BAR #2a2b2b, input
+ * #2d2d2d.
+ * THE BAR IS LIGHTER THAN THE CONTENT. Over black: bar 42×0.55 = 23 vs content 24×0.72 = 17;
+ * over white: bar 113 vs content 73, so the bar never inverts.
+ */
 [data-theme="dark"] {
   --bg-primary: 24 24 24; /* main content   #181818 */
   --bg-sidebar: 42 43 43; /* the bar        #2a2b2b — LIGHTER than content */
@@ -120,10 +94,7 @@
   --bg-elevated: 45 45 45; /* composer/menu  #2d2d2d */
   --bg-input: 45 45 45; /* composer         #2d2d2d */
 
-  /* Codex's borders are alpha-on-white, not solid greys — which is why these
-     are full colors rather than triplets. Over a translucent pane a solid grey
-     hairline reads as a drawn line sitting on top of the glass; an alpha one
-     tints whatever is behind it, which is the effect Codex actually has. */
+  /* Borders are alpha-on-white full colors, so they tint the glass rather than sit on it. */
   --border-default: rgb(255 255 255 / 0.15); /* --border-default #ffffff26 */
   --border-subtle: rgb(255 255 255 / 0.05); /* --border-light    #ffffff0d */
 
@@ -139,10 +110,10 @@
   --on-accent: 24 24 24;
   --info: 58 131 247; /* the iPhone's Info, #3a83f7 */
 
-  /* Selection, as ink lifted off the bar rather than a colour laid on it.
-     0.10 over the #2a2b2b bar lands at ~#3f4040 — the same step the elevated
-     surfaces take, so a selected row reads as part of the chrome family
-     instead of an inserted swatch. */
+  /*
+   * Selection is ink lifted off the bar; 0.10 over #2a2b2b lands near #3f4040, like elevated
+   * surfaces.
+   */
   --selected: rgb(255 255 255 / 0.10);
 
   --success: 83 181 89; /* --green-400  #53b559 */
@@ -176,19 +147,10 @@
   --card-sheen: 255 255 255 / 0.055;
 }
 
-/* cxmail's light palette, copied value for value (2026-09-27) so the two apps
-   sit beside each other as one family. Codex's neutral light — grey text on a
-   white bar — was the first cut and read as washed out: `--text-faint` held
-   ~2:1 against the pane, and the 0.55 glass floor let a dark desktop pull the
-   panes to the same grey as the muted text.
-
-   Warm paper, near-black ink, and borders that are SOLID warm greys rather than
-   alpha-on-black — a 5% black hairline all but vanishes on cream. The bar is
-   DARKER than the content here (243 vs 248), which is cxmail's ordering, not
-   dark's; that is why light gets cxmail's sidebar curve (`SIDEBAR_LEAD` in
-   uiStore) rather than dark's boost. The tokens cxmail has no equivalent for
-   (`--selected`, the card) are warm ink at an alpha, the same relationship dark
-   expresses in white. */
+/*
+ * cxmail's light palette, value for value: warm paper, near-black ink, SOLID warm-grey borders.
+ * The bar is DARKER than content (243 vs 248), so light uses cxmail's curve (`SIDEBAR_LEAD`).
+ */
 [data-theme="light"] {
   --bg-primary: 248 247 245; /* cxmail --bg-primary  #f8f7f5 */
   --bg-sidebar: 243 242 240; /* cxmail --bg-sidebar  #f3f2f0 — darker than content */
@@ -222,14 +184,12 @@
 
   --shadow-color: 44 31 14;
 
-  /* Icon hues (`src/lib/hues.ts`, icons only — never text or a fill): Apple's
-     light-appearance system colours, full saturation. Blue, red, purple, pink
-     and brown are Apple's own values; green, orange, yellow and teal are
-     Apple's hue at the same saturation with the brightness taken down a step,
-     because Apple's own sit at 1.4–2:1 on this cream and the Today sun all but
-     vanished. SATURATED on purpose (a first, dusty pass read as dull): the
-     floor is ~2:1 on the bar rather than 3:1, which an icon's shape carries
-     and a label never could (glass.test.ts). */
+  /*
+   * Icon hues (`src/lib/hues.ts`), icons only, never text or fill: Apple light colours, saturated
+   * on purpose.
+   * Green, orange, yellow and teal are darkened a step; the floor is ~2:1 on the bar
+   * (glass.test.ts).
+   */
   --hue-blue: 0 122 255; /* #007AFF */
   --hue-red: 255 59 48; /* #FF3B30 */
   --hue-green: 30 180 60; /* #1EB43C */
@@ -253,33 +213,21 @@
   --card-sheen: 255 255 255 / 0.5;
 }
 
-/* ─── Window transparency ─────────────────────────────────────
-   The three pane alphas are written as INLINE styles on <html> by
-   `uiStore::applyWindow`, derived from one continuous slider value. They are
-   not defined per-level in CSS: the useful amount depends entirely on the
-   wallpaper behind the window, so this is a dial the user turns rather than
-   points someone else picked.
-
-   These declarations are only the pre-hydrate fallback. `applyWindow` runs
-   from `main.tsx` before React mounts, but the very first paint can still
-   precede it, and without a value here every alpha is invalid at
-   computed-value time — the panes paint fully TRANSPARENT and the app flashes
-   as a bare vibrancy panel with floating text. Opaque is the safe answer.
-
-   An inline style beats any selector, so unlike the previous `[data-window]`
-   approach there is no specificity to get wrong here. */
+/*
+ * Pane alphas are set INLINE on <html> by `uiStore::applyWindow`. These are the pre-hydrate
+ * fallback:
+ * without them the first paint is fully TRANSPARENT, so default opaque.
+ */
 :root {
   --alpha-pane: 1;
   --alpha-sidebar: 1;
   --alpha-surface: 1;
 }
 
-/* ─── Transparency slider ─────────────────────────────────────
-   A native range input rather than a Radix slider: it is one control, it is
-   keyboard- and VoiceOver-accessible for free, and it avoids a dependency for
-   a single use. WebKit needs the vendor pseudo-elements spelled out — without
-   `-webkit-appearance: none` on the input AND on the thumb, macOS draws its own
-   aqua slider and every rule below is ignored. */
+/*
+ * Transparency slider: native range input. WebKit needs `-webkit-appearance: none` on input AND
+ * thumb.
+ */
 .cx-slider {
   -webkit-appearance: none;
   appearance: none;
@@ -330,12 +278,11 @@ body,
   margin: 0;
 }
 
-/* `transparent`, NOT the base color. The window is a transparent Tauri window
-   with an NSVisualEffectView behind the webview (see `vibrancy_macos.rs`), and
-   an opaque body paints straight over it — the blur would be there, correctly
-   configured, and completely invisible. The visible background comes from
-   `AppLayout`'s `bg-base`, which is alpha-aware, so Solid still covers the
-   vibrancy completely and nothing is lost by not painting it twice. */
+/*
+ * `transparent`, not the base color: an opaque body would hide the vibrancy blur
+ * (`vibrancy_macos.rs`).
+ * `AppLayout`'s `bg-base` supplies the visible background.
+ */
 body {
   font-family: var(--font-sans);
   background: transparent;
@@ -400,25 +347,12 @@ body {
   --titlebar-height: 38px;
 }
 
-/* macOS-style overlay scrollbars: invisible until the pane is hovered.
- *
- * EXCEPT on anything the user can drag-resize, and the exclusion is the whole
- * point of the selector — do not simplify it back to a bare
- * `::-webkit-scrollbar`. Styling a scrollbar at all switches that element to
- * WebKit's CUSTOM scrollbar machinery, which draws its own resize grip: an
- * outlined square with one diagonal through it, instead of the two bare
- * diagonal strokes macOS draws. The two grips sit inches apart in the task
- * detail pane and read as different controls.
- *
- * What made it hard to see is that the grip only changes once the element
- * actually scrolls — an under-filled Notes field looks native, and grows the
- * custom grip the moment its text overruns five rows. So the difference
- * presents as "the new box is wrong" when both were always going to diverge.
- *
- * `textarea` covers every resizable field (Notes, the brief, both comment
- * composers); `[data-resizable]` is for the one resizable div, RunResult.
- * Opting out costs nothing visible — native overlay scrollbars are what these
- * rules are imitating in the first place. */
+/*
+ * Overlay scrollbars, EXCEPT on resizable elements: do not simplify to bare `::-webkit-scrollbar`,
+ * which switches
+ * them to WebKit's custom resize grip.
+ * `textarea` covers resizable fields; `[data-resizable]` covers RunResult.
+ */
 :not(textarea):not([data-resizable])::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -436,29 +370,19 @@ body {
 :not(textarea):not([data-resizable])::-webkit-scrollbar-thumb:hover {
   background: rgb(var(--text-muted) / 0.6);
 }
-/* The corner where two scrollbars (or a scrollbar and a grip) meet. Left
-   unstyled it paints the UA default — an opaque LIGHT square in a dark pane.
-   The opt-out above spares everything resizable, but a box that scrolls on
-   BOTH axes still reaches it with no resizer involved: RunCheckpoint's diff
-   is `overflow-auto` over unwrapped lines. Keep it. */
+/*
+ * Unstyled, the scrollbar corner is a light square; RunCheckpoint's two-axis diff still reaches
+ * it. Keep it.
+ */
 ::-webkit-scrollbar-corner {
   background: transparent;
 }
 
-/* Form controls inherit the app's type. Tailwind's Preflight already does
-   this in `@layer base`; the two lines that stay are here because they are
-   the ones this app has been burned by (a `<select>` falling back to the UA
-   font is how the theme stops applying to half a form).
-
-   `color: inherit` USED to be the third line and had to go. This rule is
-   UNLAYERED, and an unlayered rule outranks every rule in a cascade layer
-   whatever its specificity — so it beat `@layer utilities`, and every
-   Tailwind `text-*` colour on a <button> was silently ignored: the class on
-   the element, the rule in the stylesheet, and the colour still inherited.
-   Seventeen buttons in this app were painting `text-content-secondary` as
-   full-strength content. Preflight's own `color: inherit` (in the base
-   layer, where utilities can beat it) is what a button with no colour class
-   gets now, so the default is unchanged and the classes work. */
+/*
+ * Form controls inherit type. No `color: inherit` here: this UNLAYERED rule beats `@layer
+ * utilities`, so every
+ * `text-*` colour on a button was ignored.
+ */
 input,
 textarea,
 select,
@@ -480,12 +404,11 @@ button:focus-visible {
   outline-offset: 1px;
 }
 
-/* The filter bar is ONE control that happens to contain an input: chips and
-   text share a bordered box, so the generic input ring above would draw a
-   second box inside it. The ring moves to the container — same look the plain
-   search field had — and the inner input goes bare. A rule here rather than a
-   utility class because the generic rule is unlayered and beats Tailwind's
-   layered utilities whatever their specificity. */
+/*
+ * The filter bar is one bordered box, so ring the container and keep the input bare. It is an
+ * unlayered rule here,
+ * because it must beat the generic input ring.
+ */
 .cx-filterbar input:focus-visible,
 .cx-bare-input:focus-visible {
   outline: none;
@@ -495,13 +418,11 @@ button:focus-visible {
   outline-offset: 1px;
 }
 
-/* Notes is the same shape as the filter bar: ONE bordered box that sometimes
-   contains a textarea (it renders markdown until you click into it), so the
-   generic ring above would draw a second box inside the one you can see. Ring
-   on the container, inner field bare — and for the same reason spelled out
-   above, `outline-none` as a Tailwind utility does NOT do it: the generic rule
-   is unlayered and beats every layered utility regardless of specificity, so
-   the textarea keeps its own ring and the class silently reads as a no-op. */
+/*
+ * Notes rings the container, not the textarea. `outline-none` won't work: the generic rule is
+ * unlayered
+ * and beats layered utilities.
+ */
 .cx-notes textarea:focus-visible {
   outline: none;
 }
@@ -510,14 +431,11 @@ button:focus-visible {
   outline-offset: 1px;
 }
 
-/* The markdown surface (`components/shared/Markdown.tsx`). Notes, comments and
-   run results may carry inline HTML and SVG since 2026-09-22 — sanitized, see
-   `lib/markdownSchema.ts` — and the diagrams Chris pastes come from the HTML
-   artifact kit (`~/.claude/docs/html-design/style.css`), whose markup paints
-   with that kit's colour tokens. Mapping those names onto the app theme here
-   means a diagram authored for an ivory page paints in the pane's own palette
-   in both themes, and its author never has to know it moved. The names are the
-   kit's, deliberately — this is a compatibility shim, not a second palette. */
+/*
+ * Markdown surface: maps the HTML artifact kit's (`~/.claude/docs/html-design/style.css`) colour
+ * tokens onto
+ * the app theme, so pasted diagrams theme themselves. A compatibility shim, not a second palette.
+ */
 .cx-prose {
   --ivory: rgb(var(--bg-input));
   --white: rgb(var(--bg-surface));
@@ -578,37 +496,17 @@ button:focus-visible {
 .cx-task-card.cx-drop-below {
   --card-drop: inset 0 -2px 0 0 rgb(var(--accent));
 }
-/* ─── Task card ───────────────────────────────────────────────
-   A task row as frosted glass: a translucent fill and a 1px rim, no bevel and
-   no cast shadow. Ported from `src/mocks/RedesignMock.tsx`, which is where the
-   material was argued out; the numbers come from cxventures' `.glass-card`.
-
-   EVERY PART OF THIS IS A CUSTOM PROPERTY, and that is the load-bearing
-   decision rather than a style. The states here stack — a row can be selected
-   AND hovered AND a drop target at once — and the first two attempts at this
-   composed them by overwriting whole declarations, so hovering a selected row
-   silently stripped the accent rim that says which row you are on, and the drop
-   indicator erased the rim entirely. Cascading VARIABLES instead of
-   declarations makes that structurally impossible: each state owns one slot in
-   a single `box-shadow`, and nothing can claim another's.
-
-   `background-color` is deliberately left alone — `.cx-row-flash` animates it,
-   and animations outrank normal declarations, so the live-bridge flash still
-   reads over the card without either rule knowing about the other. */
-/* ─── Density ──────────────────────────────────────────────────────────────
-   How much room a task row gets. One attribute on <html> (`applyDensity`),
-   variables here, and every consumer reads a variable — the cxmail pattern.
-
-   What each mode DROPS is the point, not the padding. `compact` takes the row
-   to ONE line by hiding the tag strip; `ultra` also drops the T-number chip and
-   tightens the type. What NEVER goes at any density is a badge saying the row
-   cannot be worked — blocked, deferred, tripwire — because a list that hides
-   those is a list lying about what is actionable, which is the one thing this
-   board exists to answer.
-
-   The virtualizer's `estimateSize` is paired with these numbers in
-   `DENSITY_ROW_ESTIMATE`; move one and the scrollbar jumps on the first scroll
-   (gotcha #33). */
+/*
+ * Task card: frosted glass (from `src/mocks/RedesignMock.tsx` and `.glass-card`).
+ * Everything is a CUSTOM PROPERTY so stacked states each own one `box-shadow` slot and can't erase
+ * each other.
+ * Leave `background-color` alone: `.cx-row-flash` animates it.
+ */
+/*
+ * Density: one attribute on <html>. `compact` hides tags; `ultra` also drops the T-number chip.
+ * Blocked, deferred and tripwire badges NEVER go.
+ * `DENSITY_ROW_ESTIMATE` is paired with these numbers (gotcha #33).
+ */
 :root,
 [data-density="comfortable"] {
   --row-py: 10px;
@@ -638,10 +536,7 @@ button:focus-visible {
   --row-radius: 6px;
 }
 
-/* The row's own box. `!important` because these fight Tailwind utilities on
-   the element itself, which is also why the utilities were left in place: they
-   are the comfortable values, so a stylesheet that fails to load still renders
-   a sane row. */
+/* `!important` to beat Tailwind utilities, which stay as the comfortable fallback. */
 .cx-row-edge {
   left: 6px;
   top: var(--row-edge-y);
@@ -652,11 +547,7 @@ button:focus-visible {
   font-size: var(--row-title);
 }
 
-/* ONE line at compact and below. The body stops stacking and lays the title
-   and the badge strip side by side — the badges are not dropped, they move.
-   That distinction is the whole rule: `blocked`, `deferred` and `tripwire` say
-   the row cannot be worked, and a denser list that hid them would be a list
-   lying about what is actionable. */
+/* One line at compact and below: badges move beside the title, never dropped. */
 [data-density="compact"] .cx-row-body,
 [data-density="ultra"] .cx-row-body {
   flex-direction: row;
@@ -675,10 +566,10 @@ button:focus-visible {
   flex: 0 0 auto;
   margin-left: auto;
 }
-/* The Decide line keeps its OWN line at every density. It is an input you
-   type a sentence into, not metadata — squeezed onto the title's row it came
-   out about 200px wide, which makes the cheapest close on the board the
-   fiddliest. `wrap` on the body is what lets it take a full row of its own. */
+/*
+ * The Decide line keeps its OWN line at every density, since it is a sentence input; `wrap` allows
+ * it.
+ */
 [data-density="compact"] .cx-row-body,
 [data-density="ultra"] .cx-row-body {
   flex-wrap: wrap;
@@ -738,10 +629,10 @@ button:focus-visible {
     transform 140ms ease-out;
 }
 
-/* Hover ADDS the glow to every row, whatever else it is. The fill and rim bump
-   is scoped to rows carrying no state of their own, or it would overwrite the
-   accent rim on the row you are pointing at — which is the one row that must
-   not lose its mark. */
+/*
+ * Hover adds glow to every row, but the fill and rim bump only to stateless rows, so it never
+ * overwrites the accent rim.
+ */
 .cx-task-card:hover {
   --card-glow: 0 0 30px rgb(var(--card-glow-color));
 }
@@ -750,24 +641,10 @@ button:focus-visible {
   --card-rim: var(--card-rim-hover);
 }
 
-/* The row you are on, and the rows in the multi-select set: both are the
-   accent fill, at the original strengths (0.12 / 0.22). Selection went
-   through an accent-rim phase while the card material was being worked out —
-   the reasoning was that a fill and a rim are two channels, so the two states
-   could not collide. They can't, but a rim reads as a drawn box, and a
-   highlight is the one thing in a list that should read as light rather than as
-   an outline. So selection is a fill again and the rim stays out of it.
-
-   The pair is 0.12 against 0.22 for the same reason it always was: with both
-   states tinted, "one row is selected" and "one row of this set is the one
-   you're reading" are told apart by strength alone, and closing the gap makes
-   the bulk bar the only thing left saying which you are in.
-
-   These two are the ONLY states the card paints. A live background run briefly
-   had an accent rim as well, which was redundant twice over: the status pill
-   already says "In progress", and a second mark on the same
-   row is a louder way of saying something already said. `--card-rim` now
-   carries one meaning — the card's edge — and no state claims it. */
+/*
+ * Selected (0.12) and multi-selected (0.22) are accent fills; strength alone tells them apart.
+ * They are the ONLY states the card paints; `--card-rim` means just the card's edge.
+ */
 .cx-task-card[data-card-state="selected"] {
   --card-fill: var(--accent);
   --card-fill-a: 0.12;
@@ -806,26 +683,17 @@ button:focus-visible {
   }
 }
 
-/* Dropping INTO a container (a section, the Ungrouped bucket) rather than
-   between two rows — so it outlines the whole block instead of drawing an
-   insertion line, which is the honest shape of "this task lands in here,
-   position unchanged". */
+/* Dropping INTO a container outlines the block: position is unchanged. */
 .cx-drop-into {
   box-shadow: inset 0 0 0 1px rgb(var(--accent));
   background: rgb(var(--accent) / 0.08);
 }
 
-/* Window dragging is driven by the `data-tauri-drag-region` ATTRIBUTE, not by
-   CSS. `-webkit-app-region: drag` is an Electron property and a silent no-op in
-   WKWebView — it used to be here and never worked. Tauri's injected `drag.js`
-   walks the composed path on mousedown looking for the attribute, so markup is
-   the only thing that matters; see gotcha #15 for the `deep` vs bare values.
-
-   All this rule does is stop a drag from *looking* like a text selection.
-   Tauri already calls `preventDefault()` when it accepts the drag, so this is
-   belt-and-braces for the frame before that, plus it kills the I-beam cursor
-   over a strip that isn't text. Form fields opt back in — selecting text there
-   is the point, and `user-select` inherits. */
+/*
+ * Window dragging is driven by `data-tauri-drag-region`; `-webkit-app-region` is a no-op in
+ * WKWebView (gotcha #15).
+ * This only stops drags looking like text selection; form fields opt back in.
+ */
 [data-tauri-drag-region] {
   -webkit-user-select: none;
   user-select: none;

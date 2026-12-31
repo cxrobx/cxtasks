@@ -1,12 +1,4 @@
-/**
- * Archive and Trash as one destination with two segments.
- *
- * This control is load-bearing in a way the old two-row sidebar wasn't: it is
- * now the ONLY way to reach the Trash. `search_tasks` deliberately excludes
- * trashed tasks (archived ones still match), so if these tabs stop rendering,
- * deleted work becomes unreachable from the UI entirely — with nothing on
- * screen to say so.
- */
+/** These tabs are the ONLY way to reach the Trash, since `search_tasks` excludes trashed tasks. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 

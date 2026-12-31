@@ -1,11 +1,4 @@
-/**
- * The header's text search.
- *
- * Just the field now — the chips moved to their own strip. Typing REFINES the
- * current view rather than escaping it, which is the other half of invariant
- * 21's change: text is one more filter on the list you are looking at. To
- * search everything, go to Open and take the "not Done" chip off.
- */
+/** The header's text search. Typing REFINES the current view, never escapes it (invariant 21). */
 import { Search, X } from "lucide-react";
 import type { KeyboardEvent, RefObject } from "react";
 import { cn } from "@/lib/utils";

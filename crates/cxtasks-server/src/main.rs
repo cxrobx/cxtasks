@@ -1,9 +1,5 @@
-//! `cxtasks-server` — the canonical role, over HTTP.
-//!
-//! Thin by design. It owns transport, auth and framing; every verb it executes
-//! comes from `cxtasks_core::api::dispatch`. That is what Phase 1a's verb table
-//! bought: this file cannot drift from the app, because it has no
-//! implementation of its own to drift with.
+//! The canonical role over HTTP: only transport, auth and framing. Every verb comes from
+//! `cxtasks_core::api::dispatch`, so it can't drift from the app.
 
 mod attachments;
 mod auth;
@@ -97,16 +93,9 @@ async fn main() -> Result<()> {
         .route("/sync/reconcile", post(sync::reconcile_now))
         .route("/sync/pair", post(sync::pair_with))
         .route("/sync/lease", post(sync::lease))
-        // Attachment BYTES. Not `/sync/*` because they are not part of the
-        // row protocol — a client fetching an image is doing something the
-        // snapshot cannot express (`snapshot::to_json` refuses a BLOB on
-        // purpose). And NOT the same scope rule: reading an image is reading a
-        // task, so GET takes a board token while POST stays full. Decided,
-        // with the argument, in `attachments.rs`.
-        //
-        // `missing` is declared BEFORE the parameterised route so it stays a
-        // route rather than a filename: axum prefers a static segment, and
-        // `is_safe_stored_name` would accept "missing" as a name.
+        // Attachment BYTES, outside `/sync/*`; GET takes a board token, POST full (see
+        // `attachments.rs`).
+        // `missing` is declared first so it stays a route, not a filename.
         .route("/attachments/missing", get(attachments::missing))
         .route(
             "/attachments/{stored_name}",

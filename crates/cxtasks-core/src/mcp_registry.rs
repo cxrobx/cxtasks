@@ -1,33 +1,9 @@
-//! Which MCP servers a detached run may be handed.
-//!
-//! # This is what replaces the repo gate
-//!
-//! A repo-bound run is bounded by its repo. A detached run has no repo, so the
-//! question "what can this agent reach" has to be answered somewhere else, and
-//! the answer is **the tool surface**, not the filesystem.
-//!
-//! `--strict-mcp-config` means "only what `--mcp-config` names" — the user's own
-//! `~/.claude.json` is ignored entirely — so a detached run gets exactly the
-//! `cxtasks` write-back router (invariant 18) plus whatever this registry
-//! resolves, and the default is **empty**. That default is the design: an
-//! unattended run with no repo and no MCP servers can read nothing, which is a
-//! useless run and a safe one. Making it useful is then an explicit, per-task,
-//! named decision.
-//!
-//! # Why a registry and not a free-form command
-//!
-//! `tasks.bg_mcp_servers` holds names, never command lines. If it held commands
-//! then "which MCP servers may this task use" would be "what may this task
-//! execute", and a task row would be a place to write arbitrary argv for an
-//! unattended process — a considerably worse thing than the repo gate it
-//! replaced.
-//!
-//! # `WebFetch` and `WebSearch` stay denied at every tier
-//!
-//! Unchanged by any of this, and not an oversight to fix later: network egress
-//! from an unattended run is its own question, deserving its own round of
-//! thinking about what it may reach and what it may send. A read-only MCP
-//! server is a bounded, named, inspectable capability; "the internet" is not.
+//! Which MCP servers a detached run may get. It has no repo, so its **tool surface** is the bound:
+//! `--strict-mcp-config` gives it only the `cxtasks` write-back router (invariant 18) plus this
+//! registry, default **empty**.
+//! `tasks.bg_mcp_servers` holds names, never command lines, or a task row could write arbitrary
+//! argv for an unattended process.
+//! `WebFetch` and `WebSearch` stay denied at every tier: network egress is its own question.
 
 use crate::error::AppError;
 
@@ -40,22 +16,11 @@ pub struct McpServerSpec {
     /// One line, for the picker. Read by a person deciding whether a task needs
     /// it, so it says what the server can SEE rather than what it is called.
     pub summary: &'static str,
-    /// Env var naming this server's command line on this host.
-    ///
-    /// Per-host because a registry cannot know where anything lives: the vault
-    /// MCP is a venv under `~/Projects` on the Mac and a mounted path in a
-    /// container. Resolving per host means one that has not been given the
-    /// server simply does not offer it, which is the correct failure and not a
-    /// special case.
-    ///
-    /// Checked BEFORE the config file, so a container can declare its own
-    /// without shipping a file into the image.
+    /// Env var naming this server's command line on this host; a host without it doesn't offer the
+    /// server. Checked BEFORE the config file, so a container can declare its own.
     pub command_env: &'static str,
-    /// Whether this server can only read. **Advisory, and labelled as such** —
-    /// it is a claim about a program this crate does not control, so it belongs
-    /// in the picker's description and must never be mistaken for enforcement.
-    /// The real bound is that the list is empty by default and every entry is
-    /// added deliberately.
+    /// Whether this server can only read. **Advisory** only: show it in the picker, never treat it
+    /// as enforcement.
     pub read_only: bool,
 }
 
@@ -72,11 +37,8 @@ pub fn find(name: &str) -> Option<&'static McpServerSpec> {
     REGISTRY.iter().find(|s| s.name == name.trim())
 }
 
-/// Parse and validate a stored or user-supplied list.
-///
-/// Strict: an unknown name is an error rather than a silent drop. Dropping it
-/// would mean a task filed asking for the vault runs without it and reports
-/// confidently on nothing, and the only evidence would be an absence.
+/// Strict: an unknown name is an error, or the task runs without the server and reports confidently
+/// on nothing.
 pub fn parse_list(raw: &str) -> Result<Vec<&'static McpServerSpec>, AppError> {
     let mut out = Vec::new();
     for name in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -101,18 +63,9 @@ pub fn parse_list(raw: &str) -> Result<Vec<&'static McpServerSpec>, AppError> {
     Ok(out)
 }
 
-/// The command line this host can actually spawn for a server, if any.
-///
-/// Env var first, then [`crate::paths::mcp_servers_path`]. The env var wins so
-/// a container can declare its own without a file baked into the image, and the
-/// file exists because a LaunchAgent inherits no login shell — the runner that
-/// actually spawns these has an almost empty environment (gotcha #19, one layer
-/// up), so "just export it" is not available on the machine that needs it most.
-///
-/// Split on whitespace, which is enough for a path plus flags and deliberately
-/// not a shell: an entry needing quoting or a pipe would be a command line
-/// hiding in a config file, and the point of the registry is that there is no
-/// such thing.
+/// The command line this host can spawn. Env var first, then [`crate::paths::mcp_servers_path`],
+/// because a LaunchAgent inherits no login shell (gotcha #19).
+/// Split on whitespace, deliberately not a shell.
 pub fn resolve(spec: &McpServerSpec) -> Option<(String, Vec<String>)> {
     let raw = std::env::var(spec.command_env)
         .ok()
@@ -127,16 +80,9 @@ fn from_file(name: &str) -> Option<String> {
     from_file_at(&crate::paths::mcp_servers_path(), name)
 }
 
-/// One entry from a server file, as a function of the file.
-///
-/// Takes the path so it can be tested without touching `CXTASKS_DATA_DIR` —
-/// which is the variable that decides where the LIVE database is, and a test
-/// that sets it is one process-wide mistake away from migrating it.
-///
-/// Every failure is a `None`: no file, bad JSON, missing key, wrong type, empty
-/// string. A malformed config must not make the runner refuse to start — it
-/// makes ONE server unavailable, which `ready` then reports by name on the task
-/// that asked for it, which is where somebody is looking.
+/// Takes the path so tests don't touch `CXTASKS_DATA_DIR`, which also locates the LIVE database.
+/// Every failure is `None`: a bad config must not stop the runner starting, only make that server
+/// unavailable.
 pub fn from_file_at(path: &std::path::Path, name: &str) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -202,15 +148,8 @@ mod tests {
         assert_eq!(got[0].name, "vault");
     }
 
-    /// A host that has not been given a server does not offer it, and the
-    /// caller refuses rather than running with a silently smaller tool surface.
-    ///
-    /// Asserted against a controlled file rather than against `resolve_all`,
-    /// which reads this machine's real config. The first version of this test
-    /// did read it, and branched on what it found — so it asserted one thing on
-    /// a configured machine and the opposite on a bare one, which is not an
-    /// assertion. It then failed the moment the vault was actually wired up,
-    /// which is the only honest thing it ever did.
+    /// A host without a server doesn't offer it, and the caller refuses. Asserted against a
+    /// controlled file, never `resolve_all`, which reads this machine's real config.
     #[test]
     fn a_server_the_host_cannot_reach_is_missing_rather_than_silently_dropped() {
         let dir = std::env::temp_dir().join(format!("cxtasks-reg-{}", uuid::Uuid::new_v4()));
@@ -234,10 +173,8 @@ mod tests {
     /// running it happens to be configured.
     #[test]
     fn resolve_all_reports_a_missing_server_by_name() {
-        // BOTH halves have to be unconfigurable. `resolve` falls back to the
-        // host file keyed on the NAME, so a spec called "vault" resolves on any
-        // machine where the vault is wired up — which is what caught the first
-        // draft of this test on the machine that had just wired it.
+        // BOTH halves must be unconfigurable: `resolve` falls back to the host file by NAME, so a
+        // spec called "vault" resolves where the vault is wired up.
         const ABSENT: McpServerSpec = McpServerSpec {
             name: "not-a-real-server",
             summary: "",

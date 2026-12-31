@@ -111,12 +111,8 @@ pub fn find_cli() -> Option<PathBuf> {
             }
         }
 
-        // nvm deliberately does not put a stable shim in ~/.nvm/bin. Its
-        // executables live under one directory per Node version, and a
-        // LaunchAgent does not source nvm.sh, so neither the bare PATH nor the
-        // login-shell probe above can see them. Prefer the newest installed
-        // version that actually contains Codex; `spawn_path` then adds the
-        // matching `node` beside it when the runner starts the npm shim.
+        // nvm puts no stable shim in ~/.nvm/bin and a LaunchAgent doesn't source nvm.sh, so take
+        // the newest Node version containing Codex; `spawn_path` adds its `node`.
         if let Some(p) = newest_nvm_cli(&home) {
             return Some(p);
         }
@@ -350,10 +346,8 @@ fn command_with_writeback(cli: &Path, req: &RunRequest, writeback: Option<&Path>
         // Don't file CXTasks runs into Codex's own session history: this is our
         // queue's work, and it would bury the user's real `codex resume` list.
         .arg("--ephemeral")
-        // The counterpart of Claude's `--strict-mcp-config`: don't inherit the
-        // user's personal MCP servers or a permissive `config.toml` into an
-        // unattended run. Auth still resolves from CODEX_HOME, so this costs
-        // nothing but blast radius.
+        // Counterpart of `--strict-mcp-config`: no personal MCP servers or permissive
+        // `config.toml` in unattended runs. Auth still resolves from CODEX_HOME.
         .arg("--ignore-user-config")
         .arg("--json")
         .arg("--cd")
@@ -361,18 +355,14 @@ fn command_with_writeback(cli: &Path, req: &RunRequest, writeback: Option<&Path>
         .arg("--output-last-message")
         .arg(req.scratch.join(LAST_MESSAGE_FILE));
 
-    // Only safe for the read-only tier, and only because the sandbox — not git —
-    // is what stops mutation there. The other two tiers are refused outright
-    // without a repo by `runner::preflight`, since their whole undo story is the
-    // checkpoint.
+    // Only safe for read-only, where the sandbox, not git, stops mutation; `runner::preflight`
+    // refuses the other tiers without a repo.
     if req.tier == ToolTier::ReadOnly {
         cmd.arg("--skip-git-repo-check");
     }
 
-    // Passed ONLY when the task names one. There is no `DEFAULT_CODEX_MODEL`
-    // constant on purpose: pinning an OpenAI model name in this repo means it
-    // goes stale on their release schedule, and a stale name is a run that dies
-    // at spawn for a reason with nothing to do with the task.
+    // Passed only when the task names one: no `DEFAULT_CODEX_MODEL`, since a pinned name goes
+    // stale and kills runs at spawn.
     if let Some(model) = req.model.as_deref().filter(|m| !m.trim().is_empty()) {
         cmd.arg("--model").arg(model);
     }
@@ -586,12 +576,8 @@ pub fn finalize(summary: &mut RunSummary, req: &RunRequest) {
         }
     }
 
-    // Codex reports `input_tokens` INCLUDING the cached prefix, and
-    // `cached_input_tokens` as that prefix. The rest of CXTasks sums
-    // input + cache_read + cache_write + output, so leaving both as reported
-    // counts the cache twice. Split them instead: the sum still equals Codex's
-    // own `total_tokens`, and the buckets line up with Claude's meaning of the
-    // same column names.
+    // Codex's `input_tokens` INCLUDES `cached_input_tokens`; split them so the cache isn't counted
+    // twice and the buckets match Claude's meaning.
     if let (Some(input), Some(cached)) = (summary.input_tokens, summary.cache_read_tokens) {
         summary.input_tokens = Some((input - cached).max(0));
     }

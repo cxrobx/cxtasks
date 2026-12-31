@@ -1,23 +1,10 @@
 /**
- * Which machines may run tasks, and what each of them is allowed to do.
- *
- * # What this pane is for
- *
- * Reading, mostly. The question it answers ninety times out of a hundred is
- * "why has nothing run" — and the three answers are switched off, asleep, and
- * capped below what the task asks for. So each row says which of those it is,
- * in those words, before offering anything to change.
- *
- * # What it deliberately does not offer
- *
- * There is no control for `executors_ready`, `last_seen_at` or `gate`. Those
- * are OBSERVED — what a host reported after looking at itself — and a settable
- * "Claude is installed here" checkbox would be a lie waiting to be believed by
- * the router, which would then send work to a machine that cannot run it.
- *
- * There is also no "add a host" button. A host row means "a machine that runs
- * tasks", and it appears by that machine's runner starting up. Anything a
- * person could type here would be a machine that might not exist.
+ * Which machines may run tasks. Mostly read to answer "why has nothing run": switched off, asleep
+ * or capped.
+ * No control for `executors_ready`, `last_seen_at` or `gate`: these are OBSERVED, and a settable
+ * one could route work
+ * to a machine that can't run it.
+ * No "add a host" button: a host row appears when that machine's runner starts.
  */
 import { useCallback, useEffect, useState } from "react";
 
@@ -55,10 +42,10 @@ export function HostSettings() {
     void refresh();
   }, [refresh]);
 
-  /** Every action re-reads the truth afterwards rather than trusting its own
-   *  optimistic version of it — the same rule the sync panel follows, and for
-   *  the same reason: what is on screen here is used to decide whether
-   *  something is broken. */
+  /**
+   * Re-read the truth after every action, since this screen is used to decide whether something is
+   * broken.
+   */
   const run = async (label: string, fn: () => Promise<void>) => {
     setBusy(label);
     setNote(null);
@@ -167,10 +154,8 @@ export function HostSettings() {
                 </button>
               )}
 
-              {/* Removing the machine you are sitting at would take the local
-                  runner out of its own registry, and it would put itself back
-                  on the next tick — a button that appears to do something and
-                  undoes itself is worse than one that is not there. */}
+              {/* No remove button for this machine: the local runner would just re-add itself on
+                  the next tick. */}
               {!h.is_this_host && (
                 <button
                   type="button"

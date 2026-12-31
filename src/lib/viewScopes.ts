@@ -1,25 +1,8 @@
 /**
- * What each view IS, and what it filters by default.
- *
- * The filter strip's job is to say, on screen, everything the list is
- * applying. That splits into two kinds of thing and the split is the whole
- * design:
- *
- * **Locked chips are the view's identity.** "Waiting" IS held-back; a chip
- * that could take that off would leave a view with no definition and a title
- * making a claim the list no longer supports. They are labels for
- * `db::tasks::view_where`, never sent to the backend — the `view` field
- * carries them — so there is exactly one implementation and this file cannot
- * drift into a second, quieter one.
- *
- * **Default chips are removable.** Today they are one: `Status is not Done`,
- * which every open view used to apply silently inside its WHERE clause. It is
- * a real `ActiveFilter` that goes over the wire, so removing it does what it
- * looks like it does.
- *
- * Which is which is decided by whether the user can be shown the alternative:
- * Done with `not Done` on it is an empty list; Today with completed work in it
- * is a legitimate thing to want to see.
+ * Locked chips are the view's identity: labels for `db::tasks::view_where`, never sent to the
+ * backend,
+ * so there is only one implementation.
+ * Default chips (`Status is not Done`) are removable, real `ActiveFilter`s sent over the wire.
  */
 import type { ActiveFilter, ListView, Project } from "@/types/task";
 
@@ -38,11 +21,8 @@ interface Scope {
 }
 
 /**
- * Keyed by view, plus `node` for an area or project (whose locked chip names
- * the node itself and so is built at render).
- *
- * The four hidden/closed views carry NO default: `not Done` inside Done is a
- * guaranteed empty list, and the Trash is not somewhere you filter by status.
+ * `node` scope names itself at render. Hidden and closed views have no default, since `not Done`
+ * would be empty.
  */
 const SCOPES: Record<ListView | "node", Scope> = {
   inbox: {
@@ -125,14 +105,8 @@ export function lockedChips(view: ListView, project: string | null): LockedChip[
 }
 
 /**
- * The chips a view opens with: its own baseline, or what this node/view
- * remembers.
- *
- * A project with no saved filters of its own inherits its parent AREA's —
- * project → area may inherit (invariant 22), the same direction `primary_repo`
- * falls back in. Without it, saving "hide blocked" on CXVentures would stop
- * applying the moment you clicked into Acme underneath it, which reads as the
- * setting not having saved.
+ * A view's opening chips. A project with none saved inherits its AREA's (invariant 22), like
+ * `primary_repo`.
  */
 export function defaultsFor(
   view: ListView,

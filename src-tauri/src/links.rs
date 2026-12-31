@@ -1,22 +1,12 @@
-//! `cxtasks://` links — the way something outside the app says "show me this
-//! task" (the Alfred `t` workflow, a link pasted in a note).
-//!
-//! The scheme is registered by `CFBundleURLTypes` in `Info.plist`, so it exists
-//! only in a real bundle installed where LaunchServices can see it — never in
-//! `tauri dev`. AppKit delivers the URL as `RunEvent::Opened`, both to an app
-//! that is already running and to one the link just launched.
-//!
-//! A link opens a task through [`crate::notify_macos::open_task`], the same
-//! latch a notification click uses, so a cold launch lands on the task too.
-//! The ref is handed on UNRESOLVED: the frontend's `reveal` looks it up with
-//! `get_task`, which is `resolve_ref` and accepts a T-number as well as an id.
+//! `cxtasks://` links. The scheme (`CFBundleURLTypes`) works only in an installed bundle, never in
+//! `tauri dev`.
+//! Links use the same [`crate::notify_macos::open_task`] latch as notification clicks, so cold
+//! launches work.
+//! The ref is passed UNRESOLVED: `get_task` accepts a T-number as well as an id.
 
-/// The task a `cxtasks://task/<ref>` link names, where `<ref>` is a T-number
-/// (`T42`) or a task id.
-///
-/// `None` for anything else. The ref reaches the frontend and then a DB lookup
-/// by parameter, so the character check is not an injection guard — it keeps a
-/// malformed link from being parked in the latch and revealing nothing later.
+/// The task a `cxtasks://task/<ref>` link names (T-number like `T42`, or id), else `None`.
+/// The character check is not an injection guard; it keeps a malformed link from being parked in
+/// the latch.
 pub fn task_ref(url: &str) -> Option<String> {
     let rest = url.strip_prefix("cxtasks://task/")?;
     let end = rest.find(['?', '#']).unwrap_or(rest.len());

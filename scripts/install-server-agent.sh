@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# Install `cxtasks-server` as a user LaunchAgent, bound to this Mac's Tailscale
-# address.
-#
-# Why an agent at all: Phase 1b built the server and nothing ran it. The iOS
-# client has no way to be paired without a reachable node, so this is what the
-# phone talks to until Phase 2 makes the NAS canonical.
-#
-# Why the TAILSCALE address and never 0.0.0.0: `/rpc` can call
-# `queue_background`, which starts an unattended agent with whatever tool grant
-# the task carries, in whatever repo it names. Binding wide has to be a decision
-# somebody typed, and this is not that decision. `config.rs` defaults to
-# loopback for the same reason.
-#
-# Idempotent: re-running regenerates nothing and re-bootstraps cleanly.
+# Install `cxtasks-server` as a user LaunchAgent for the phone to pair with.
+# Bound to the TAILSCALE address, never 0.0.0.0: `/rpc` can start unattended agents.
+# Idempotent.
 set -euo pipefail
 
 LABEL=com.cxtasks.app.server

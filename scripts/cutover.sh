@@ -1,20 +1,9 @@
 #!/usr/bin/env bash
-# Pair THIS Mac with the canonical node on the NAS. The real one.
-#
-# Everything here has already been rehearsed by `sync-dress-rehearsal.sh`
-# against a `.backup` copy. This is the same sequence against the database that
-# matters, with the same gates, plus the parts a rehearsal cannot have: a backup
-# stored outside the app data dir, the background runner stopped, and a refusal
-# to continue past any gate that does not hold.
-#
-# ROLLBACK, at any point, including after it finishes:
-#
-#     ./scripts/sync-control.sh pause     # stop talking to the node, keep everything
-#     ./scripts/sync-control.sh unpair    # forget it entirely; the database stays whole
-#
-# The Mac is not a cache and never was, so unpairing removes bookkeeping and
-# never data. That decision is what makes this reversible rather than a
-# migration.
+# Pair THIS Mac with the NAS canonical node, the real one (rehearse with
+# `sync-dress-rehearsal.sh`). Backs up, stops the runner, stops at any failed gate.
+# ROLLBACK, at any point:
+#     ./scripts/sync-control.sh pause # stop talking to the node, keep everything
+#     ./scripts/sync-control.sh unpair # forget it entirely; the database stays whole
 set -euo pipefail
 
 DATA="$HOME/Library/Application Support/com.cxtasks.app"
@@ -31,10 +20,7 @@ say()  { printf '\n==> %s\n' "$1"; }
 q()    { sqlite3 "$DB" "PRAGMA trusted_schema=ON; $1"; }
 
 mac_auth() { printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '\n' < "$MAC_TOKEN_FILE")"; }
-# The node's own token, fetched up front. The two ends hold DIFFERENT secrets —
-# querying one with the other's is not an auth failure worth diagnosing, it is
-# the wrong key in the wrong lock, and the first draft of this script did
-# exactly that.
+# The node's own token: the two ends hold DIFFERENT secrets.
 NAS_TOKEN=""
 nas_auth() { printf 'header = "Authorization: Bearer %s"\n' "$NAS_TOKEN"; }
 
@@ -143,10 +129,8 @@ LOCAL_TASKS=$(q "SELECT COUNT(*) FROM tasks;")
 echo "    $LOCAL_TASKS on both"
 
 say "gate 3/4 — per-table row counts, every synced table"
-# To a FILE, never a shell variable piped through `echo`: zsh's echo interprets
-# backslash escapes, so JSON's `\n` becomes a real newline inside a string and
-# the payload stops being valid JSON. It presents as "Invalid control character"
-# at a byte offset, which reads like the server emitting bad JSON — it is not.
+# To a FILE, never a shell variable through `echo`: zsh's echo turns JSON's `\n` into real
+# newlines ("Invalid control character").
 SNAPFILE="$BACKUPS/cutover-$STAMP-node-snapshot.json"
 nas_auth | curl -s -K - -m 120 "$NAS_NODE/sync/snapshot" > "$SNAPFILE"
 while IFS='=' read -r t want; do

@@ -1,12 +1,6 @@
-//! Spawn a provider's command, drain it, and enforce the per-run ceilings.
-//!
-//! Provider-neutral on purpose: the deadlock and the kill are properties of
-//! running *any* long-lived CLI over pipes, and writing them twice is how the
-//! two paths end up with only one of them fixed. The **token ceiling belongs
-//! here for the same reason** — Codex has no turn cap of its own, so a
-//! per-provider copy of this guard is exactly how one of the two ends up
-//! unbounded. The only per-provider part is reading the numbers, which is
-//! [`Provider::live_total`].
+//! Provider-neutral spawn, drain and ceilings. The **token ceiling lives here** too: Codex has no
+//! turn cap, so per-provider copies would leave one unbounded. Only [`Provider::live_total`]
+//! differs.
 
 use std::io::{BufRead, BufReader};
 use std::process::Command;
@@ -42,11 +36,8 @@ pub struct ProcessOutcome {
 /// Max stderr we keep. Enough for a stack trace, not enough to blow up a row.
 const STDERR_CAP: usize = 8_000;
 
-/// Run `cmd` until it exits, until `timeout`, or until it has spent
-/// `token_ceiling` tokens — folding stdout into `summary` throughout.
-///
-/// The caller supplies an already-built [`Command`] with stdout/stderr piped.
-/// `token_ceiling` of `0` disables that guard.
+/// Run `cmd` (stdout/stderr already piped) until exit, `timeout` or `token_ceiling` tokens, folding
+/// stdout into `summary`. A ceiling of `0` disables that guard.
 pub fn run_to_completion(
     mut cmd: Command,
     provider: Provider,
@@ -54,19 +45,14 @@ pub fn run_to_completion(
     token_ceiling: i64,
     summary: &Arc<std::sync::Mutex<RunSummary>>,
     progress: Option<std::sync::mpsc::Sender<ProgressBatch>>,
-    // Polled alongside the two ceilings. A closure rather than anything
-    // concrete so this module keeps knowing nothing about run ids or the DB —
-    // see the note on `paths::cancel_flag_path` for why the caller checks a
-    // file and not a column.
+    // A closure, so this module knows nothing of run ids or the DB (see
+    // `paths::cancel_flag_path`).
     cancelled: Option<&dyn Fn() -> bool>,
 ) -> std::io::Result<ProcessOutcome> {
     let mut child = cmd.spawn()?;
 
-    // CRITICAL: drain stderr on its own thread. If we don't read it, the pipe
-    // buffer fills and the child blocks writing to it — forever. The run then
-    // looks like a slow task rather than a deadlock
-    // (`reference_claude_cli_subprocess`). Codex is chattier than Claude on
-    // stderr, so this matters more now, not less.
+    // CRITICAL: drain stderr on its own thread, or the pipe fills and the child blocks forever,
+    // looking like a slow task (`reference_claude_cli_subprocess`).
     let stderr = child.stderr.take();
     let stderr_handle = std::thread::spawn(move || {
         let mut collected = String::new();
@@ -123,17 +109,13 @@ pub fn run_to_completion(
                 if started.elapsed() >= timeout {
                     kill = Some(KillReason::Timeout);
                 } else if cancelled.is_some_and(|f| f()) {
-                    // Checked BEFORE the token read: cancelling is the cheaper
-                    // question and the one the user is waiting on, and there is
-                    // no reason to take the summary lock for a run that is about
-                    // to be killed anyway.
+                    // Checked BEFORE the token read: the user is waiting, and there's no need to
+                    // lock the summary for a run about to be killed.
                     log::info!("runner: stopping a run at the user's request");
                     kill = Some(KillReason::Cancelled);
                 } else if token_ceiling > 0 {
-                    // Read the counters, then DROP the lock before touching the
-                    // process — same rule as the stdout thread's: nothing slow
-                    // happens while the parse path is blocked, or the pipe fills
-                    // and the child deadlocks.
+                    // DROP the lock before touching the process: nothing slow while the parse path
+                    // is blocked, or the pipe fills and the child deadlocks.
                     let spent = {
                         let guard = match summary.lock() {
                             Ok(g) => g,

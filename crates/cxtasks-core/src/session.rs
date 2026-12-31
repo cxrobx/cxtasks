@@ -1,12 +1,7 @@
-//! Interactive Claude sessions in Herdr: the pieces the Mac app's
-//! `dispatch_foreground` and the runner's session lane share, and the request
-//! a phone makes for one ("Open on Mac mini").
-//!
-//! The app opens a session on the Mac it runs on, or on its Herdr host. A phone
-//! can't open anything: it talks to a server (usually the NAS hub) that has no
-//! Herdr and no checkouts. So [`request`] records a `requested` foreground run
-//! addressed to the machine that runs the task, sync carries it there, and that
-//! machine's runner opens it with [`open_here`] (`runner::session`).
+//! Interactive Claude sessions in Herdr, shared by `dispatch_foreground`, the runner and phone
+//! requests.
+//! A phone can't open anything, so [`request`] records a `requested` foreground run that the target
+//! machine opens with [`open_here`] (`runner::session`).
 //! `.claude/rules/execution.md` § Sessions requested from another device.
 
 use std::path::{Path, PathBuf};
@@ -28,12 +23,8 @@ pub fn herdr_router() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Repo-less Herdr sessions have their own task directory. An explicit repo
-/// still wins; the standalone Ghostty fallback retains its existing behavior.
-///
-/// With a Herdr host the repo is the host's business, so nothing here checks it
-/// exists on this Mac. The scratch directory is also where the launch script
-/// lives, so the helper's copy of that folder creates this cwd on the host.
+/// Repo-less Herdr sessions get their own task dir; an explicit repo wins. With a Herdr host the
+/// repo isn't checked on this Mac.
 pub fn foreground_repo(task: &Task, routed: bool, host: Option<&str>) -> Result<PathBuf, AppError> {
     let on_host = host.and(repo_on_host(task));
     if let Some(repo) = on_host {
@@ -95,13 +86,8 @@ pub fn router_command(
     command
 }
 
-/// The same invocation for a machine nobody is sitting at.
-///
-/// `--headless` opens the tab through Herdr's socket and shows no terminal:
-/// it fails rather than starting Herdr or a Ghostty window, and it ignores an
-/// inherited `CX_HERDR_HOST`, so the session can only ever open HERE. That's
-/// what the helper's remote half already runs as when a laptop's app sends a
-/// session to the mini.
+/// `--headless` shows no terminal, fails rather than starting Herdr or Ghostty, and ignores
+/// `CX_HERDR_HOST`, so the session only opens HERE.
 pub fn headless_router_command(
     router: &Path,
     repo: &Path,
@@ -176,10 +162,8 @@ impl SessionTarget {
     }
 }
 
-/// The machine whose Herdr a session for `task` belongs in: the one it names
-/// in Run on, else the one that takes unassigned work (invariant 30). The same
-/// machine its background runs would use, so the session opens on the
-/// checkout that work happens in.
+/// The task's Run on machine, else the unassigned-work host (invariant 30), matching its background
+/// runs.
 pub fn target_host(conn: &rusqlite::Connection, task: &Task) -> Result<HostCapability, AppError> {
     can_open(host_for(conn, task)?)
 }
@@ -225,12 +209,8 @@ fn can_open(host: HostCapability) -> Result<HostCapability, AppError> {
     Ok(host)
 }
 
-/// The `request_session` verb: record that `task_ref` (a uuid or T-number)
-/// should open in Herdr on the machine that runs it.
-///
-/// Refuses a task that is done, archived or in the Trash, and a target that
-/// could never open one. A second request while one is waiting returns the
-/// waiting one.
+/// The `request_session` verb (uuid or T-number). Refuses done, archived, trashed or unopenable; a
+/// waiting request is returned, not duplicated.
 pub fn request(
     conn: &rusqlite::Connection,
     task_ref: &str,
@@ -263,13 +243,8 @@ pub fn request(
     Ok(describe(host, run))
 }
 
-/// Ask's version of [`request`], for a task already checked and open: a new
-/// thread, or a message into the thread `continues` opened. `id` is the phone's
-/// id for the message.
-///
-/// A reply goes to the machine that HAS the thread, whatever the task's Run on
-/// says now: a thread can't move, and opening a second one elsewhere would
-/// answer without the conversation.
+/// Ask's [`request`]: a new thread, or a message into `continues`' thread. A reply goes to the
+/// machine that HAS the thread, whatever Run on says now.
 pub fn request_ask(
     conn: &rusqlite::Connection,
     task: &Task,
@@ -336,11 +311,8 @@ fn describe(host: HostCapability, run: db::runs::TaskRun) -> SessionRequest {
 /// socket calls; a helper that hangs must not stop the runner's tick.
 const ROUTER_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Open `task` in a fresh Claude tab in THIS machine's Herdr, with no terminal.
-/// Returns the scratch folder, or the reason nothing opened.
-///
-/// The same scratch folder, launch script and repo choice as the app's
-/// dispatch, so a session reads the same however it was asked for.
+/// Opens `task` in a new Claude tab in THIS machine's Herdr, matching the app's dispatch. Returns
+/// the scratch folder or the reason.
 pub fn open_here(task: &Task, label: &str) -> Result<PathBuf, String> {
     let router = herdr_router().ok_or_else(|| {
         format!("cx-open-in-herdr isn't installed on {label}, so nothing was opened.")
@@ -367,15 +339,9 @@ pub fn open_here(task: &Task, label: &str) -> Result<PathBuf, String> {
     Ok(scratch)
 }
 
-/// `task` as a requested session should open it: a task with no repo gets the
-/// one its content points at, on this copy only. The stored task keeps its
-/// blank, which is a choice (invariant 17), and a guess is not the user's edit.
-///
-/// Its own project decides when it has one. Otherwise the TITLE must name
-/// exactly one project that has a repo; none or several leaves it unrouted.
-/// The notes are not read: replayed on 409 tasks with a known repo
-/// (2026-12-23), names in the title were right 66 times of 73, names in the
-/// notes 61 of 97, because notes mention other projects in passing.
+/// Routes a repo-less task on this copy only; the stored blank is a choice (invariant 17).
+/// Its project decides, else the TITLE must name exactly one project with a repo. Notes aren't
+/// read: they mention other projects in passing.
 pub fn route(conn: &rusqlite::Connection, task: &Task) -> Result<Task, AppError> {
     let mut routed = task.clone();
     if task.repo_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
@@ -426,10 +392,8 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
 }
 
-/// Does `text` name `project`? Spacing and case don't matter ("Quick Ask",
-/// "quickask"), except for a project that is one ordinary-looking word
-/// ("Harness"): that needs its own capitals, so "a good harness" isn't one.
-/// Whole words only, so "Acme" is not in "Acmeville".
+/// Does `text` name `project`, whole words, ignoring spacing and case? A one-ordinary-word project
+/// ("Harness") needs its capitals.
 fn names_project(text: &str, project: &str) -> bool {
     let name: Vec<&str> = words(project).collect();
     let squashed = name.concat().to_lowercase();
@@ -463,10 +427,8 @@ pub fn t3_home() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".t3"))
 }
 
-/// The `t3` CLI matching the running background service when present, before
-/// falling back to `~/.t3/bin/t3` and Homebrew. The boot service can run a
-/// newer version than Homebrew's launcher, and a mismatched CLI fails with
-/// `ServerOwnsDatabaseError`.
+/// The running service's `t3` CLI first, then `~/.t3/bin/t3` and Homebrew: a mismatched CLI fails
+/// with `ServerOwnsDatabaseError`.
 pub fn t3_cli() -> Option<PathBuf> {
     t3_cli_in(t3_home().as_deref())
 }
@@ -510,13 +472,9 @@ pub(crate) fn is_safe_t3_segment(value: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
 }
 
-/// The links that open a session's CX Code thread on a Mac, best first: the
-/// desktop app's own scheme, then the hosted page. `None` for a Herdr session,
-/// a request nobody has opened yet, or a ref with no environment in it.
-///
-/// The phone's scheme is `cxcode://` (`SessionLink` in the iOS app); no Mac app
-/// claims that one. The ref syncs between machines and ends up in `open(1)`, so
-/// both halves are checked here rather than by the caller.
+/// Mac links for a session's CX Code thread, best first; `None` for Herdr, unopened or no
+/// environment. (The phone's `cxcode://` has no Mac handler.)
+/// The ref syncs and reaches `open(1)`, so both halves are validated here.
 pub fn t3_thread_links(session_ref: &str) -> Option<[String; 2]> {
     let (env, thread) = session_ref.strip_prefix("t3:")?.split_once('/')?;
     (is_safe_t3_segment(env) && is_safe_t3_segment(thread)).then(|| {
@@ -554,15 +512,9 @@ pub struct Launched {
     pub session_ref: Option<String>,
 }
 
-/// Open `task` as a new CX Code / T3 thread on THIS machine, with the same
-/// prompt a Herdr session gets. Returns the thread, or the reason nothing opened.
-///
-/// The thread runs in the task's repo when it has one here; otherwise in
-/// T3's "No project". The repo is added as a project first, every time:
-/// `thread start` takes the nearest project CONTAINING a path, so with one for
-/// `~` or `~/Projects` a repo T3 doesn't know opened there instead, in the
-/// wrong folder and with no error. Adding also restores an archived project,
-/// and T3 refuses a duplicate, which is the ordinary case.
+/// Opens `task` as a new CX Code / T3 thread on THIS machine, in its repo or "No project".
+/// Always add the repo as a project first: `thread start` takes the nearest CONTAINING project and
+/// would silently open in the wrong folder.
 pub fn open_t3_here(task: &Task, label: &str) -> Result<Launched, String> {
     start_t3(task, label, "").map(|started| started.launched)
 }
@@ -617,10 +569,9 @@ fn start_t3(task: &Task, label: &str, note: &str) -> Result<Started, String> {
         None => task.title.clone(),
     };
 
-    // `model` is only passed when the project has no default of its own (a
-    // project T3 has never opened a thread in): then
-    // `t3` refuses with "Pass modelSelection: the project has no default
-    // model", and the start is retried with T3_FALLBACK_*.
+    // `model` is passed only when the project has no default: `t3` then refuses with "Pass
+    // modelSelection: the project has no default model", and the start is retried with
+    // T3_FALLBACK_*.
     let start = |model: bool| {
         let mut c = Command::new(&t3);
         c.arg("thread").arg("start").arg("--json").arg("--title").arg(&title);
@@ -793,13 +744,10 @@ impl crate::ask_thread::Threads for T3Threads {
     }
 }
 
-/// Record that a T3 thread somebody opened themselves is working on `task_ref`
-/// (`cxtasks-runner --attach-thread`, called by the prompt hook when a thread
-/// is told to work on a task). The task then links to the thread, and the
-/// handoff the thread writes lands on this row.
-///
-/// Returns whether a row was added: once per thread and task, and never for a
-/// thread CXTasks is opening itself, whose own row may not name it yet.
+/// Records that a self-opened T3 thread is working on `task_ref` (`cxtasks-runner
+/// --attach-thread`), so the task links to it and its handoff lands on the row.
+/// Returns whether a row was added: once per thread and task, never for a thread CXTasks is opening
+/// itself.
 pub fn attach_here(
     conn: &rusqlite::Connection,
     task_ref: &str,
@@ -876,10 +824,8 @@ fn already_a_project(error: &str) -> bool {
     error.to_lowercase().contains("project already exists")
 }
 
-/// The provider and model a thread gets when its project has no default yet.
-/// T3's name for Claude, read off a working thread on the mini (`t3 thread show
-/// --json`: `providerInstanceId`). Once T3 or the project has a default model,
-/// neither this nor [`t3_fallback_model`] is used.
+/// Provider when the project has no default model; T3's name for Claude. Unused once one exists, as
+/// is [`t3_fallback_model`].
 const T3_FALLBACK_PROVIDER: &str = "claudeAgent";
 
 /// The model T3 itself recommends for Claude, from the manifest it keeps up to

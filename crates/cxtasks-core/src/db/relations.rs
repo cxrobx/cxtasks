@@ -1,8 +1,5 @@
-//! Durable task-to-task context: supersedes and relates_to.
-//!
-//! Dependencies answer ordering. These edges answer history: which later task
-//! replaced this one, and which peer records are useful context. The table is
-//! intentionally small; pure plan churn should still be deleted.
+//! Task-to-task history edges (supersedes, relates_to), distinct from ordering dependencies. Pure
+//! plan churn should still be deleted.
 
 use crate::error::AppError;
 use rusqlite::{params, Connection};
@@ -75,11 +72,8 @@ fn require_task(conn: &Connection, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Did this task accumulate an actual conclusion worth preserving?
-///
-/// A body or seed prompt is only the plan. A run or a comment proves somebody
-/// touched the work. Refusing a supersedes edge on pure churn keeps the history
-/// graph from becoming a second trash can.
+/// A run or comment proves real work; refusing supersedes on pure churn keeps the history graph
+/// from being a second trash can.
 fn has_conclusion(conn: &Connection, id: &str) -> Result<bool, AppError> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_runs WHERE task_id = ?1)
@@ -111,11 +105,8 @@ fn supersedes_reaches(conn: &Connection, start: &str, target: &str) -> Result<bo
     Ok(false)
 }
 
-/// Add a relation. Idempotent.
-///
-/// For supersedes, from_task_id is the replacement and to_task_id is the
-/// older task it makes non-actionable. relates_to is symmetric and stored in
-/// canonical UUID order so the same edge has one representation.
+/// Idempotent. For supersedes, from_task_id replaces to_task_id (made non-actionable). relates_to
+/// is symmetric, stored in canonical UUID order.
 pub fn add(
     conn: &Connection,
     from_task_id: &str,

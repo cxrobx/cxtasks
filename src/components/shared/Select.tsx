@@ -12,19 +12,9 @@ interface SelectProps<T extends string | number> {
 }
 
 /**
- * macOS-style pop-up button + menu.
- *
- * **Why not a plain `<select>`:** WKWebView draws the popup with its own
- * chrome, and that chrome is light grey regardless of the page theme — a
- * bright menu erupting out of a dark app. `option` elements can't be styled on
- * macOS either, so there is no CSS fix; the menu has to be ours. Radix gives
- * us the parts a native menu has for free (keyboard nav, type-ahead, focus
- * management, portal + collision handling) so the only thing we own is the
- * look.
- *
- * Styled to match a real macOS dark menu: translucent dark panel, hairline
- * border, rounded corners, checkmark on the LEFT for the selected row, and an
- * accent-filled highlight that follows the pointer and the keyboard.
+ * macOS-style pop-up menu. Not `<select>`: WKWebView draws it light grey whatever the theme, and
+ * macOS
+ * `option` elements can't be styled. Radix supplies keyboard, focus and collision handling.
  */
 export function Select<T extends string | number>({
   value,
@@ -62,10 +52,8 @@ export function Select<T extends string | number>({
           sideOffset={4}
           className={cn(
             "z-50 min-w-[var(--radix-select-trigger-width)] overflow-hidden",
-            // The macOS menu look: translucent panel over a blur, hairline
-            // border that reads as a highlight, and a deep shadow. The border
-            // is a theme token, not `white/10` — on a light panel a white
-            // hairline is invisible and the menu loses its edge entirely.
+            // macOS menu look. The border is a theme token, not `white/10`, which vanishes on a
+            // light panel.
             "rounded-lg border border-border bg-elevated/95 p-1 shadow-2xl backdrop-blur-xl"
           )}
         >

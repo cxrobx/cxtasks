@@ -1,9 +1,5 @@
-//! The three routes a peer needs: take a snapshot, accept a push, issue a lease.
-//!
-//! Every one of them requires the **full** scope. A board token can read and
-//! edit tasks from a phone; it must not be able to overwrite the database
-//! wholesale or mint T-number ranges, because those are not "editing a task"
-//! however much they look like data.
+//! Snapshot, push and lease routes, all **full** scope: a board token must not overwrite the
+//! database or mint T-number ranges.
 
 use std::sync::Arc;
 
@@ -37,10 +33,7 @@ pub(crate) fn require_full<B>(req: &Request<B>, state: &ServerState) -> Result<(
 
 #[derive(Deserialize)]
 pub struct SnapshotQuery {
-    /// Reserved. v1 always answers a full snapshot; see
-    /// `cxtasks_core::sync::snapshot` for why a delta is not worth its
-    /// correctness risk. Accepted now so the shape exists on the wire before
-    /// anything depends on it.
+    /// Reserved: v1 always answers a full snapshot (see `cxtasks_core::sync::snapshot`).
     #[allow(dead_code)]
     pub since: Option<String>,
 }
@@ -103,10 +96,8 @@ pub async fn push(
 
     let mut accepted = Vec::new();
     let mut failed = Vec::new();
-    // In order, and STOPPING at the first failure. Two edits to one task have
-    // to arrive in the order they happened, so continuing past a failure would
-    // apply a later intent on top of a state the earlier one never produced.
-    // The sender keeps everything from the failure onward and retries.
+    // In order, STOPPING at the first failure, so no later intent applies to a state the earlier
+    // one never made. The sender retries the rest.
     for intent in call.intents {
         match apply_one(&mut conn, &intent) {
             Ok(()) => accepted.push(intent.local_seq),
@@ -139,10 +130,8 @@ fn apply_one(
         return Ok(());
     }
 
-    // Everything else is a real verb, replayed through the same table the
-    // sender used — so the compositions travel with it. A completed recurring
-    // task materializes its next instance HERE too, which a row-level push
-    // could never do.
+    // Replayed through the same verb table, so side effects travel, such as a recurring task's
+    // next instance.
     cxtasks_core::api::dispatch_synced(conn, &intent.cmd, &intent.args).map(|_| ())
 }
 
@@ -152,13 +141,8 @@ pub struct SeedRequest {
     pub from_host: String,
 }
 
-/// Take a whole database, once, and remember whose it was.
-///
-/// Refuses a node that has already been seeded. Adoption is not an operation
-/// you repeat: doing it twice against different origins is precisely the merge
-/// of two databases that both counted T-numbers from 1, and the refusal on the
-/// client cannot be the only one — a second client, or a retry after a partial
-/// failure, would reach here without ever consulting it.
+/// Take a whole database, once. Refuses an already seeded node: adopting twice merges two T-number
+/// sequences, and the client's refusal isn't enough.
 pub async fn seed(
     State(state): State<Arc<ServerState>>,
     req: Request<axum::body::Body>,
@@ -253,16 +237,8 @@ pub struct PairRequest {
     pub token: String,
 }
 
-/// Pair this node with a peer, through `sync::pair::pair`.
-///
-/// Deliberately a thin wrapper over that function and nothing else. Pairing is
-/// the highest-risk operation in the system and its refusals — schema skew,
-/// wire skew, a non-canonical peer, and above all a peer seeded by somebody
-/// ELSE while this database holds data — are the reason it exists. Reproducing
-/// any of that here would be reproducing the part that must not drift.
-///
-/// Exists so a cutover can be a script rather than a sequence of hand-typed
-/// SQL, which is the version that goes wrong at 2am.
+/// A deliberately thin wrapper over `sync::pair::pair`: pairing is the riskiest operation and its
+/// refusals must not drift. Lets a cutover be scripted.
 pub async fn pair_with(
     State(state): State<Arc<ServerState>>,
     req: Request<axum::body::Body>,
@@ -297,11 +273,7 @@ pub async fn pair_with(
     }
 }
 
-/// Drive one reconcile FROM this node toward its configured peer.
-///
-/// Exists so a local-role node can be reconciled without a desktop app in the
-/// loop — the runner will call `sync::reconcile::reconcile` directly, and this
-/// is the same call reachable over HTTP for tests and for a headless host.
+/// Reconcile from this node to its peer over HTTP, for tests and headless hosts.
 pub async fn reconcile_now(
     State(state): State<Arc<ServerState>>,
     req: Request<axum::body::Body>,

@@ -75,11 +75,8 @@ fn record_foreground_launch(
     Ok(())
 }
 
-/// Show a session's CX Code thread: in the desktop app, else in the browser.
-///
-/// `/usr/bin/open` rather than the shell plugin, whose scope is web links only,
-/// and which reports nothing when no app takes the link. `open` does, and that
-/// is what the browser fallback hangs on.
+/// Show a CX Code thread in the app, else the browser. `/usr/bin/open` because it reports when no
+/// app takes the link, which drives the fallback.
 #[tauri::command]
 pub async fn open_thread(session_ref: String) -> Result<(), AppError> {
     let links = crate::session::t3_thread_links(&session_ref).ok_or_else(|| {
@@ -130,20 +127,9 @@ pub async fn dispatch_foreground(
     let scratch = write_scratch(&task, &repo, PromptTarget::Foreground, None)?;
     let launch_path = write_launch_script(&scratch, &repo, &claude_cli)?;
 
-    // Record the run BEFORE spawning, so a session that's opened and then
-    // abandoned still leaves a trace on the task.
-    //
-    // And close it immediately. A foreground dispatch hands a terminal session
-    // to the user and the app never hears from it again — it cannot show progress,
-    // cannot stop it, and cannot learn how it went. `running` was therefore a
-    // state with no exit: nothing in this codebase ever called `runs::finish`
-    // for a foreground run, so every one of them stayed "running" forever,
-    // reported as live in Mission Control and on the task. What is actually
-    // knowable is that a session was opened, and that is what gets recorded.
-    //
-    // The live signal is the TASK, which moves to `in_progress` below — that
-    // one is real, survives the app quitting, and is the thing you close when
-    // the work is done.
+    // Record the run BEFORE spawning, so an abandoned session leaves a trace, and close it
+    // immediately: the app never hears back, so `running` would never end.
+    // The live signal is the TASK, moved to `in_progress` below.
     let run = {
         let conn = state.db.safe_lock();
         let run = db::runs::start(
@@ -158,10 +144,7 @@ pub async fn dispatch_foreground(
             // Intent, by the same rule, IS what happened: the prompt this
             // session was handed was framed by `task.bg_intent` a few lines up.
             task.bg_intent,
-            // No wall clock: a foreground session runs in the terminal until the
-            // user closes it, and the row is terminal at `dispatched` anyway
-            // (invariant 20), so there is no timeout to record and nothing for
-            // `sweep_abandoned` to judge it against.
+            // No wall clock: the row is terminal at `dispatched` (invariant 20).
             None,
         )?;
         db::runs::finish(
@@ -202,19 +185,12 @@ pub async fn dispatch_foreground(
             };
         }
 
-        // Preferred: ask the Ghostty the user ALREADY has for a new window,
-        // over AppleScript. Without this every dispatch spawns a second whole
-        // Ghostty application — its own Dock icon, its own ⌘-Tab entry — and a
-        // day of dispatching leaves a row of them.
+        // Prefer a new window in the running Ghostty via AppleScript, or each dispatch spawns
+        // another app instance.
         match crate::ghostty_macos::open_in_running_ghostty(&repo_for_spawn, &launch_for_err) {
             Ok(()) => return Ok(()),
-            // Fail OPEN, always. Ghostty may be quit, `macos-applescript` may
-            // be off, the automation consent may have been declined, or the
-            // install may predate 1.3 — none of those are a reason to refuse to
-            // dispatch, and each one leaves the fallback below working exactly
-            // as it did before. Logged rather than surfaced because the user
-            // gets their session either way; the line is what turns "why is it
-            // spawning instances again" into a one-second answer.
+            // Fail OPEN: no `macos-applescript`, consent or version failure should refuse a
+            // dispatch, since the fallback still works. Logged to explain new instances.
             Err(reason) => log::info!(
                 "dispatch: AppleScript route unavailable ({reason}); \
                  falling back to a new Ghostty instance"
@@ -226,19 +202,10 @@ pub async fn dispatch_foreground(
             return Err(AppError::Dispatch("Ghostty is not installed.".into()));
         };
 
-        // Fallback: `open -na` forces a NEW Ghostty instance, which is what
-        // makes our `-e` command honored even when Ghostty is already running
-        // (a plain `open -a … --args` is ignored by a running instance, and
-        // there is no CLI to run a command in a tab of an existing one —
-        // ghostty-org/ghostty#12136).
-        //
-        // But on macOS a fresh instance ALSO restores the previous session's
-        // saved windows, so you get (restored windows) + our command window —
-        // cxmail measured 3 windows from one launch (gotcha #24, Chris's own
-        // upstream report ghostty-org/ghostty#9612). `--window-save-state=never`
-        // as a per-launch CLI override makes this ephemeral instance neither
-        // restore nor save state ⇒ exactly one window. It does not touch the
-        // user's Ghostty config or their primary instance.
+        // Fallback: `open -na` forces a NEW instance so `-e` is honored
+        // (ghostty-org/ghostty#12136).
+        // `--window-save-state=never` stops it restoring saved windows (ghostty-org/ghostty#9612),
+        // without touching the user's config.
         Command::new("/usr/bin/open")
             .arg("-na")
             .arg(&ghostty_app)
@@ -318,15 +285,9 @@ pub async fn save_herdr_host(
 /// the user to discover (gotcha #18).
 pub use cxtasks_core::api::QueueResult;
 
-/// Queue a task for the background runner. Validates the guards at the point
-/// the user asks — rather than letting the runner silently skip it.
-///
-/// A thin wrapper: the guards, the preflight and the write all live in
-/// [`crate::dispatch::queue_for_background`], shared with the MCP's
-/// `update_task(status = "queued")` so the two entry points cannot drift
-/// (gotcha #18's lesson — every route into queueing needs the same wiring).
-/// The closure scopes the mutex per call, so the lock is not held across
-/// preflight, which shells out.
+/// Queue for the runner, validating now. A thin wrapper over
+/// [`crate::dispatch::queue_for_background`], shared with the MCP (gotcha #18).
+/// The closure scopes the mutex so it isn't held across preflight, which shells out.
 #[tauri::command]
 pub async fn queue_background(
     state: State<'_, AppState>,
@@ -343,12 +304,8 @@ pub async fn queue_background(
         .map_err(|e| AppError::General(format!("could not decode queue result: {e}")))
 }
 
-/// Is a background agent installed and usable right now?
-///
-/// Read-only and cheap. The detail pane calls it when Codex is selected so the
-/// warning appears **while you're configuring the task**, rather than as a
-/// failure at queue time — the point of picking an executor is a decision, and
-/// a decision needs to know its option is available.
+/// Is a background agent usable? Cheap; lets the detail pane warn while configuring, not at queue
+/// time.
 #[tauri::command]
 pub async fn executor_available(executor: String) -> Result<Option<String>, AppError> {
     let executor = BackgroundExecutor::parse(&executor).map_err(AppError::Validation)?;
@@ -357,17 +314,8 @@ pub async fn executor_available(executor: String) -> Result<Option<String>, AppE
     Ok(Provider::for_executor(executor).preflight().err())
 }
 
-/// Drain the queue once, right now, without installing anything.
-///
-/// The middle option between "queued forever because the runner is off" and
-/// "installing a LaunchAgent that runs unattended agents at every login from
-/// now on". Clicking a per-task menu item should not silently be a decision
-/// about the second — but it also shouldn't do nothing, which is what it did
-/// before this existed.
-///
-/// Spawns `cxtasks-runner --once` detached and returns immediately; the run
-/// reports itself back through the same bridge + notification path as a
-/// LaunchAgent-driven one, so from here on it is indistinguishable.
+/// Drain once without installing a LaunchAgent: spawns `cxtasks-runner --once` detached and
+/// returns.
 #[tauri::command]
 pub async fn run_queue_once() -> Result<String, AppError> {
     // Resolve as a sibling of the running executable, exactly as `launchd.rs`
@@ -421,17 +369,10 @@ pub async fn uninstall_runner() -> Result<bool, AppError> {
     Ok(crate::launchd::is_installed())
 }
 
-/// Ask an in-flight background run to stop.
-///
-/// **A request, not an instruction, and the return value says which.** The
-/// runner notices at its next 250ms poll, kills the child, and records the run
-/// as `cancelled` — but it may equally be a second from finishing on its own,
-/// mid-salvage, or already gone. So this reports whether the run was still
-/// `running` when asked, and nothing here waits for or confirms the kill.
-///
-/// Refusing a run that is already terminal matters more than it looks: writing
-/// the flag anyway would leave a file addressed to a run id that will never
-/// poll again, and the caller would have been told the stop was accepted.
+/// Asks a run to stop; a **request**: returns whether it was still `running`, without confirming
+/// the kill.
+/// Terminal runs are refused, or the flag file would never be read and the stop would seem
+/// accepted.
 #[tauri::command]
 pub async fn cancel_run(state: State<'_, AppState>, run_id: String) -> Result<bool, AppError> {
     let run = {
@@ -480,11 +421,8 @@ pub async fn run_diff(state: State<'_, AppState>, run_id: String) -> Result<Stri
     crate::checkpoint::diff_stat(&repo, ref_name)
 }
 
-/// Roll the repo back to the checkpoint taken before a run.
-///
-/// **Destructive**: discards everything written since the checkpoint, including
-/// anything the user changed by hand in the meantime. Only ever invoked from an
-/// explicit confirmation in the UI.
+/// Roll back to the pre-run checkpoint. **Destructive**: discards all later changes, including hand
+/// edits. Only from an explicit UI confirmation.
 #[tauri::command]
 pub async fn restore_checkpoint(
     state: State<'_, AppState>,

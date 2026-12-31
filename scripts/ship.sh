@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
-# Build, re-sign and install CXTasks into /Applications, then restart what runs
-# from it. The steps are CLAUDE.md § "Shipping a build"; this file is that
-# section made executable, so every check there is a hard failure here.
-#
-#   scripts/ship.sh            # build + install + relaunch
-#   scripts/ship.sh --no-open  # install, don't relaunch the app
-#
-# Not covered: com.cxtasks.app.server runs target/release/cxtasks-server, which
-# lives outside the bundle — rebuild + re-sign + kickstart it separately when
-# the server changed (gotcha #43).
+# Build, re-sign, install into /Applications and restart (CLAUDE.md § "Shipping a build").
+#   scripts/ship.sh # build + install + relaunch
+#   scripts/ship.sh --no-open # install, don't relaunch the app
+# Not covered: target/release/cxtasks-server is outside the bundle; rebuild, re-sign and kickstart
+# it when the server changes (gotcha #43).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,10 +24,7 @@ pkill -f "target/debug/cxtasks" || true
 pkill -f "tauri dev" || true
 
 step "Building (npm run tauri build, .app only)"
-# The .app only. Nothing installs from the DMG, and building one drives Finder
-# over AppleScript to lay out its window, which fails on a Mac with nobody at
-# the screen (the mini: "failed to run bundle_dmg.sh"). A manual
-# `npm run tauri build` still makes both, per tauri.conf.json.
+# The .app only: DMG building drives Finder and fails with nobody at the screen.
 # Don't pipe through tee/grep: under pipefail that misreports (gotcha #37).
 LOG="$(mktemp -t cxtasks-ship)"
 if ! npm run tauri build -- --bundles app >"$LOG" 2>&1; then

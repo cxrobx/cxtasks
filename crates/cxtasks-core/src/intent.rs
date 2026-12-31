@@ -73,13 +73,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// What the next background dispatch of a task is for.
-///
-/// Deliberately an enum rather than a free string, for the same reason as
-/// [`BackgroundExecutor`]: it is written into the DB and it selects which
-/// framing an unattended agent is handed, so "reveiw" must be rejected at the
-/// boundary rather than becoming a run that silently does the wrong job.
-///
+/// What the next background dispatch is for. An enum because it is stored and selects an unattended
+/// agent's framing, so "reveiw" must be rejected at the boundary.
 /// [`BackgroundExecutor`]: crate::executor::BackgroundExecutor
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,12 +113,8 @@ impl BackgroundIntent {
         }
     }
 
-    /// Human label for a control or a badge.
-    ///
-    /// "Continue" rather than "Work" because the control is only ever shown on a
-    /// task that has already been run — there is nothing to review otherwise —
-    /// so the honest opposite of "audit the last handoff" is "carry on from it",
-    /// not "do the task", which is what the user thinks they already asked for.
+    /// Human label. "Continue" rather than "Work" because the control only shows on a task that has
+    /// already run.
     pub fn label(self) -> &'static str {
         match self {
             Self::Work => "Continue",
@@ -147,16 +138,8 @@ impl BackgroundIntent {
         }
     }
 
-    /// Lenient parse, for a value already in the database.
-    ///
-    /// Falls back to `Work` on anything unrecognized rather than failing the
-    /// read — one bad row must not make `list_tasks` error and render the whole
-    /// board empty. Unlike [`BackgroundExecutor::from_db`], the fallback needs
-    /// no accompanying safety argument: `Work` is what the row would have been
-    /// before this column existed, and a task framed as work when it wanted a
-    /// critique is the same degradation the module docs already accept.
-    ///
-    /// [`BackgroundExecutor::from_db`]: crate::executor::BackgroundExecutor::from_db
+    /// Lenient parse of a DB value: unknown falls back to `Work`, so one bad row can't blank the
+    /// board.
     pub fn from_db(raw: &str) -> Self {
         Self::parse(raw).unwrap_or_else(|_| {
             log::warn!("unknown bg_intent '{raw}' in the database; treating it as work");
@@ -174,19 +157,9 @@ impl BackgroundIntent {
         self == Self::Check
     }
 
-    /// A run the RUNNER started off a tripwire rather than off the queue, and
-    /// whose final message is therefore **not a handoff**.
-    ///
-    /// This, not [`Self::is_check`], is what `history_block` and
-    /// `reviewable_run` filter on. A verdict replayed as "the handoff" would
-    /// hand the next agent a one-line judgment in place of the work it was
-    /// supposed to continue; an interpretation replayed the same way would
-    /// hand it a reading of a shell script's output. Both already live on the
-    /// task as comments under their own author, which is where they belong.
-    ///
-    /// It also names the lane the daily token SUB-CAP covers
-    /// (`db::runs::tripwire_tokens_today`): a tripwire that spends is a
-    /// tripwire that spends, whichever of the two it was.
+    /// A run started off a tripwire, whose final message is **not a handoff**. `history_block` and
+    /// `reviewable_run` filter on this, not [`Self::is_check`].
+    /// It also names the lane the daily token SUB-CAP covers (`db::runs::tripwire_tokens_today`).
     pub fn is_tripwire_run(self) -> bool {
         matches!(self, Self::Check | Self::Interpret)
     }

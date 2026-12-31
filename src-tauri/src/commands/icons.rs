@@ -1,26 +1,7 @@
-//! App icons for the sidebar, found in a project's own repos.
-//!
-//! Most areas and projects ARE an app with an icon sitting in its repo — a
-//! favicon, an `apple-touch-icon`, a Tauri `icon.png`, an Xcode `AppIcon`. This
-//! finds those, turns each into what the sidebar can draw, and hands them to the
-//! picker as `data:` URIs. Nothing is stored here: the picker sends the one the
-//! person chose to `set_project_appearance`, which validates it again
-//! (`db::appearance`) because that row syncs to every device.
-//!
-//! Host-local by nature — it reads files on THIS Mac — so it is a Tauri command
-//! and not a verb in the shared table, like `fetch_vault_look`.
-//!
-//! # What "turn it into an icon" means
-//!
-//! 1. **Trim** transparent padding. A macOS app icon is a squircle inside a
-//!    transparent margin, so drawn at 16px untrimmed it looks a size smaller than
-//!    a favicon beside it.
-//! 2. **Optionally cut out a solid background** — when all four corners are the
-//!    same opaque colour, that colour becomes transparent (with a soft edge) and
-//!    the result is trimmed again. Offered as a SECOND candidate, never applied
-//!    silently: a white-on-black logo cut out is white on nothing, invisible on
-//!    the light theme. PocketBuddy's logo is the case it exists for.
-//! 3. Pad to a square and scale to 64px — sharp on a Retina sidebar, and a few KB.
+//! Finds project icons in their repos and offers `data:` URIs; `set_project_appearance`
+//! revalidates. Host-local, so not a shared verb.
+//! Processing: trim transparent padding; optionally cut out a solid background as a SECOND
+//! candidate, never silently (white-on-black would vanish); pad square, scale to 64px.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -48,10 +29,7 @@ const SKIP_DIRS: &[&str] = &[
 ];
 /// Tiles offered, at most — two rows in the picker.
 const MAX_CANDIDATES: usize = 10;
-/// Source images taken from any one directory. An Xcode `AppIcon.appiconset`
-/// holds three near-identical renders (light, dark, tinted), and without this
-/// they fill every slot and push out the one logo in `branding/` that was the
-/// right answer (PocketBuddy's, 2026-09-27).
+/// Cap per directory, or an `AppIcon.appiconset`'s near-identical renders fill every slot.
 const MAX_PER_DIR: usize = 2;
 /// A file larger than this is a screenshot or artwork, not an icon.
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -236,11 +214,8 @@ fn variants(img: &DynamicImage, label: &str) -> Vec<IconCandidate> {
     out
 }
 
-/// Make a solid background transparent, or `None` when there isn't one.
-///
-/// "Solid" = all four corners opaque and within a few levels of each other.
-/// Pixels within `TOL` of that colour go fully transparent; the next `SOFT`
-/// levels fade, so an anti-aliased edge stays smooth instead of haloed.
+/// Makes a solid background transparent, or `None`: all four corners opaque and nearly equal.
+/// Within `TOL` goes transparent, the next `SOFT` levels fade to avoid halos.
 pub fn cut_out_background(img: &RgbaImage) -> Option<RgbaImage> {
     const TOL: i32 = 48;
     const SOFT: i32 = 40;

@@ -70,15 +70,9 @@ import {
 } from "@/types/task";
 
 /**
- * One block of the grouped board: a header, its rows, and what dropping a task
- * on it means.
- *
- * Sections and projects both render through this rather than through two
- * copies of the same 60 lines. The sticky headers, the collapse state, the
- * drop highlighting and — the one that actually bites — the RENDER ORDER a
- * shift-click range is measured against all have to behave identically in both
- * modes, and the surest way to keep two grouped boards in step is for there to
- * be one.
+ * One block of the grouped board, shared by sections and projects so collapse, drop highlighting
+ * and the
+ * render order used for shift-click ranges behave the same.
  */
 interface Group {
   /** React key and collapse key. Section groups use the section's UUID;
@@ -146,13 +140,8 @@ export function TaskList() {
   const revealTick = useTaskStore((s) => s.revealTick);
   const groupBy = useUiStore((s) => s.groupBy);
   /**
-   * Manual order only means something under the default sort.
-   *
-   * `tasks.sort_order` is the SIXTH key in the board order — a drag only ever
-   * broke ties — so under an explicit sort a drop would write positions
-   * derived from a sorted sequence, scrambling the manual order you built and
-   * snapping back on the next refresh. Disabled and *said*, the same treatment
-   * the dead group-by segment gets, rather than accepted and quietly ignored.
+   * Manual order only means something under the default sort: under another, a drop would scramble
+   * `tasks.sort_order`. So it is disabled and said.
    */
   const sortKey = useUiStore((s) => s.sort.key);
   // Nor under the urgency filter, where a drop would write positions for the
@@ -171,10 +160,10 @@ export function TaskList() {
   const groupedRef = useRef<HTMLDivElement>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropId, setDropId] = useState<string | null>(null);
-  /** Which group the pointer is currently over, in the grouped view.
-   * `undefined` = none. The "everything else" bucket is a key like any other:
-   * it's a real target, not the absence of one — it's how a task comes back
-   * out of a section, or out of a project. */
+  /**
+   * Group under the pointer; `undefined` = none. "Everything else" is a real target, how a task
+   * leaves a section or project.
+   */
   const [dropGroup, setDropGroup] = useState<string | undefined>(undefined);
   const [dragSectionId, setDragSectionId] = useState<string | null>(null);
   const [dropSection, setDropSection] = useState<{
@@ -182,16 +171,7 @@ export function TaskList() {
     edge: "before" | "after";
   } | null>(null);
 
-  /**
-   * What the drag in flight is carrying.
-   *
-   * A row that is part of the checked set drags the WHOLE set. The selection is
-   * something the user deliberately built, so a gesture that acted on one row
-   * of the six they'd just picked would be the app ignoring the only thing
-   * they'd said. A row OUTSIDE the set drags alone and does not join it —
-   * grabbing an unchecked row is how you move one task without first tearing
-   * down a selection you still want.
-   */
+  /** A checked row drags the WHOLE selection; an unchecked row drags alone without joining it. */
   const moving: string[] = !dragId
     ? []
     : checkedIds.includes(dragId)
@@ -237,10 +217,8 @@ export function TaskList() {
   const virtualizer = useVirtualizer({
     count: tasks.length,
     getScrollElement: () => parentRef.current,
-    // Row + the container's `pb-1.5` gap, PER DENSITY. A stale estimate is
-    // not cosmetic: the scrollbar is sized from it until each row is measured,
-    // so it jumps under the thumb during the first scroll (gotcha #33) — which
-    // is why this has to move whenever the padding does.
+    // Per density and must track padding, or the scrollbar jumps during the first scroll (gotcha
+    // #33).
     estimateSize: () => DENSITY_ROW_ESTIMATE[density],
     overscan: 8,
     // Stable keys + measureElement — without both, virtualized rows recycle
@@ -249,18 +227,9 @@ export function TaskList() {
   });
 
   /**
-   * Live projects nested under whatever the sidebar has selected.
-   *
-   * This is what the area/project split bought the grouping control. Selecting
-   * an AREA lists its own tasks plus every live project under it
-   * (`db::projects::expand_scope`), so grouping by project inside one carves the
-   * roll-up back into the piles it was made of — which is the only way to read
-   * an area whose work is spread across three projects. Selecting a project, or
-   * an area holding nothing, is still one pile with one name on it.
-   *
-   * Archived children are already absent — `projectRecords` is loaded without
-   * them and `expand_scope` drops them too — so the two agree by construction,
-   * and closing a project takes it out of both in the same breath.
+   * Live projects under the sidebar selection, so an area's roll-up (`db::projects::expand_scope`)
+   * can be grouped.
+   * Archived children are excluded in both places.
    */
   const nested =
     activeProject === null
@@ -304,10 +273,8 @@ export function TaskList() {
     const bySection = new Map<string, Task[]>();
     for (const s of sections) bySection.set(s.id, []);
     const loose: Task[] = [];
-    // A `section_id` pointing at a section this view doesn't list (another
-    // project's, or one deleted by the MCP mid-session) falls to Ungrouped
-    // rather than vanishing — the same `has` check the bucketing has always
-    // made, and `keyOf` repeats it so the drop highlight can't disagree.
+    // An unlisted `section_id` (another project's, or deleted mid-session) falls to Ungrouped;
+    // `keyOf` repeats the check so the drop highlight agrees.
     const keyOf = (t: Task) =>
       t.section_id && bySection.has(t.section_id) ? t.section_id : "section:none";
     for (const t of rows) (bySection.get(keyOf(t)) ?? loose).push(t);
@@ -349,12 +316,7 @@ export function TaskList() {
     ];
   };
 
-  /**
-   * Projects: the derived grouping, and the only one that means anything in
-   * Inbox / Today / Open. Those views cut across the whole portfolio, so
-   * until this existed the only way to read "what's due today, by project" was
-   * to visit each project in turn and hold the dates in your head.
-   */
+  /** Project grouping, for Inbox, Today and Open, which cut across the whole portfolio. */
   const projectGroups = (rows: Task[]): Group[] => {
     const byProject = new Map<string, Task[]>();
     const loose: Task[] = [];
@@ -372,12 +334,9 @@ export function TaskList() {
     // the entire view, which says nothing and costs a row.
     if (byProject.size === 0) return [];
 
-    // Sidebar order first, so the board reads in the order the projects are
-    // listed two panes away — that order is hand-set (`reorderProjects`) and
-    // re-sorting alphabetically here would quietly ignore it. A project with
-    // tasks but no `projects` row can only come from a pre-v4 binary or a
-    // hand-edited DB; alphabetical after the known ones is a deterministic
-    // place to put it, and putting it somewhere beats dropping its rows.
+    // Keep the hand-set sidebar order. A project with tasks but no `projects` row goes
+    // alphabetically after,
+    // never dropped.
     const rank = new Map(projectRecords.map((p, i) => [p.name, i]));
     const names = [...byProject.keys()].sort((a, b) => {
       const ra = rank.get(a);
@@ -393,11 +352,7 @@ export function TaskList() {
         key: `project:${name}`,
         label: name,
         rows: byProject.get(name) ?? [],
-        // Dropping re-files the task, exactly as dropping on a section does.
-        // It writes `tasks.project`, which is a real move rather than a view
-        // change — but it's the same gesture, in the same list, with the same
-        // highlight, and a board where dragging works in one mode and dies in
-        // the other reads as broken.
+        // Dropping re-files the task (writes `tasks.project`), matching section drops.
         onDropTasks: (ids: string[]) => void setTasksProject(ids, name),
         holds: (t: Task) => t.project === name,
         dropHint: `Drop here to move a task into ${name}.`,
@@ -415,12 +370,8 @@ export function TaskList() {
   };
 
   /**
-   * Waiting: grouped by WHY, never by project or section — the reason is the
-   * only axis that answers "what am I waiting on". The date gate is judged
-   * first because the runner judges it first (invariant 26): a deferred task
-   * with an armed tripwire is waiting for the date, and only then for the
-   * check. A reason is derived from the row, so nothing can be dragged into
-   * one; the drop hint says so instead of the drop silently doing nothing.
+   * Waiting groups by WHY. The date gate is judged first, as the runner does (invariant 26).
+   * Reasons are derived, so nothing can be dragged into one.
    */
   const waitingGroups = (): Group[] => {
     const kinds = [
@@ -466,11 +417,8 @@ export function TaskList() {
   };
 
   /**
-   * Today's Decide strip: the open decisions (`DECISION_TAG`), first, above
-   * whatever grouping the rest of the day uses. A decision is on Today because
-   * nothing else can move it — not an agent, not a date — and it sits at the
-   * top because it is usually the cheapest row on the board to close: one
-   * line, typed into the row itself (`DecideLine`).
+   * Today's Decide strip: open decisions (`DECISION_TAG`) first, since only a person can move them
+   * (`DecideLine`).
    */
   const decisionRows =
     view === "today" && !hidden ? tasks.filter((t) => isDecision(tagsByTask[t.id])) : [];
@@ -518,17 +466,9 @@ export function TaskList() {
           ];
 
   /**
-   * Scroll a REVEALED row into view, opening whatever was hiding it.
-   *
-   * Keyed on `revealTick` and never on `selectedId`. Scrolling on every
-   * selection change would drag the list around under someone who just clicked
-   * a row that happened to sit half off-screen; only an arrival from outside
-   * the list — a notification click — has any business moving the viewport.
-   *
-   * Split across two commits deliberately. Expanding a collapsed group is a
-   * state change, so the row does not exist in the DOM until React has
-   * re-rendered; scrolling in the same pass would look for an element that
-   * isn't there yet and silently do nothing.
+   * Scroll a REVEALED row into view. Keyed on `revealTick`, never `selectedId`, so clicks don't
+   * move the list.
+   * Two commits, because an expanded group's rows aren't in the DOM until re-render.
    */
   const [pendingReveal, setPendingReveal] = useState<string | null>(null);
 
@@ -549,10 +489,8 @@ export function TaskList() {
   useEffect(() => {
     if (!pendingReveal) return;
     setPendingReveal(null);
-    // Two render paths, two ways to scroll. The grouped board is plain-scrolled
-    // so the element itself is the handle; the ungrouped list is virtualized,
-    // where the row may not be mounted at all and only the virtualizer can put
-    // it on screen. Ids are UUIDs, so they are always valid in a selector.
+    // The grouped board scrolls the element; the virtualized list may not have the row mounted, so
+    // use the virtualizer.
     if (groups.length > 0) {
       groupedRef.current
         ?.querySelector(`[data-task-id="${pendingReveal}"]`)
@@ -588,14 +526,7 @@ export function TaskList() {
         }
       : {};
 
-  /**
-   * Selection + completion wiring, shared by both render paths.
-   *
-   * `order` is the ids in the order they are RENDERED, which is not `tasks`
-   * order in the grouped view — a shift-click range has to mean "the rows
-   * between these two on screen", not "the entries between them in an array
-   * the user cannot see".
-   */
+  /** `order` is the RENDERED id order, so a shift-click range means the rows between on screen. */
   const rowProps = (task: Task, order: string[]) => ({
     checked: checkedIds.includes(task.id),
     onSelect: (mods: { meta: boolean; shift: boolean; toggleOpen?: boolean }) =>
@@ -605,13 +536,8 @@ export function TaskList() {
   });
 
   /**
-   * The Archive/Trash segmented control.
-   *
-   * These are one sidebar destination now, not two rows, so this is the only
-   * way to reach the Trash — which is exactly why it can't be subtle. Trashed
-   * tasks are the one set `search_tasks` deliberately excludes (archived ones
-   * still match), so this control is their sole door; an archived task you
-   * can't find here is still findable by typing its name.
+   * The only way to reach the Trash: `search_tasks` excludes trashed tasks (archived ones still
+   * match).
    */
   const hiddenSegments = (
     <div
@@ -654,10 +580,8 @@ export function TaskList() {
             <button
               type="button"
               onClick={async () => {
-                // `countdowns` covers EVERY trashed row; `tasks` is only the
-                // batch roots the list shows. Counting the visible rows would
-                // under-report a parent that took subtasks down with it — and
-                // an irreversible confirm is the last place to be approximate.
+                // `countdowns` covers every trashed row, `tasks` only batch roots; an irreversible
+                // confirm must not under-report.
                 const total = Object.keys(countdowns).length || tasks.length;
                 const ok = await confirm(
                   `Permanently delete ${total} task${total === 1 ? "" : "s"}? This cannot be undone.`,
@@ -680,12 +604,8 @@ export function TaskList() {
   );
 
   /**
-   * The grouping control.
-   *
-   * `radiogroup`, not `tablist`: these three don't swap what's on screen the
-   * way Archive/Trash do, they re-carve the same rows. It reflects the mode
-   * actually in force rather than the stored one, so the highlighted segment is
-   * always a true statement about the list underneath it — see `mode`.
+   * `radiogroup`, since these re-carve the same rows. It shows the mode actually in force (see
+   * `mode`).
    */
   const groupSegments = (
     <div
@@ -694,16 +614,8 @@ export function TaskList() {
       className="ml-auto flex shrink-0 items-center gap-px rounded-md border border-border-subtle p-px text-[11px]"
     >
       {GROUP_BY_OPTIONS.map((opt) => {
-        // Every task here is already in this project, so the option would draw
-        // one header over everything. Disabled and *said*, rather than
-        // accepted and quietly ignored — a control that takes a click and
-        // changes nothing is what teaches you to distrust the other two.
-        //
-        // The exception is an AREA holding projects: its list rolls them up, so
-        // there is more than one project in it and the grouping means something
-        // again. Same condition as `mode`'s fallback, deliberately — read from
-        // one place, because the two disagreeing is a live-looking control that
-        // silently renders sections.
+        // Disabled when every task is already in this project, except an AREA holding projects.
+        // Same condition as `mode`'s fallback, read from one place.
         const dead =
           opt.value === "project" && activeProject !== null && nested.length === 0;
         return (
@@ -738,10 +650,7 @@ export function TaskList() {
     hiddenHeader
   ) : (
     <div className="flex items-center gap-2 border-b border-border-subtle px-3 py-1.5">
-      {/* "+ Section" only while sections are what's on screen. Offering it
-          under any other grouping invites you to create something the list
-          won't show you, and the section you made looks like it wasn't
-          created at all. */}
+      {/* "+ Section" only while sections are shown, or the new section seems not to be created. */}
       {mode !== "section" ? null : newSection !== null ? (
         <input
           autoFocus
@@ -788,15 +697,12 @@ export function TaskList() {
     );
   }
 
-  // Grouped rendering: plain scroll (not virtualized), because a grouped view
-  // is a board you read — tens of rows, not thousands — and interleaving
-  // headers into a virtualizer's flat index space is a bug factory. The
-  // ungrouped path below keeps the virtualizer for the long lists that need it.
+  // Grouped views are plain-scrolled, not virtualized: they are tens of rows. The ungrouped path
+  // keeps the virtualizer.
   if (groups.length > 0) {
-    // A derived group is only on screen because it has rows; a section is on
-    // screen either way. The one exception is a drag in flight, when the empty
-    // "everything else" bucket has to appear — hide it and the last task to
-    // leave a project takes the only way back out with it.
+    // Derived groups show only with rows, but during a drag the empty "everything else" bucket
+    // must appear,
+    // or there is no way back out.
     const visible = groups.filter(
       (g) => g.persistent || g.rows.length > 0 || dragId !== null
     );
@@ -825,11 +731,7 @@ export function TaskList() {
                 ? (answer: string) => void complete(task.id, answer)
                 : undefined
             }
-            // EVERY row that's coming along dims, not just the one under the
-            // cursor. It's the only thing on screen that says the drop will move
-            // six tasks rather than one, and a gesture that quietly does more
-            // than it looks like it does is the version of this feature that
-            // costs someone an afternoon of filing.
+            // Every row being dragged dims, the only sign the drop moves them all.
             dragging={moving.includes(task.id)}
             onDragStart={() => {
               endDrag();
@@ -844,11 +746,10 @@ export function TaskList() {
       </div>
       ));
 
-    /** Drop-target wiring, shared by every group so no two can drift into
-     * behaving differently. Rows inside a group don't handle the drop
-     * themselves — it bubbles up to here, which is why a drop anywhere in the
-     * block (header, a row, the empty placeholder) means the same thing: move
-     * what's being dragged into this group. */
+    /**
+     * Shared drop wiring: rows don't handle drops, so anywhere in the block moves the drag into
+     * this group.
+     */
     const dropZone = (group: Group) => ({
       onDragOver: (e: DragEvent<HTMLDivElement>) => {
         if (dragSectionId) {
@@ -884,11 +785,10 @@ export function TaskList() {
       },
     });
 
-    /** Only light up a group you'd actually be moving something INTO — a
-     * highlight on a group that already holds every row you're carrying
-     * promises a change that won't happen. `some`, not the dragged row alone:
-     * a set can straddle two groups, and dropping it is still a move for the
-     * rows that aren't here yet. */
+    /**
+     * Light up only a group that would receive something: `some`, since a set can straddle two
+     * groups.
+     */
     const movingTasks = moving
       .map((id) => tasks.find((t) => t.id === id))
       .filter((t): t is Task => t !== undefined);
@@ -972,11 +872,7 @@ export function TaskList() {
                   </span>
                   {group.controls}
                 </div>
-                {/* A collapsed group is still a drop target, but with its rows
-                    hidden it shrinks to the header alone, which is a hard thing
-                    to hit mid-drag. Give it a landing strip — but only while
-                    something is actually being dragged, so a collapsed group is
-                    still collapsed the rest of the time. */}
+                {/* A collapsed group gets a landing strip, but only during a drag. */}
                 {(group.rows.length === 0 || (isCollapsed && dragId !== null)) && (
                   <p className="px-3 py-2 text-[11px] text-content-faint">
                     {group.rows.length === 0 && dragId === null
@@ -1022,11 +918,8 @@ export function TaskList() {
                   blocked={blockedIds.includes(task.id)}
                   tags={tagsByTask[task.id]}
                   tripwire={tripwireByTask[task.id]}
-                  // Single-row on purpose, unlike the grouped path above. A
-                  // drag here is a REORDER, and a reorder of a set that isn't
-                  // contiguous has no honest answer to "where do the other five
-                  // land" — so it moves the row you grabbed, and dims only that
-                  // row to say so.
+                  // A drag here is a REORDER, and a non-contiguous set has no honest landing, so
+                  // it moves only the grabbed row.
                   dragging={dragId === task.id}
                   dropTarget={dropId === task.id}
                   reorderable={reorderable}
@@ -1086,16 +979,15 @@ interface TaskRowProps {
   /** Put a closed task back on the board. Distinct from `onComplete`, which is
    * one-way — see the note on the leading box. */
   onReopen?: () => void;
-  /** Drop the `#project` chip because a header directly above already says it.
-   * Set only when the list is grouped BY project — the chip is load-bearing
-   * everywhere else, since Today and Inbox otherwise give a row no way to say
-   * where it belongs. */
+  /**
+   * Drop the `#project` chip when grouped by project; elsewhere it is the only way to see where a
+   * task belongs.
+   */
   hideProject?: boolean;
-  /** This task's tag names.
-   *
-   * Passed in rather than read off `task`, because tags aren't a column on it —
-   * they're many-to-many, and `taskStore.tagsByTask` fetches the whole board's
-   * in one query. Exactly how `blocked` arrives, and for the same reason. */
+  /**
+   * Tag names, passed in because tags are many-to-many (`taskStore.tagsByTask` fetches them in one
+   * query).
+   */
   tags?: string[];
   /** This task's tripwire attempt row, if it has a tripwire. Same delivery as
    * `tags`: a separate table, fetched for the whole board at once. */
@@ -1146,10 +1038,8 @@ export function TaskRow({
   const restorable = Boolean(onRestore);
 
   return (
-    // The right-click menu wraps the row rather than the row calling out to
-    // one: Radix needs the trigger to be an ancestor of what you click.
-    // `contents` keeps it out of the layout entirely — a real box here would
-    // sit between the list's container and the row and break the gap.
+    // Radix needs the trigger to be an ancestor; `contents` keeps it out of layout so the gap
+    // holds.
     <TaskContextMenu
       task={task}
       triggerClassName="contents"
@@ -1171,10 +1061,8 @@ export function TaskRow({
             ? undefined
             : "Rows can be dragged only in the default sort, with nothing filtered to what's urgent."
         }
-        // The ROW is the selection control now — ⌘-click to add one, ⇧-click for
-        // a range, plain click for just this one. The modifiers have to be read
-        // here rather than in the store, since this is the only place that sees
-        // the event.
+        // The row is the selection control; read ⌘/⇧ modifiers here, the only place that sees the
+        // event.
         onClick={(e) =>
           onSelect({
             meta: e.metaKey || e.ctrlKey,
@@ -1184,11 +1072,8 @@ export function TaskRow({
           })
         }
         onDragStart={(e) => {
-          // WebKit refuses to start a drag session that carries no data — with no
-          // `setData` the row lifts, then every dragover/drop that follows is
-          // silently dead. The payload itself is unused (React state carries the
-          // id); its mere presence is what makes the drag real. `move`, not the
-          // default `all`, so the cursor promises the right thing.
+          // WebKit needs `setData` or the drag is silently dead; the payload is unused. `move`
+          // gives the right cursor.
           e.dataTransfer.setData("text/plain", task.id);
           e.dataTransfer.effectAllowed = "move";
           onDragStart?.();
@@ -1202,16 +1087,9 @@ export function TaskRow({
           e.preventDefault();
           onDrop?.();
         }}
-        // `select-none` is not cosmetic: ⇧-click is BOTH this row's range gesture
-        // and WebKit's "extend the document selection to here", so picking six
-        // rows also painted ::selection across every title, tag and chip between
-        // the two — a second, brighter highlight fighting the real one, and the
-        // row backgrounds became unreadable underneath it. Nothing here is text
-        // worth copying; the title is an editable field in the detail pane.
-        // The tilt and the specular sweep are written STRAIGHT TO THE NODE as CSS
-        // variables rather than held in state. A pointer-rate `setState` re-renders
-        // the row ~60 times a second to move a decoration, and this row is the one
-        // component in the app that can be on screen fifty times at once.
+        // `select-none` stops ⇧-click painting ::selection across the rows.
+        // Tilt and sweep are written straight to the node as CSS variables; `setState` would
+        // re-render at pointer rate.
         onMouseMove={(e) => {
           const el = e.currentTarget;
           const r = el.getBoundingClientRect();
@@ -1228,16 +1106,9 @@ export function TaskRow({
           el.style.setProperty("--card-sheen-y", `${my}%`);
         }}
         onMouseLeave={(e) => e.currentTarget.style.removeProperty("--card-tilt")}
-        // ONE attribute for the row's state, because `.cx-task-card`'s rules key
-        // off it and a row is only ever in one of these. Checked outranks
-        // selected, matching the old tint order: a ⌘/⇧-picked row reads a step
-        // stronger than the merely focused one, or "one row is selected" and "one
-        // row of this set is the one you're reading" look identical and the bulk
-        // bar is the only thing left saying which you're in.
-        //
-        // Selection only. A running task is NOT a card state — the status pill
-        // already says "In progress" in accent, and marking the row as well says
-        // one thing twice, louder.
+        // One attribute for row state, since `.cx-task-card` keys off it; checked outranks
+        // selected.
+        // A running task is deliberately not a card state.
         data-card-state={checked ? "checked" : selected ? "selected" : undefined}
         className={cn(
           "group relative flex cursor-default select-none items-start gap-2.5 py-2.5 pl-4 pr-3",
@@ -1247,12 +1118,9 @@ export function TaskRow({
           dropTarget && "cx-drop-above"
         )}
       >
-        {/* Priority as a left edge bar: the whole column reads as one scale in a
-            single glance, which a tag in the facts line cannot do. Redundant with
-            that tag on purpose — the bar is the scannable form, the tag the one
-            that survives being colour-blind or read aloud. None at P3, so an
-            untriaged list carries no marks. Inset, because flush with the edge
-            the card's own corners cut it. */}
+        {/* Priority as a left bar, redundant with the tag on purpose for colour-blind users. None
+            at P3; inset so
+            corners don't cut it. */}
         {!closed && (
           <span
             aria-hidden
@@ -1299,10 +1167,8 @@ export function TaskRow({
             </div>
           )}
 
-          {/* Waiting on WHAT, and since when. The tripwire's last note is the
-              runner's own words ("0/50 outside users — 4 signups, 0 paying"),
-              which beats any badge; the others say the one fact the reason
-              group can't: the date, the blocker, the written reason. */}
+          {/* Waiting on what, since when: the tripwire's last note, else the date, blocker or
+              written reason. */}
           {waitingSince && (
             <div
               className="cx-row-evidence truncate text-[11px] text-content-faint"
@@ -1370,11 +1236,8 @@ export function TaskRow({
                   </Fragment>
                 ))}
             </span>
-            {/* A HOLD, never a status (v27): dependency-blocking is DERIVED from
-                `task_deps`, and a written reason is `blocked_reason`. Both draw
-                the one badge, because on screen they are one fact — "this can't
-                move yet" — and the hover says which. The reason is what stops
-                "blocked" from being a dead end, so it is one hover away. */}
+            {/* A HOLD, never a status (v27): `task_deps` blocking or `blocked_reason` draws one
+                badge, and hover says which. */}
             {(blocked || task.blocked_reason) && (
               <span
                 className="flex shrink-0 items-center gap-0.5 rounded bg-error/15 px-1 py-px font-medium text-error"
@@ -1384,12 +1247,9 @@ export function TaskRow({
                 blocked
               </span>
             )}
-            {/* Deferral is DERIVED from the clock, exactly like the blocked
-                badge above — a date, never a status. Without this a deferred
-                task in a project list or the Archive-adjacent views is
-                indistinguishable from an actionable one, which is how planned
-                work gets started early. Only a still-pending defer prints; a
-                spent one means nothing. */}
+            {/* Deferral is DERIVED from the date, never a status; without the badge deferred work
+                gets started early.
+                Only a pending defer prints. */}
             {deferred && (
               <span
                 className="flex shrink-0 items-center gap-0.5 rounded bg-warning/15 px-1 py-px font-medium text-warning"
@@ -1399,13 +1259,9 @@ export function TaskRow({
                 {formatDue(task.defer_until)}
               </span>
             )}
-            {/* A tripwire hides the task exactly as a deferral does, so it gets
-                the deferral's badge treatment — derived from the row, only
-                while ARMED. Tripped and errored tasks are back on the board and
-                print nothing here; the detail pane says what happened. Red
-                when a cadenced check has gone three intervals without an
-                attempt: that is the runner-not-running tell, and a badge that
-                looked calm through it would be lying. */}
+            {/* An ARMED tripwire gets the deferral's badge; tripped and errored ones print nothing
+                here.
+                Red after three intervals without an attempt, meaning the runner isn't running. */}
             {/* A MONITOR is badged in every state, done included: it is the one
                 thing that tells a standing check from a gate at a glance. The
                 badge says what it wants, not just what it is. */}
@@ -1447,10 +1303,7 @@ export function TaskRow({
               </span>
             )}
 
-            {/* The countdown is the whole point of a Trash with a clock on it —
-                without it you can't tell what's about to go. It goes urgent in
-                the last week so a task on its way out is visibly different from
-                one deleted this morning. */}
+            {/* Countdown to Trash removal, urgent in the last week. */}
             {daysLeft !== undefined && (
               <span
                 className={cn(
@@ -1470,19 +1323,10 @@ export function TaskRow({
           )}
         </div>
 
-        {/* Trailing cluster — the Trash and Archive verbs, and nothing else.
-            The completion check that used to live here is gone: it was the
-            trailing half of a swap that put selection on the leading circle, and
-            with the leading control a square checkbox again there is no reason
-            for the app's most-used verb to sit behind a hover on the far edge of
-            the row. Two controls for one action would also mean a hover target
-            that closes a task sitting a few pixels from the one that deletes it.
-
-            Restore and permanent-delete stay hover-gated (and shown on the
-            selected row, so they're reachable without a mouse) — they only exist
-            in views you have to navigate to on purpose.
-            `pointer-events-none` while hidden matters: an opacity-0 button is
-            still clickable. */}
+        {/* Trailing cluster: only the Trash and Archive verbs; completion stays on the leading
+            checkbox.
+            Restore and permanent delete are hover-gated and shown on the selected row.
+            `pointer-events-none` while hidden, since an opacity-0 button is still clickable. */}
         {restorable && (
           <div
             className={cn(
@@ -1527,17 +1371,9 @@ export function TaskRow({
 }
 
 /**
- * Milestone affordances on a section header.
- *
- * **A section with a target date IS a milestone** — there is no separate
- * milestone object to create, so the whole control surface is "give this phase a
- * date" and "mark it met". The date field only appears once the section has a
- * date or you press the flag, which keeps an ordinary grouping visually
- * identical to what it was before milestones existed.
- *
- * "Met" is a manual toggle rather than something derived from the task counts:
- * deriving it would silently un-complete a milestone the moment a follow-up task
- * is filed into the phase.
+ * A section with a target date IS a milestone. "Met" is manual, or filing a follow-up task would
+ * silently
+ * un-complete it.
  */
 function MilestoneControls({ section }: { section: Section }) {
   const setSectionTargetDate = useTaskStore((s) => s.setSectionTargetDate);
@@ -1593,14 +1429,8 @@ function MilestoneControls({ section }: { section: Section }) {
 }
 
 /**
- * The Decide strip's answer line. One input, Enter to close: the call becomes
- * the task's handoff (`complete_task` with `result`, invariant 18), so the
- * next session reads what was decided rather than only that it was.
- *
- * Every pointer and key event stops here. The row above it selects on click
- * and drags on mousedown, and the list's shortcuts read keys — a line you
- * type into must not open the detail pane, start a drag, or fire a shortcut
- * mid-word (gotcha #16).
+ * Decide answer line: Enter completes the task with the text as `result` (invariant 18).
+ * Stop every pointer and key event, or typing selects, drags or fires shortcuts (gotcha #16).
  */
 function DecideLine({
   title,

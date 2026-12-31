@@ -2,19 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    // `--notify` posts one banner and exits, without ever starting Tauri.
-    //
-    // It has to live on THIS binary rather than on `cxtasks-runner`, and that
-    // is the whole point of it: macOS grants notification permission to an APP,
-    // and an app is its bundle's main executable. A helper sitting beside it in
-    // `Contents/MacOS` resolves the same bundle identifier and is still refused
-    // — `authorizationStatus` reads `notDetermined` for it no matter what
-    // activation policy it adopts. So processes that cannot post for themselves
-    // (the runner, and every `tauri dev` build, which has no bundle at all) run
-    // this instead. See `notify_macos::show_notification`.
-    //
-    // Before `run()` on purpose: this must not open the database, bind the live
-    // bridge, or put a second window on screen while the real app is open.
+    // `--notify` posts one banner and exits without starting Tauri. It must be on THIS binary:
+    // macOS grants
+    // notification permission only to the bundle's main executable.
+    // Keep it before `run()`: it must not open the database, bind the live bridge or show a second
+    // window.
     #[cfg(target_os = "macos")]
     {
         let args: Vec<String> = std::env::args().skip(1).collect();

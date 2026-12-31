@@ -1,10 +1,7 @@
 /**
- * Colour arithmetic for the glass: what a translucent layer composites to, and
- * whether text on it can be read.
- *
- * One implementation, shared by the vault palette (`vaultLook.ts`) and the
- * legibility tests, so the maths that picks the colours is the maths that
- * checks them.
+ * Colour arithmetic for the glass, shared by `vaultLook.ts` and the legibility tests, so the same
+ * maths
+ * picks and checks colours.
  */
 
 export type RGB = readonly [number, number, number];

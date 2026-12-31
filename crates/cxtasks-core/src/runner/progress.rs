@@ -1,8 +1,5 @@
-//! Non-blocking persistence and notification for live run activity.
-//!
-//! The child stdout thread only parses and sends [`ProgressBatch`] values. This
-//! dedicated writer owns SQLite and bridge I/O so a busy DB or stale socket can
-//! never stop stdout from draining and deadlock the agent process.
+//! Persists and announces live run activity on its own thread, so a busy DB or stale socket can
+//! never stop stdout draining and deadlock the agent.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,12 +30,8 @@ pub struct ProgressReporter {
 }
 
 impl ProgressReporter {
-    /// Start the writer, or refuse the run.
-    ///
-    /// Returns `Result` because the connection now carries liveness as well as
-    /// the trace — see the note in `writer_loop`. A run whose writer cannot
-    /// reach the DB would stop heartbeating and be reclaimed while it worked,
-    /// so failing here is strictly better than starting.
+    /// Start the writer, or refuse the run: its connection carries the heartbeat, so a run without
+    /// it would be reclaimed while working.
     pub fn start(run_id: &str, task_id: &str, repo: PathBuf) -> Result<Self, AppError> {
         let conn = crate::runner::open_db()?;
         let (sender, receiver) = mpsc::channel();
@@ -78,12 +71,8 @@ impl Drop for ProgressReporter {
 /// to a busy machine before anything concludes the run is dead.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Write a heartbeat if one is due.
-///
-/// Failures are logged and swallowed on purpose. A transient `SQLITE_BUSY`
-/// while another process records an outcome is not a reason to tear down a
-/// working run, and the next beat is 30s away — well inside the staleness
-/// window.
+/// Write a heartbeat if due. Failures are only logged: a transient `SQLITE_BUSY` shouldn't tear
+/// down a working run.
 fn beat(conn: Option<&Connection>, run_id: &str, last_beat: &mut Instant) {
     if last_beat.elapsed() < HEARTBEAT_INTERVAL {
         return;
@@ -103,14 +92,8 @@ fn writer_loop(
     task_id: &str,
     repo: &Path,
 ) {
-    // Owned, not optional. This connection used to be best-effort — a failure
-    // to open it downgraded the run to "no live trace" and carried on. Now that
-    // it also carries the HEARTBEAT, that degradation is a run reclaimed out
-    // from under itself: no beats means the sweep decides the process is gone
-    // and marks a working run `abandoned`. So the open moved to the caller and
-    // became fatal (`ProgressReporter::start` returns a Result). Nothing is
-    // lost by refusing — a run that cannot reach the DB cannot record its
-    // outcome either.
+    // Required, not best-effort: it carries the HEARTBEAT, and without beats the sweep marks a
+    // working run `abandoned`. `ProgressReporter::start` fails instead.
     let conn = Some(conn);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -131,10 +114,7 @@ fn writer_loop(
         } else {
             Duration::from_secs(60)
         };
-        // Never sleep past the next beat. A run that is thinking rather than
-        // calling tools produces no batches for minutes at a time, and the old
-        // 60s idle wait would have been fine for notifications and fatal for
-        // liveness.
+        // Never sleep past the next beat: a thinking run produces no batches for minutes.
         let wait = notify_wait.min(HEARTBEAT_INTERVAL.saturating_sub(last_beat.elapsed()));
         match receiver.recv_timeout(wait) {
             Ok(batch) => {

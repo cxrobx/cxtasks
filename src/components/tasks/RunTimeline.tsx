@@ -80,20 +80,8 @@ function foldEvents(events: RunEvent[], runFinished: boolean): DisplayEvent[] {
 }
 
 /**
- * Merge ADJACENT rows that say the same thing into one, counted.
- *
- * A real run produces ninety-odd tool calls whose labels repeat — six `Bash
- * python3` in a row is six lines that scroll the interesting one off the top,
- * and reading them tells you nothing the first told you. Collapsed, the same
- * run is a dozen rows you can actually scan.
- *
- * **Adjacent only, never global.** Grouping every `Bash cargo test` in the run
- * into one row would reorder the timeline and hide that the agent came back to
- * something — the sequence IS the information here. Two separate bursts stay
- * two rows.
- *
- * A failure never collapses into its neighbours: it is the row you opened this
- * for, and burying it inside "×7" is how you miss it.
+ * Merge ADJACENT repeated rows with a count, never global: the sequence is the information.
+ * A failure never collapses into its neighbours.
  */
 function collapseRuns(events: DisplayEvent[]): DisplayEvent[] {
   const out: DisplayEvent[] = [];
@@ -164,11 +152,8 @@ export function RunTimeline({ run }: { run: TaskRun }) {
       box.scrollHeight - box.scrollTop - box.clientHeight <= TAIL_SLACK_PX;
   }, []);
 
-  // A capped list would otherwise show the START of a live run and hide every
-  // new call below the fold — the opposite of what you open it for. Follow the
-  // tail, but only while the reader hasn't scrolled back to read something:
-  // yanking them to the bottom mid-read is worse than the growth this replaces.
-  // Layout effect, not passive: a paint at the old offset is a visible jump.
+  // Follow the tail of a live run unless the reader scrolled back. Layout effect, so the old
+  // offset never paints.
   useLayoutEffect(() => {
     const box = scroller.current;
     if (!box || !live || !pinnedToTail.current) return;
@@ -201,11 +186,8 @@ export function RunTimeline({ run }: { run: TaskRun }) {
       </button>
 
       {open && (
-        // The scroller wraps the rail rather than BEING it: `overflow-y-auto`
-        // computes `overflow-x` from visible to auto, which would clip the
-        // phase dots — they hang outside the padding box at -17px to sit on
-        // the rail. `overscroll-contain` stops hitting the end of a long
-        // timeline from scrolling the whole detail pane instead.
+        // The scroller wraps the rail: `overflow-y-auto` would clip the phase dots at -17px.
+        // `overscroll-contain` keeps the end of the timeline from scrolling the pane.
         <div
           ref={scroller}
           onScroll={trackTail}

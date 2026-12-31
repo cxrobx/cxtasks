@@ -1,10 +1,5 @@
-//! Attachment handling: preparing an image, copying it under the data dir,
-//! and the four operations the UI and the MCP both need.
-//!
-//! Lives here rather than beside the Tauri commands because none of it needs
-//! a UI framework — it is `std::fs` under `paths::attachments_dir()`. The
-//! commands are now thin wrappers, and `api::dispatch` calls the same
-//! functions, so there is one implementation rather than two.
+//! Attachment handling (image prep, copy under data dir), UI-framework-free so Tauri commands,
+//! `api::dispatch` and the MCP share one implementation.
 
 use rusqlite::Connection;
 
@@ -14,14 +9,8 @@ use crate::paths;
 use serde::Serialize;
 use std::path::PathBuf;
 
-/// The import cap, and — because it is `pub` — the upload cap the server
-/// enforces too.
-///
-/// ONE number for both ends on purpose. A file larger than this could never
-/// have been imported, so a server that accepted a larger body would be
-/// accepting bytes no row could ever have described; and a server that capped
-/// LOWER would refuse an attachment the app had already stored, which presents
-/// as one image that silently never syncs.
+/// Import cap and server upload cap, ONE number: a lower server cap would silently never sync a
+/// stored image, and a higher one would accept unimportable bytes.
 pub const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Is this a name that may be joined onto the attachments directory?
@@ -45,25 +34,14 @@ pub fn is_safe_stored_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
 }
 
-/// Where a managed file lives — validated, then joined.
-///
-/// Every join of a `stored_name` onto [`paths::attachments_dir`] goes through
-/// here, so the check cannot be skipped by a caller who did not know it
-/// existed. A name that fails is a `Validation` error naming the name, because
-/// the only way to reach it is a peer sending something this app did not mint.
+/// Every join of `stored_name` onto [`paths::attachments_dir`] goes through here; a bad name (only
+/// from a peer) is a `Validation` error.
 pub fn managed_path(stored_name: &str) -> Result<PathBuf, AppError> {
     managed_path_in(&paths::attachments_dir(), stored_name)
 }
 
-/// [`managed_path`], against a store the caller names.
-///
-/// The directory is a parameter for the reason `paths::root_from` takes the
-/// environment value instead of reading it: `app_data_dir()` is memoized in a
-/// process-wide `OnceLock`, so a test that moved the root would race every
-/// other test in the binary — intermittently, which is the worst kind. Passing
-/// the store makes every byte-moving function testable against a temp
-/// directory with no mutation at all, and it is honest besides: a module whose
-/// job is copying bytes between two stores should say which store it means.
+/// [`managed_path`] with a caller-named store, so tests use temp dirs: `app_data_dir()` is memoized
+/// in a `OnceLock` and moving the root would race.
 pub fn managed_path_in(dir: &std::path::Path, stored_name: &str) -> Result<PathBuf, AppError> {
     if !is_safe_stored_name(stored_name) {
         return Err(AppError::Validation(format!(
@@ -200,13 +178,7 @@ struct Stored {
     sha256: String,
 }
 
-/// Copy each prepared image under the data dir and hash **what was written**.
-///
-/// The digest is taken from the DESTINATION rather than the source, and that is
-/// not fussiness: the source is a file in Downloads that another process may be
-/// rewriting, so hashing it and then copying it can record a digest for bytes
-/// that are not the ones stored. Hashing the copy makes the recorded address
-/// describe the file this row will forever point at.
+/// Copy and hash what was WRITTEN, not the source, which another process may be rewriting.
 fn copy_prepared(images: &[PreparedImage]) -> Result<Vec<Stored>, AppError> {
     let dir = paths::attachments_dir();
     std::fs::create_dir_all(&dir)?;
@@ -238,13 +210,8 @@ fn remove_files(paths: &[PathBuf]) {
     }
 }
 
-/// Delete the managed copies behind these rows.
-///
-/// Names are vetted first even though every one of them was minted here: this
-/// is a DELETE primitive taking a string that now arrives over the network (a
-/// peer's post-image lands in `task_attachments` before anything here reads
-/// it), and a traversal in a delete is the one that cannot be undone. A name
-/// that fails is logged and skipped rather than joined.
+/// This is a DELETE on names that now arrive over the network, so vet them; a failing name is
+/// logged and skipped, since traversal here can't be undone.
 pub fn remove_managed_records(records: &[AttachmentRecord]) {
     let paths = records
         .iter()
@@ -259,11 +226,8 @@ pub fn remove_managed_records(records: &[AttachmentRecord]) {
     remove_files(&paths);
 }
 
-/// How long an untracked file is left alone on a node that syncs.
-///
-/// Long enough that no reconcile in flight can be outlived by it, short enough
-/// that genuine garbage does not accumulate for a week. It is a *grace*, not a
-/// retention: on a standalone host the wait is zero.
+/// Grace before pruning untracked files on a syncing node, longer than any in-flight reconcile;
+/// zero on a standalone host.
 const PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Heal files left by a crashed import or a cascade performed by another
@@ -433,13 +397,8 @@ pub fn read_bytes_in(dir: &std::path::Path, stored_name: &str) -> Result<Vec<u8>
     Ok(std::fs::read(managed_path_in(dir, stored_name)?)?)
 }
 
-/// Do we hold correct bytes for this row?
-///
-/// **Correct**, not merely present. A file whose digest disagrees with its row
-/// is not that attachment — it is a truncated download from a build that
-/// predates [`store_bytes`], or a file somebody dropped in by hand — and
-/// treating it as present is how a broken thumbnail becomes permanent. A row
-/// with no digest (pre-v22) can only be judged on presence.
+/// True only if the digest matches, not just present (truncated or hand-dropped files would stay
+/// broken); rows with no digest (pre-v22) judged on presence.
 pub fn have_bytes_for(dir: &std::path::Path, record: &AttachmentRecord) -> bool {
     let Ok(path) = managed_path_in(dir, &record.stored_name) else {
         return false;
@@ -582,11 +541,7 @@ mod tests {
         dir
     }
 
-    /// Backdate a file so a grace period can be tested without waiting an hour.
-    ///
-    /// The alternative is a `sleep`, which would make the suite take longer
-    /// than the grace it is proving — the same reason the sweep tests move the
-    /// watermark instead of waiting for the clock.
+    /// Backdate a file to test the grace period without waiting.
     fn backdate(path: &Path, by: Duration) {
         let when = SystemTime::now() - by;
         let file = std::fs::File::options().write(true).open(path).unwrap();
@@ -612,11 +567,8 @@ mod tests {
 
     // the name is the boundary
 
-    /// Nothing that is not a plain filename may be joined onto the store.
-    ///
-    /// The list is the interesting part: each entry is a different way to write
-    /// the same attack, which is why the check is an allowlist. A `contains("..")`
-    /// test passes four of these.
+    /// Only plain filenames may be joined onto the store; each entry writes the attack differently,
+    /// hence an allowlist (`contains("..")` passes four).
     #[test]
     fn a_name_that_is_not_a_plain_filename_never_becomes_a_path() {
         for bad in [
@@ -643,10 +595,7 @@ mod tests {
 
     // writing bytes
 
-    /// **Verification happens before anything lands.** A body that is not what
-    /// the row describes must leave no file at all — not a bad one, and not a
-    /// leftover partial either, because prune would keep the first and the
-    /// second is litter.
+    /// Verify before anything lands: a wrong body leaves no file, not even a partial.
     #[test]
     fn bytes_that_fail_verification_leave_nothing_behind() {
         let dir = temp_store();
@@ -719,11 +668,8 @@ mod tests {
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
     }
 
-    /// **The host-local rule.** On a synced host an untracked file may be
-    /// bytes whose row this node has not pulled yet — a row created here
-    /// between another process's push and its pull is deleted by that pull and
-    /// re-created by the next sweep, and under the old rule its image was
-    /// destroyed in between. So freshness buys it a stay.
+    /// On a synced host a fresh untracked file may be bytes whose row isn't pulled yet, so it gets
+    /// a grace period.
     #[test]
     fn a_synced_host_leaves_a_fresh_orphan_alone() {
         let dir = temp_store();
@@ -754,11 +700,8 @@ mod tests {
         assert!(!dir.join(name).exists());
     }
 
-    /// **A download in flight is structurally invisible.** It lives in a
-    /// subdirectory, and the walk skips anything that is not a file — so a
-    /// second process starting up cannot delete a partial out from under the
-    /// process writing it. Not a grace-period question: this must hold on a
-    /// standalone host too, where the grace is zero.
+    /// A download in flight lives in a subdirectory the walk skips, so another process can't delete
+    /// it, even on a standalone host with zero grace.
     #[test]
     fn a_download_in_flight_is_not_collected_even_on_a_standalone_host() {
         let dir = temp_store();

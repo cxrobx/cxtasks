@@ -1,8 +1,4 @@
-//! Tauri wrappers over `cxtasks_core::attachments`.
-//!
-//! The substance moved to core — none of it needed a UI framework, and both
-//! this layer and `api::dispatch` have to run it. What is left is the IPC
-//! boundary: take the lock, call the one implementation.
+//! Tauri wrappers over `cxtasks_core::attachments`: take the lock, call the one implementation.
 
 use cxtasks_core::attachments::{self, Attachment, CommentWithAttachments};
 use tauri::State;
@@ -84,10 +80,8 @@ pub async fn try_read_clipboard_image(app: tauri::AppHandle) -> Result<Option<Ve
 
 async fn clipboard_image(app: tauri::AppHandle, quiet: bool) -> Result<Option<Vec<u8>>, AppError> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
-    // NSPasteboard is main-thread only. A ⌘V has WebKit reading it on the main
-    // thread at the same moment, and a background read crashed the app with
-    // SIGSEGV in -[NSPasteboard _updateTypeCacheIfNeeded] (mutated while
-    // enumerated). So READ on the main thread; only the PNG encode runs off it.
+    // NSPasteboard is main-thread only: a background read raced WebKit's ⌘V and crashed with
+    // SIGSEGV. READ on main; only PNG encode runs off it.
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = app.clone();
     app.run_on_main_thread(move || {

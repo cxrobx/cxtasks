@@ -1,18 +1,8 @@
-//! Posting a banner from a process that is NOT the app.
-//!
-//! Gotcha #34: only the bundle's main executable may talk to
-//! `UNUserNotificationCenter`. A helper — `cxtasks-runner`, `cxtasks-mcp` — that
-//! tries is terminated outright. So helpers have always delegated by spawning
-//! `cxtasks --notify` instead.
-//!
-//! That delegation is the reason this module can exist here at all: it is
-//! `std::process::Command` and nothing else. No AppKit, no Objective-C, no
-//! framework of any kind. Which means the helper binaries can post banners
-//! while still living in the platform-neutral crate — and that is what lets
-//! them build for the container.
-//!
-//! The app itself does NOT use this. It has an `NSApplication` and posts
-//! directly; see `cxtasks_lib::notify_macos`.
+//! Banners from a non-app process. Only the bundle's main executable may use
+//! `UNUserNotificationCenter` or it is terminated (gotcha #34), so helpers spawn `cxtasks
+//! --notify`.
+//! Just `std::process::Command`, so helpers still build for the container. The app posts directly
+//! (`cxtasks_lib::notify_macos`).
 
 use crate::notify::Notifier;
 
@@ -26,13 +16,8 @@ pub fn delegate_to_installed_bundle(task_id: &str, title: &str, body: &str) -> b
         return false;
     };
     match std::process::Command::new(&helper)
-        // Silenced because the interesting failure is LOUD: a bundle macOS
-        // cannot resolve makes `+currentNotificationCenter` raise, and an
-        // uncaught ObjC exception aborts the process with a full backtrace on
-        // stderr (gotcha #4). Running that call in a throwaway child is what
-        // makes it survivable at all — but the caller doesn't need the dump in
-        // its console every 30 seconds, only the exit status, which says the
-        // same thing.
+        // An unresolvable bundle makes `+currentNotificationCenter` raise and abort (gotcha #4),
+        // so it runs in a throwaway child; only the exit status is needed, not the dump.
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .arg("--notify")
@@ -91,11 +76,8 @@ pub fn post(task_id: &str, title: &str, body: &str) {
     log::debug!("no installed bundle to notify through; dropping banner for {task_id}");
 }
 
-/// Install this in a helper binary — `cxtasks-runner`, `cxtasks-mcp`.
-///
-/// On Linux it degrades to silence on its own: there is no installed
-/// CXTasks.app to delegate to and no osascript to fall back on, which is the
-/// honest answer, since nobody is standing at the container.
+/// Install in a helper binary (`cxtasks-runner`, `cxtasks-mcp`). Silent on Linux, where nobody is
+/// there to notify.
 pub struct HelperNotifier;
 
 impl Notifier for HelperNotifier {

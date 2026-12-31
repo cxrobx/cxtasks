@@ -25,25 +25,16 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
 
-    // `file_task`/`queue_background` route through
-    // `dispatch::queue_for_background`, which used to ask launchd directly and
-    // now asks the platform hook. Without this line the MCP route would keep
-    // queueing correctly and stop warning that nothing is draining — gotcha
-    // #18 says that warning is needed on BOTH routes, and losing it on the one
-    // Chris uses from a terminal is the worse half to lose.
-    //
-    // No notifier is installed here on purpose: this binary runs inside
-    // somebody else's Claude session and has no business raising banners.
+    // Installs the platform hook so the MCP's queueing still warns that nothing is draining
+    // (gotcha #18). No notifier on purpose: this runs inside another Claude session.
     #[cfg(target_os = "macos")]
     cxtasks_core::platform::set_drain_probe(Box::new(cxtasks_core::launchd::is_installed));
 
     let db_path = cxtasks_core::paths::db_path();
     tracing::info!("CXTasks MCP server starting, DB: {:?}", db_path);
 
-    // Run migrations. The Tauri app also does this at startup, but the MCP
-    // binary is frequently the FIRST thing to touch the DB on a fresh machine
-    // (a `/task` from a terminal before the app has ever been opened), so it
-    // must be able to create the schema itself. Idempotent + version-gated.
+    // The MCP is often the first to touch the db on a fresh machine, so it must run migrations
+    // itself (idempotent, version-gated).
     if let Some(parent) = db_path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             tracing::warn!("Could not create app data dir {:?}: {}", parent, e);

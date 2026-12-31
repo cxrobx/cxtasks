@@ -74,13 +74,8 @@ export function TaskActivity({ task, runs }: { task: Task; runs: TaskRun[] }) {
 }
 
 /**
- * Only the newest entry opens in full; older ones are one line each.
- *
- * The feed is read for where the task stands, and that is the top entry. With
- * every entry open, a task with six agent comments was a few thousand
- * characters to scroll past, and Chris had stopped reading any of them. Two
- * entries never fold: a run that is still going (its Stop button lives in the
- * entry) and the run that offers "Continue in Claude".
+ * Only the newest entry opens in full. Two never fold: a still-running run (its Stop button)
+ * and the run offering "Continue in Claude".
  */
 function entryOpen(e: Entry, index: number, latestWork?: string): boolean {
   if (index === 0) return true;
@@ -131,13 +126,8 @@ type Entry =
   | { kind: "run"; run: TaskRun; at: number; seq: number };
 
 /**
- * Newest first, across both sources. Never mutates either array.
- *
- * The two arrive in OPPOSITE orders — comments chronological (see above),
- * runs newest-first (`db::runs::list_for_task`) — so the tiebreak for equal
- * timestamps is each entry's position in its own source, turned to mean
- * "later" the same way for both. Comments carry millisecond timestamps but can
- * still collide (gotcha #12), and a tie must not reorder them between renders.
+ * Newest first across both, without mutating. Comments arrive chronological and runs newest-first
+ * (`db::runs::list_for_task`), so ties break by source position to stay stable (gotcha #12).
  */
 export function activityEntries(comments: Comment[], runs: TaskRun[]): Entry[] {
   const time = (raw: string) => parseDbTimestamp(raw)?.getTime() ?? 0;

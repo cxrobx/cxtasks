@@ -1,10 +1,7 @@
 /**
- * Icon & Colour: what a row wears, and what the picker saves.
- *
- * The rendering half pins the defaults Chris set by hand on 2026-09-27 — an
- * area with nothing chosen stays ink, a project's target takes an automatic
- * colour — and that a CHOSEN icon survives the chevron that replaces an area's
- * folder, which is exactly the areas (CXVentures, Products) it was chosen for.
+ * Pins the hand-set defaults (area stays ink, project target gets a colour) and that a CHOSEN icon
+ * survives
+ * the chevron replacing an area's folder.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";

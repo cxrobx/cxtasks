@@ -1,20 +1,8 @@
-//! How a project, area or tag is DRAWN in the sidebar: its icon and colour.
-//!
-//! Two columns on each table (schema v29 added `icon`; `color` has been there
-//! since v3/v4 and nothing wrote it until now). Both are whole-row synced, so
-//! whatever lands here reaches the NAS and the phone with no extra code — which
-//! is exactly why every value is validated HERE, on write: a row that every
-//! device renders is not a place to let arbitrary text in.
-//!
-//! * `color` is a hue NAME (`blue`, `sand`, …), never a hex, so one stored
-//!   choice means the right thing in both themes — `src/lib/hues.ts` maps it.
-//! * `icon` is `lucide:<name>` for a built-in glyph, or a PNG as a
-//!   `data:image/png;base64,` URI — an app's own icon from its repo, already
-//!   trimmed and scaled to 64px by the app (a few KB). Anything else is refused:
-//!   no SVG (a document, not an image), no other `data:` type, no URL (a fetch
-//!   from every device that renders the row), and nothing past [`MAX_ICON_BYTES`].
-//!
-//! `None` means "the default": the kind's own glyph, and the automatic colour.
+//! Sidebar icon and colour (`icon` v29, `color`). Both sync whole-row to every device, so validate
+//! HERE on write.
+//! `color` is a hue name, never hex (`src/lib/hues.ts`), so it works in both themes.
+//! `icon` is `lucide:<name>` or a `data:image/png;base64,` URI only: no SVG, other data types,
+//! URLs, or over [`MAX_ICON_BYTES`]. `None` means default.
 
 use crate::error::AppError;
 use base64::Engine;

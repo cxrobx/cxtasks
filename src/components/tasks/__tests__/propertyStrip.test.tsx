@@ -1,8 +1,6 @@
 /**
- * The property strip: only what the task HOLDS gets a chip, the `+` offers the
- * rest, and every editor is a popover — so the two things that can go wrong
- * are a held task that stops looking held, and a typed draft lost when the
- * popover closes over it (gotcha #24).
+ * The strip's two risks: a held task that stops looking held, and a draft lost when a popover
+ * closes (gotcha #24).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";

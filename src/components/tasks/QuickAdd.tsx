@@ -9,10 +9,9 @@ import { useUiStore } from "@/stores/uiStore";
 const CAPTURE_ENRICHMENT_BUDGET_MS = 1000;
 
 /**
- * The capture bar. Inline syntax is deliberately tiny:
- *   `#project`   `!0`–`!3` priority   `@today` `@tomorrow` `@fri` due date
- * Anything richer belongs in the detail pane — full natural-language date
- * parsing was explicitly cut from v1.
+ * The capture bar's inline syntax is deliberately tiny:
+ *   `#project` `!0`–`!3` priority `@today` `@tomorrow` `@fri` due date
+ * Richer input belongs in the detail pane.
  */
 export const QuickAdd = forwardRef<HTMLTextAreaElement>(function QuickAdd(_props, ref) {
   const inputRef = useRef<HTMLTextAreaElement>(null);

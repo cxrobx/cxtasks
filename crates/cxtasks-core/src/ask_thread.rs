@@ -1,25 +1,11 @@
-//! The Ask tab's T3 threads: which T3 turn answers which run, and what that
-//! turn is doing now.
-//!
-//! A request sent from Ask as "T3 thread" is an ordinary foreground session
-//! (`crate::session`, invariant 20): one `task_runs` row that is terminal at
-//! `dispatched` and knows its thread, never its progress. The phone wants the
-//! progress, so the machine that opened the thread keeps a RECORD per run here
-//! and its runner refreshes it every few seconds with `t3 thread show`.
-//!
-//! **Host-local files, never rows.** A record is only true where the T3 server
-//! is, it changes every few seconds, and nothing in it is worth syncing except
-//! the answer, which goes on the run's `result_text`. The phone reads it
-//! through the `ask_thread` verb, which opens one file: no CLI call ever runs
-//! under the server's database lock.
-//!
-//! **Nothing here starts a thread or repeats a message.** Launching is the
-//! session lane's, claimed at most once. This module reads, records the
-//! answer, and settles a thread that finished and was left alone.
-//!
-//! These threads run with T3's own permissions (full access), with no token
-//! ceiling, clock or checkpoint. Read only / Shell / Write in Ask still go to
-//! the background runner, which enforces them.
+//! Ask tab's T3 threads: a "T3 thread" request is one foreground `task_runs` row terminal at
+//! `dispatched` (invariant 20), so the thread's machine keeps per-run progress records refreshed
+//! with `t3 thread show`.
+//! Host-local files, never rows; only the answer syncs (`result_text`). The phone reads them via
+//! `ask_thread`, so no CLI call runs under the database lock.
+//! Nothing here starts a thread or repeats a message.
+//! These threads run with full T3 access, no token ceiling, clock or checkpoint; Read only / Shell
+//! / Write go to the background runner, which enforces them.
 
 use std::path::{Path, PathBuf};
 
@@ -250,13 +236,8 @@ fn ordinal(run: &str) -> Option<u64> {
     run.rsplit_once(":ordinal:")?.1.parse().ok()
 }
 
-/// Read `t3 thread show --json` for the turn `t3_run` started.
-///
-/// The reply is the last thing the agent said from this turn's start up to the
-/// next message a PERSON sent. It is never taken from before the turn: a turn
-/// that has said nothing yet has no reply, rather than the previous answer. T3
-/// can continue a turn by itself in a new run when background work finishes,
-/// and that text still belongs to this answer.
+/// The reply is the last thing the agent said from this turn's start to the next PERSON message,
+/// never from before the turn. Text from T3's own continuation runs still belongs to this answer.
 pub fn read(show: &Value, t3_run: Option<&str>) -> Option<Look> {
     let thread = show.get("thread")?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);

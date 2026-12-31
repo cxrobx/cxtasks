@@ -1,68 +1,12 @@
-//! Which host may run which task.
-//!
-//! One Mac needed none of this: the machine draining the queue was the machine
-//! holding the trees, so "can I run this" collapsed into "is it opted in".
-//! With a second executor it stops collapsing, and the shape of the answer
-//! decides how much a third host costs.
-//!
-//! # Why capability matching and not a locus
-//!
-//! The obvious design is `tasks.bg_locus` — an enum naming the host a task
-//! should run on. It puts routing knowledge on every task row, so adding a Mac
-//! mini means rewriting rows, and a host that goes away leaves tasks pointing
-//! at nothing. Worse, it encodes the answer rather than the question: a task
-//! does not want to run *on the NAS*, it wants a read-only workspace and a
-//! Claude CLI, and the NAS happens to be somewhere that has both.
-//!
-//! So the task states a [`RunRequirement`] (derived, stored nowhere), each host
-//! declares a [`HostCapability`] (a row in `hosts`), and [`satisfies`] is a
-//! pure function between them. Adding a host is a registry row plus a
-//! deployment. Removing one is a row delete — every task it could have run
-//! simply routes elsewhere, with nothing to rewrite.
-//!
-//! # A task may still name a machine
-//!
-//! Everything above stands for a task that doesn't care. `tasks.run_on` is for
-//! the one that does: Chris deciding where the work happens, which capability
-//! can't express. It is optional, and it can't leave work stranded in silence: a
-//! task naming a machine that is off waits and says so, and another host reports
-//! a tripwire nobody has checked. It never moves somewhere he didn't choose.
-//!
-//! # Exactly one host takes unassigned work
-//!
-//! A claim is a transaction in ONE replica's database, and two Macs each hold
-//! their own. Both draining unassigned rows could start the same task inside a
-//! sync interval, on two trees. So [`HostCapability::takes_unassigned`] is true
-//! for one host and every other host claims only what names it, which makes a
-//! double claim impossible rather than unlikely. It is what the tree-holding
-//! machine's priority was standing in for while there was only one.
-//!
-//! # Declared versus observed
-//!
-//! A capability has two halves and the split is load-bearing. **Declared** is
-//! policy — what Chris decided this host may do. **Observed** is what the host
-//! reported about itself last time it woke up. Effective capability is the
-//! *intersection*, which is also the preflight split (`admit` at queue time,
-//! `ready` at execute time) landed in data rather than in control flow.
-//!
-//! `max_tier` is a **policy ceiling, not a probe**. The NAS is `ReadOnly`
-//! because that is the decision, not because any code knows what a NAS is. A
-//! Mac mini set to `Write` needs no code change — which is the property that
-//! `if host == nas { tier = ReadOnly }` would have destroyed.
-//!
-//! # Fail closed, twice
-//!
-//! 1. **`tasks.bg_remote_allowed`** — the remote analogue of `bg_allowed`, in
-//!    a column no pre-v23 binary reads, defaulting to 0. Nothing that exists
-//!    today becomes remotely claimable by the act of deploying a remote host.
-//! 2. **[`queue_sql`]** — a host's own capability generates the SQL it drains
-//!    with, exactly as [`BackgroundExecutor::enabled_sql`] is generated from
-//!    `ALL`. A read-only host's query carries `bg_writes_allowed = 0 AND
-//!    bg_shell_allowed = 0`, so it cannot claim beyond what it declares
-//!    **including task shapes invented after it shipped**. That is the half
-//!    that keeps working when someone adds a fourth tier and forgets this file.
-//!
-//! [`BackgroundExecutor::enabled_sql`]: crate::executor::BackgroundExecutor::enabled_sql
+//! Which host may run which task. A task states a derived [`RunRequirement`], each host a
+//! [`HostCapability`] (row in `hosts`), and [`satisfies`] matches them; no per-task locus.
+//! `tasks.run_on` optionally names a machine, and such work waits rather than moving.
+//! Exactly one host takes unassigned work ([`HostCapability::takes_unassigned`]): two Macs have
+//! separate databases and could both claim it.
+//! Effective capability is declared (policy, including the `max_tier` ceiling) intersected with
+//! observed.
+//! Fail closed: `bg_remote_allowed` defaults to 0 and no pre-v23 binary reads it; [`queue_sql`] is
+//! generated from the capability, so future task shapes are refused.
 
 use serde::{Deserialize, Serialize};
 
@@ -83,22 +27,10 @@ pub enum WorkspaceKind {
     /// A git mirror of the repo, materialized from a checkpoint commit. The
     /// tree is real and complete as of `snapshot_at`, and stale after it.
     Mirror,
-    /// No repository at all — a scratch directory inside the container's mount
-    /// set.
-    ///
-    /// # Invariant 12 is satisfied differently, not weakened
-    ///
-    /// The rule was "background execution is refused outside a bounded
-    /// workspace", and until now a repo was the only bounded thing there was.
-    /// It now reads: **refused outside a DECLARED workspace.** A repo is one. A
-    /// container mount set the app authored is another. `$HOME` is neither, and
-    /// that is why the MacBook does not declare this kind — an unattended run
-    /// at `$HOME` gets unsupervised `Read`/`Glob`/`Grep` over every client
-    /// repo, `~/.ssh`, and the notes vault, with no mount boundary anywhere.
-    ///
-    /// So a detached run is not "a run without a guard". The filesystem guard
-    /// is the container's mount set, and **what replaces the repo gate is the
-    /// tool surface** — see `tasks.bg_mcp_servers`.
+    /// No repo: a scratch directory inside the container's mount set. Invariant 12 is refused
+    /// outside a DECLARED workspace; `$HOME` is never one, so the MacBook doesn't declare this.
+    /// The mount set is the filesystem guard, and the tool surface (`tasks.bg_mcp_servers`)
+    /// replaces the repo gate.
     Detached,
 }
 
@@ -126,14 +58,8 @@ impl WorkspaceKind {
         }
     }
 
-    /// Freshness order, low is better. `Live` beats `Mirror` **always** —
-    /// freshness dominates every other consideration, because a mirror answers
-    /// a question about the tree as it was and the user is asking about the
-    /// tree as it is.
-    ///
-    /// `Detached` sorts last and never competes: it fits only tasks with no
-    /// repo, which the other two refuse outright, so the order between them is
-    /// decided by [`workspace_fits`] long before this matters.
+    /// Freshness order, low is better. `Live` beats `Mirror` **always**. `Detached` never competes:
+    /// it fits only repo-less tasks (see [`workspace_fits`]).
     pub fn freshness_rank(self) -> i64 {
         match self {
             Self::Live => 0,
@@ -149,11 +75,7 @@ impl std::fmt::Display for WorkspaceKind {
     }
 }
 
-/// What a task needs from whatever runs it.
-///
-/// **Derived, stored nowhere.** Storing it would create a second source of
-/// truth for facts that already live on the task row, and the two would drift
-/// the first time somebody edited `bg_writes_allowed` without re-deriving.
+/// What a task needs from a host. **Derived, stored nowhere**, so it can't drift from the task row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRequirement {
     pub tier: ToolTier,
@@ -196,13 +118,8 @@ pub struct HostCapability {
     pub workspaces: Vec<WorkspaceKind>,
     pub can_checkpoint: bool,
     pub max_concurrent: i64,
-    /// Percent of the global daily budget this host must leave unspent.
-    ///
-    /// A **ceiling**, never a second budget. 50 means "stop admitting once the
-    /// pool is half gone", which reserves headroom for the machine Chris is
-    /// sitting at without ever creating any. Splitting the budget per host is
-    /// what [`crate::runner::gate`]'s own doc forbids: two budgets that each
-    /// look fine while together doubling the burn.
+    /// Percent of the global daily budget this host must leave unspent. A **ceiling**, never a
+    /// second budget, which could double the burn (see [`crate::runner::gate`]).
     pub headroom_pct: i64,
     /// Tie-break among hosts of equal workspace freshness. Lower wins.
     pub priority: i64,
@@ -224,12 +141,9 @@ pub struct HostCapability {
 }
 
 impl HostCapability {
-    /// This machine, as it has always behaved: everything, locally.
-    ///
-    /// The default a Mac registers itself with on first run, and the input to
-    /// `queue_sql_for_the_local_host_is_byte_identical_to_the_pre_v23_filter`.
-    /// Nothing about the single-host case may change as a side effect of this
-    /// module existing, and that test is how it stays true.
+    /// This machine as always: everything, locally.
+    /// `queue_sql_for_the_local_host_is_byte_identical_to_the_pre_v23_filter` keeps single-host
+    /// behaviour unchanged.
     pub fn local_default(id: String, label: String) -> Self {
         Self {
             id,
@@ -250,24 +164,10 @@ impl HostCapability {
         }
     }
 
-    /// What THIS process declares itself to be, before the registry is
-    /// consulted.
-    ///
-    /// A Mac declares the local default and needs no configuration. A container
-    /// declares itself entirely from its deployment, through `CXTASKS_HOST_*`,
-    /// so standing up a second host is a compose file rather than a compose
-    /// file plus a hand edit in the app afterwards. Either way this is only
-    /// ever used to INSERT a row that does not exist — see
-    /// [`crate::db::hosts::register_self`] for why a restart must never
-    /// re-assert it.
-    ///
-    /// `can_checkpoint` is DERIVED, not declared, and that is load-bearing: a
-    /// mirror host's tree is a throwaway clone, so a snapshot of it protects
-    /// nothing and "restore" would restore something nobody can see. Deriving
-    /// it means a mirror host is *structurally* incapable of write-tier work —
-    /// [`satisfies`] refuses with [`Unmet::CannotCheckpoint`] — rather than
-    /// relying on whoever writes the compose file to also set the tier
-    /// correctly.
+    /// What THIS process declares itself to be (containers via `CXTASKS_HOST_*`); only used to
+    /// INSERT a missing row (see [`crate::db::hosts::register_self`]).
+    /// `can_checkpoint` is DERIVED, so a mirror host is structurally incapable of write-tier work
+    /// ([`Unmet::CannotCheckpoint`]).
     pub fn declared_for_this_host() -> Self {
         let env = |k: &str| {
             std::env::var(k)
@@ -319,31 +219,19 @@ impl HostCapability {
         cap
     }
 
-    /// Does this host hold the working trees itself?
-    ///
-    /// Derived rather than stored: "has a `Live` workspace" and "is the machine
-    /// the repos are on" are the same fact, and storing it twice is how they
-    /// come to disagree.
+    /// Does this host hold the working trees? Derived from having a `Live` workspace.
     pub fn is_local(&self) -> bool {
         self.workspaces.contains(&WorkspaceKind::Live)
     }
 
-    /// A host declaring no workspace has nowhere to run an agent, so it only
-    /// evaluates the scripts it holds. Empty rather than a new flag because the
-    /// drain predicate already reads it as "nothing" ([`queue_sql`]) and
-    /// [`satisfies`] already never offers such a host a task, so all three
-    /// agree without a fourth thing to keep in step.
-    ///
-    /// `CXTASKS_HOST_WORKSPACES=none` declares it.
+    /// A host with no workspace only evaluates its scripts; [`queue_sql`] and [`satisfies`] already
+    /// give it no tasks. Declared by `CXTASKS_HOST_WORKSPACES=none`.
     pub fn is_scripts_only(&self) -> bool {
         self.workspaces.is_empty()
     }
 
-    /// Is a task with this `run_on` this host's to run?
-    ///
-    /// The one answer to "whose is it", shared by the queue and the agent lane.
-    /// A script tripwire with no `run_on` doesn't use it: that belongs to
-    /// whichever hosts hold the file.
+    /// "Whose is it" for the queue and agent lane. A script tripwire with no `run_on` belongs
+    /// instead to whichever hosts hold the file.
     pub fn is_mine(&self, run_on: Option<&str>) -> bool {
         match run_on {
             Some(id) => id == self.id,
@@ -351,11 +239,8 @@ impl HostCapability {
         }
     }
 
-    /// The opt-in column this host's drain query tests.
-    ///
-    /// The skew guard, and the same trick as `bg_codex_allowed`: a task that
-    /// may only run remotely is invisible to every binary that predates the
-    /// column, because they all test `bg_allowed`.
+    /// The opt-in column this host's drain tests. Skew guard: a remote-only task is invisible to
+    /// older binaries, which all test `bg_allowed`.
     pub fn enabled_column(&self, executor: BackgroundExecutor) -> &'static str {
         if self.is_local() {
             executor.enabled_column()
@@ -364,24 +249,8 @@ impl HostCapability {
         }
     }
 
-    /// Declared ∩ observed — but only once there IS an observation.
-    ///
-    /// # Absence of an observation is not a negative observation
-    ///
-    /// A host that has never heartbeated has an empty `executors_ready`, and
-    /// intersecting against it unconditionally means a freshly-installed
-    /// machine can run nothing until its runner has ticked once. The app would
-    /// refuse to queue on a new install, naming an executor that is in fact
-    /// installed, and the only cure would be waiting for a process the user may
-    /// not have started yet.
-    ///
-    /// So an unobserved host is taken at its word. It is the same rule
-    /// [`Self::is_alive`] applies to `last_seen_at`, and it is safe for the
-    /// same reason: the optimism lasts exactly until the first heartbeat, which
-    /// is also the first moment anybody actually looked. If Claude really is
-    /// missing there, the run fails preflight on that host and the task is
-    /// parked with the real reason — one wasted dispatch, not a permanent
-    /// refusal.
+    /// Declared ∩ observed, but only once there IS an observation: an unheartbeated host is taken
+    /// at its word, or a fresh install could queue nothing. At worst one failed preflight.
     pub fn effective_executors(&self) -> Vec<BackgroundExecutor> {
         if self.last_seen_at.is_none() {
             return self.executors.clone();
@@ -393,15 +262,8 @@ impl HostCapability {
             .collect()
     }
 
-    /// Has this host reported in recently enough to be worth waiting for?
-    ///
-    /// A host that has never reported (`last_seen_at IS NULL`) is treated as
-    /// alive, not dead: it is either brand new or predates heartbeating, and
-    /// refusing a queue because a freshly-registered host has not ticked yet
-    /// would make registering a host break queueing. A stamp that will not
-    /// parse reads as alive for the same reason — a malformed timestamp is a
-    /// bug in whoever wrote it, and it must not silently take a host out of
-    /// rotation.
+    /// Never-reported (`last_seen_at IS NULL`) or unparsable stamps count as alive, so neither a
+    /// new host nor a bad timestamp breaks queueing.
     pub fn is_alive(&self, stale_after_minutes: i64) -> bool {
         let Some(seen) = self.last_seen_at.as_deref() else {
             return true;
@@ -413,15 +275,8 @@ impl HostCapability {
     }
 }
 
-/// Read either timestamp format this database contains.
-///
-/// **Two formats coexist in one DB** and always have: Rust writes ISO-8601 UTC
-/// with a trailing `Z` for instants the user set, and SQLite writes
-/// `datetime('now')` — space-separated, no zone — for bookkeeping.
-/// `last_seen_at` is bookkeeping, so it is the second form, but a host row
-/// arriving over sync was serialized by Rust and may be the first. Accepting
-/// only one and silently failing the other is how a host would look dead on one
-/// machine and alive on another.
+///  *Two timestamp formats coexist**: Rust's ISO-8601 with `Z` and SQLite's zoneless
+/// *`datetime('now')`. A `last_seen_at` synced from another host may be either.
 pub fn parse_stamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let raw = raw.trim();
     if let Ok(d) = chrono::DateTime::parse_from_rfc3339(raw) {
@@ -435,12 +290,7 @@ pub fn parse_stamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     None
 }
 
-/// Why a host cannot run a task.
-///
-/// **Legibility is the requirement**, so each variant carries what the reader
-/// needs to fix it. A queue refused with "no host can run this" and nothing
-/// else is a dead end; refused with "the NAS is read-only and this task asks
-/// for a shell" is an instruction.
+/// Why a host can't run a task. Each variant carries what the reader needs to fix it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unmet {
     Disabled,
@@ -454,11 +304,8 @@ pub enum Unmet {
 }
 
 impl Unmet {
-    /// How much this refusal tells the reader, high is better.
-    ///
-    /// Used only to choose between refusals from different workspace kinds of
-    /// ONE host — see [`satisfies`]. A refusal that names a repo beats one that
-    /// says "nothing fits", because the first is an instruction.
+    /// How informative a refusal is, used to choose among one host's workspace kinds (see
+    /// [`satisfies`]).
     fn specificity(&self) -> u8 {
         match self {
             Self::NoWorkspaceKind => 0,
@@ -502,15 +349,8 @@ impl std::fmt::Display for Unmet {
     }
 }
 
-/// Can this host run this task, and if so with what workspace?
-///
-/// Pure, so the interesting cases are all reachable from a unit test —
-/// which matters more here than almost anywhere else in the crate, because the
-/// failure mode of getting it wrong is an unattended agent with more reach than
-/// it was granted.
-///
-/// `mirrors` is the set of repo paths this host holds a mirror for. Empty for
-/// a local host, where it is never consulted.
+/// Can this host run this task, and with what workspace? Pure for testing: a mistake gives an
+/// unattended agent more reach than granted. `mirrors` is unused on a local host.
 pub fn satisfies(
     cap: &HostCapability,
     req: &RunRequirement,
@@ -539,21 +379,13 @@ pub fn satisfies(
         return Err(Unmet::CannotCheckpoint);
     }
 
-    // Freshest workspace this host declares that also fits the task, so a host
-    // declaring both `Live` and `Mirror` uses the live tree. `Live` beating
-    // `Mirror` here rather than at the call site is what makes the preference
-    // a property of the type instead of a rule every caller has to remember.
+    // Try the freshest declared workspace first, so `Live` beats `Mirror` as a property of the
+    // type.
     let mut kinds: Vec<WorkspaceKind> = cap.workspaces.clone();
     kinds.sort_by_key(|k| k.freshness_rank());
 
-    // Keep the MOST SPECIFIC refusal, not the last one tried.
-    //
-    // A host declaring both `Mirror` and `Detached`, asked about a repo-bound
-    // task it has no mirror for, produces `NoMirror` and then
-    // `NoWorkspaceKind` — and taking the last would report "has no workspace
-    // kind that fits", which is a dead end, in place of "has no mirror of
-    // /repo yet", which names the thing to fix. Legibility is the requirement
-    // here, so the ordering is explicit rather than incidental.
+    // Keep the MOST SPECIFIC refusal, so "has no mirror of /repo yet" isn't replaced by a dead-end
+    // `NoWorkspaceKind`.
     let mut best: Option<Unmet> = None;
     for kind in kinds {
         match workspace_fits(kind, req, mirrors) {
@@ -592,10 +424,7 @@ fn workspace_fits(
             }
             None => Err(Unmet::NoWorkspaceKind),
         },
-        // The exact complement of the other two, and deliberately so: a task
-        // WITH a repo must never land detached, because it would then run
-        // against an empty scratch directory and report, confidently, that the
-        // code it was asked about does not exist.
+        // A task WITH a repo must never land detached: it would report the code doesn't exist.
         WorkspaceKind::Detached => match req.repo_path.as_deref() {
             None => Ok(()),
             Some(_) => Err(Unmet::NoWorkspaceKind),
@@ -603,23 +432,8 @@ fn workspace_fits(
     }
 }
 
-/// The drain predicate a host with this capability may use.
-///
-/// Composed by [`crate::db::tasks::list_queued_for_background`] with `LIVE`,
-/// the status test and the blocked-task exclusion — everything here is about
-/// *capability*, so that the one thing this function can get wrong is the one
-/// thing it is reviewed for.
-///
-/// # Why generated rather than written
-///
-/// Same argument as [`BackgroundExecutor::enabled_sql`], one level up. A
-/// hand-written remote drain query is correct on the day it ships and wrong the
-/// first time a tier is added, because nothing forces the author of the tier to
-/// find it. Generated from the capability, a read-only host's query says
-/// `bg_writes_allowed = 0 AND bg_shell_allowed = 0` forever, and a task shape
-/// invented next year that sets some *new* flag is still refused — it simply
-/// fails to match a tier the host declares.
-///
+/// The capability half of [`crate::db::tasks::list_queued_for_background`]'s query. Generated from
+/// the capability, not hand-written, so a new tier or flag is refused by default.
 /// [`BackgroundExecutor::enabled_sql`]: crate::executor::BackgroundExecutor::enabled_sql
 pub fn queue_sql(cap: &HostCapability) -> String {
     let mut clauses: Vec<String> = Vec::new();
@@ -685,12 +499,8 @@ pub fn queue_sql(cap: &HostCapability) -> String {
     clauses.join(" AND ")
 }
 
-/// The task shapes one workspace kind can serve.
-///
-/// `Live` and `Mirror` agree today — both need a repo — and the duplication is
-/// deliberate rather than collapsed: they will stop agreeing the moment a kind
-/// exists that does not want one, and a shared constant would have to be split
-/// at exactly the moment somebody is least likely to notice it should be.
+/// `Live` and `Mirror` agree today; the duplication is deliberate, for when a kind doesn't need a
+/// repo.
 fn workspace_sql(kind: WorkspaceKind) -> &'static str {
     match kind {
         WorkspaceKind::Live => "repo_path IS NOT NULL AND TRIM(repo_path) <> ''",
@@ -754,13 +564,8 @@ mod tests {
         }
     }
 
-    /// **The test that protects the single-host case.**
-    ///
-    /// A blunt string comparison, and exactly right: it makes any future edit
-    /// to the Mac's drain query a deliberate act rather than a side effect of
-    /// editing this module. The clause it reproduces is the one that shipped
-    /// before `hosts` existed, and if this fails the question is not "update
-    /// the expectation" but "why did the local host's behaviour change".
+    ///  *Protects the single-host case**: the Mac's drain query is compared byte for byte. If this
+    /// *fails, ask why local behaviour changed before updating it.
     #[test]
     fn a_task_belongs_to_the_machine_it_names_and_the_rest_to_the_default() {
         let mut laptop = mac();
@@ -989,17 +794,9 @@ mod tests {
         assert_eq!(satisfies(&container(), &req, &[]).unwrap(), WorkspaceKind::Detached);
     }
 
-    /// **The refusal survived repo-less runs arriving on the Mac.**
-    ///
-    /// `tripwire_on_trip = 'interpret'` means a repo-less task on this Mac now
-    /// produces a real `claude -p`, which is exactly what this module spent
-    /// Phase 4 refusing. It is still refused *here*, and that is the point: an
-    /// interpretation does not ask `satisfies` anything, because it holds no
-    /// tools and therefore has no workspace to be given (`ToolTier::
-    /// denied_for_interpret` names `Read`/`Glob`/`Grep`). What must never change
-    /// is that ordinary WORK with no repo keeps getting `NoWorkspaceKind` from
-    /// the Mac, at every tier — if that ever starts succeeding, an unattended
-    /// agent gets `$HOME`.
+    /// Repo-less interpretations don't go through `satisfies` (they hold no tools). Repo-less WORK
+    /// must still get `NoWorkspaceKind` from the Mac at every tier, or an unattended agent gets
+    /// `$HOME`.
     #[test]
     fn the_local_host_still_refuses_repo_less_WORK_at_every_tier() {
         for tier in [ToolTier::ReadOnly, ToolTier::Shell, ToolTier::Write] {

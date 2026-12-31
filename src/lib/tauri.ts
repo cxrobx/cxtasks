@@ -288,13 +288,9 @@ export const api = {
     /** `null` for a run that no longer exists. */
     get: (runId: string) => invoke<RunWithTask | null>("get_run", { runId }),
     /**
-     * Ask an in-flight background run to stop. `true` = the request was taken,
-     * `false` = the run was already terminal (or is a foreground session, which
-     * this process does not own a child for).
-     *
-     * A REQUEST. The runner notices at its next 250ms poll and records the run
-     * as `cancelled`; nothing here waits for the kill, because the run may
-     * equally be a second from finishing on its own.
+     * Request a stop: `false` if already terminal or a foreground session. The runner notices
+     * within 250ms;
+     * nothing waits for the kill.
      */
     cancel: (runId: string) => invoke<boolean>("cancel_run", { runId }),
   },
@@ -351,11 +347,8 @@ export const api = {
     saveHerdrHost: (host: string) =>
       invoke<string | null>("save_herdr_host", { host }),
     /**
-     * `null` = this agent is installed and usable; a string = why it isn't.
-     *
-     * Called while the executor is being *chosen*, not at queue time: a
-     * decision needs to know its option is available, and finding out at
-     * dispatch is finding out too late to have decided differently.
+     * `null` = usable, string = why not. Call while the executor is being chosen, not at queue
+     * time.
      */
     executorAvailable: (executor: BackgroundExecutor) =>
       invoke<string | null>("executor_available", { executor }),
@@ -368,11 +361,10 @@ export const api = {
       invoke<void>("set_native_appearance", { dark }),
   },
   vaultLook: {
-    /** Ask Onyx for the Obsidian vault's palette (`commands::vault_look`).
-     * Resolves `null` when Onyx is not running, the vault has never synced, or
-     * Onyx's own "Match vault appearance" is off. Rejects only for an address
-     * that is not this Mac. The result is `unknown` on purpose — it is always
-     * run through `parseVaultPalette` before anything uses it. */
+    /**
+     * Vault palette from Onyx; `null` if Onyx is off, unsynced or "Match vault appearance" is off.
+     * Rejects only a non-local address. Run it through `parseVaultPalette` before use.
+     */
     fetch: (url: string) => invoke<unknown>("fetch_vault_look", { url }),
   },
   icons: {
@@ -385,13 +377,10 @@ export const api = {
     fromFile: (path: string) => invoke<IconCandidate[]>("icon_from_file", { path }),
   },
   glass: {
-    /** Turn the window's desktop blur on or off.
-     *
-     * The RGB triple is the theme's base colour, and is sent on BOTH edges:
-     * turning glass off has to repaint the window opaque in something, and the
-     * only place that colour is authoritative is `globals.css`. Passing it from
-     * here rather than hardcoding it in Rust is what stops the two drifting the
-     * next time a theme token moves. */
+    /**
+     * The RGB (theme base colour, from `globals.css`) is sent both ways, since turning glass off
+     * must repaint opaque.
+     */
     set: (enabled: boolean, radius: number, rgb: [number, number, number]) =>
       invoke<void>("set_window_glass", {
         enabled,
@@ -409,25 +398,18 @@ export const api = {
   },
   notifications: {
     /**
-     * Collect and clear the task a notification click asked to open.
-     *
-     * The id is *not* on the `open-task-from-notification` event, deliberately.
-     * A click on a closed app launches it and Rust emits from `.setup()`,
-     * before any listener exists — so the event alone loses precisely the click
-     * that mattered most. One latch, drained by both triggers: this call on
-     * mount, and the same call from the event handler.
+     * The id is deliberately not on the `open-task-from-notification` event: a cold-launch emit
+     * precedes any listener.
+     * Call this on mount and from the handler.
      */
     takePending: () =>
       invoke<string | null>("take_pending_notification_task"),
   },
 
   /**
-   * Pairing, pausing and unpairing.
-   *
-   * Host-local on purpose: these say who THIS machine talks to. Routed through
-   * a server they would configure the server, and `/rpc`'s board scope refuses
-   * only three verbs by name — so a phone's token could otherwise unpair the
-   * Mac it syncs with.
+   * Host-local on purpose: routed through a server they would configure the server, and a phone's
+   * token
+   * could unpair the Mac.
    */
   sync: {
     status: () => invoke<SyncStatus>("sync_status"),
@@ -530,10 +512,10 @@ export interface SyncStatus {
   lease_remaining: number | null;
   next_short_id: number | null;
   host: string;
-  /** When a reconcile was last ATTEMPTED — by the five-minute loop or by hand.
-   *  Separate from `last_pull_at`, which only moves when a pull lands: a stale
-   *  pull time alone cannot tell "nothing is trying" from "every attempt is
-   *  refused", and that ambiguity is what hid four days of silent staleness. */
+  /**
+   * Last reconcile ATTEMPT. `last_pull_at` moves only on a successful pull, so it can't show
+   * attempts being refused.
+   */
   last_attempt_at: string | null;
   /** Why the last attempt failed, or null when it worked. */
   last_error: string | null;

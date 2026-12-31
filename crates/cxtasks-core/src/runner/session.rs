@@ -1,15 +1,10 @@
-//! The SESSION lane: open the interactive sessions another device asked this
-//! machine for (`crate::session::request`, "Open on Mac mini").
-//!
-//! It runs on every tick ABOVE the budget gate's early return (gotcha #42): an
-//! interactive session is a person's own Claude, not the runner spending the
-//! background budget, so a spent token cap or two busy slots must not stop
-//! one. The three switches (`STOP_BACKGROUND`, the host paused, the host
-//! disabled) DO stop it, by refusing each waiting request with the reason
-//! rather than leaving it to lapse, so the phone hears why within a tick.
-//! Expiry runs whatever the switches say: it opens nothing.
-//!
-//! `.claude/rules/execution.md` § Sessions requested from another device.
+//! The SESSION lane: opens the interactive sessions another device asked this machine for
+//! (`crate::session::request`).
+//! It runs ABOVE the budget gate's early return (gotcha #42), because a person's own session must
+//! not be stopped by a spent token cap or busy slots.
+//! The three switches (`STOP_BACKGROUND`, the host paused, the host disabled) do stop it, by
+//! refusing each waiting request with the reason. Expiry always runs, since it opens nothing.
+//! See `.claude/rules/execution.md` § Sessions requested from another device.
 
 use std::path::{Path, PathBuf};
 
@@ -79,19 +74,11 @@ fn follow_ask_threads(conn: &rusqlite::Connection) {
     }
 }
 
-/// One pass: expire, then open (or refuse) every fresh request for `cap`.
-///
-/// `open` is the launch itself, injected so tests never touch Herdr. Returns
-/// how many sessions opened.
-///
-/// **A request is opened at most once on this machine, whatever a pull does.**
-/// The claim is one conditional UPDATE (`db::runs::claim_session`), which stops
-/// two ticks here and any other machine. What it can't stop is a pull landing
-/// between this host's sweep and its own pull and putting the hub's older
-/// `requested` row back (invariant 32's open window): the next tick would see a
-/// fresh request and open a second session. So every claim leaves a note in
-/// `claims`, written before the launch, and a row that comes back to
-/// `requested` with a note gets its recorded outcome re-asserted instead.
+/// Expire, then open or refuse every fresh request; returns how many opened. `open` is injected for
+/// tests.
+///  *Opened at most once on this machine**: a pull can restore the hub's older `requested` row
+///  (invariant 32), so each claim is noted in `claims` before launch and a returning row has its
+/// *outcome re-asserted.
 pub fn session_pass<F>(
     conn: &rusqlite::Connection,
     cap: &HostCapability,
@@ -505,10 +492,8 @@ mod tests {
         assert_eq!(status(&f, &run), "failed");
     }
 
-    /// The pull that lands between this host's sweep and its pull puts the
-    /// hub's older `requested` back. The note turns that into a re-assert, not
-    /// a second session, and the re-asserted row carries a newer stamp so it
-    /// travels on the next push.
+    /// A stale `requested` pulled back is re-asserted from the note with a newer stamp, not opened
+    /// again.
     #[test]
     fn a_row_a_pull_reverted_is_reasserted_not_opened_twice() {
         let f = fixture();

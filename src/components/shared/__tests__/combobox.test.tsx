@@ -1,11 +1,7 @@
 /**
- * The suggestion field that replaced every `<datalist>`.
- *
- * The claims that matter are the ones a datalist gave for free and a custom
- * list can quietly lose: picking a row sets the value WITHOUT blurring (a blur
- * commits, so a click-to-pick would save the half-typed word first); Enter
- * picks only while a row is highlighted, and otherwise reaches the caller's
- * own commit; and typing narrows the list.
+ * Pins what `<datalist>` gave for free: picking sets the value WITHOUT blurring, Enter picks only
+ * with a
+ * highlighted row, and typing narrows.
  */
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";

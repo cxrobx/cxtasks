@@ -1,23 +1,9 @@
-//! Cross-process notification bridge.
-//!
-//! `cxtasks-mcp`, `cxtasks-runner` and the CXTasks GUI share only the SQLite
-//! DB — when an MCP tool files a task the GUI has no way to know. This bridge
-//! carries one-shot JSON notifications over a Unix-domain socket so the app
-//! live-refreshes without polling. It is what makes `/task` in another terminal
-//! appear in the open window within a second.
-//!
-//! Wire protocol: connect → write one JSON [`Envelope`] line → close. The app's
-//! accept loop (`lib.rs::run()` `.setup()`) reads the line, parses it, and
-//! re-emits it to the frontend as the `mcp-activity` Tauri event.
-//!
-//! Every failure on the sender side is swallowed (debug-logged only): if the
-//! app isn't running, the task is already committed to SQLite and shows on the
-//! next open, so a missing live update must NEVER become a tool error.
-//!
-//! Security: the socket lives in the user's app-data dir, so same-user
-//! filesystem perms are the access control (no port, no token). The payload
-//! carries identifiers only, and the app treats it strictly as a *hint to
-//! re-fetch from the DB*, never as trusted content.
+//! Cross-process bridge so the GUI live-refreshes: one JSON [`Envelope`] line over a Unix socket,
+//! re-emitted as `mcp-activity`.
+//! Sender failures are swallowed: the task is already in SQLite, so a missing update must NEVER
+//! become a tool error.
+//! Access control is same-user file perms. The payload is identifiers only, a *hint to re-fetch*,
+//! never trusted content.
 
 use std::time::Duration;
 
@@ -78,29 +64,18 @@ impl Envelope {
     }
 }
 
-/// Connect to the app's socket and write one [`Envelope`] line.
-///
-/// Best-effort: every failure path — app not running, slow/no accept, serialize
-/// error — is debug-logged and swallowed. The 500 ms timeout bounds the
-/// pathological case where the socket file exists but nothing is accepting
-/// (e.g. the app crashed without cleanup).
+/// Writes one [`Envelope`] line, best-effort. The 500 ms timeout covers a stale socket with nothing
+/// accepting.
 pub async fn notify(env: &Envelope) {
     let _ = notify_delivered(env).await;
 }
 
-/// Same as [`notify`], but reports whether a running app actually received it.
-///
-/// The runner uses the answer to decide who posts the notification: if the app
-/// got the envelope, IT posts, because it can word the banner around what is
-/// already on screen; if not, the runner posts it itself.
+/// Like [`notify`], but reports whether a running app received it: if so the app posts the banner,
+/// else the runner does.
 pub async fn notify_delivered(env: &Envelope) -> bool {
-    // A test binary must never reach the app that happens to be running on the
-    // developer's Mac. `socket_path()` resolves the REAL socket unless
-    // `CXTASKS_DATA_DIR` is set, and the tripwire tests exercise `announce`
-    // with fixtures — which is how "tripwire tripped: gate — agent:the moon is
-    // full" once appeared as a genuine macOS banner mid `cargo test`. The
-    // process-global env is racy under parallel tests, so the guard lives
-    // here, on the one path that talks to a live app, not in each test.
+    // A test binary must never reach the developer's running app: `socket_path()` is the REAL
+    // socket unless `CXTASKS_DATA_DIR` is set. Guarded here because the env is racy under parallel
+    // tests.
     if cfg!(test) {
         log::debug!("bridge: test build, not delivering {} to a live app", env.kind);
         return false;

@@ -22,10 +22,8 @@ import { useTaskStore } from "@/stores/taskStore";
 import { resolveTheme, useUiStore } from "@/stores/uiStore";
 
 /**
- * Detail pane width when open. The pane gets a little more room at the normal
- * desktop window size, but gives it back before the task list becomes unusably
- * narrow. Keeping this as one CSS value for both the grid track and its clipped
- * inner pane prevents reflow during the collapse animation.
+ * Detail pane width when open. One CSS value for both the grid track and the clipped inner pane
+ * prevents reflow during the collapse animation.
  */
 const DETAIL_WIDTH = "clamp(340px, 30vw, 420px)";
 
@@ -94,15 +92,9 @@ export function AppLayout() {
   const showingBoard = view === "gsd" && !activeProject;
   const heading = activeProject ?? VIEW_TITLES[view];
 
-  // NO background on the root element below. It used to carry `bg-base`, which
-  // quietly capped how transparent any pane could be: a full-window opaque
-  // layer sat under everything, so the sidebar's own alpha composited over THAT
-  // rather than over the vibrancy behind the window. The sidebar could then
-  // only ever get *darker* than the content by adding more of its colour on
-  // top — turning its alpha down moved it toward the content instead of toward
-  // the desktop, so "more transparent" rendered as "less contrast", which reads
-  // as the setting doing nothing at all. Each pane paints its own background
-  // now, and the gaps between them are meant to be the blurred desktop.
+  // NO background on the root element below: an opaque layer under everything caps how transparent
+  // any pane
+  // can be. Each pane paints its own background, and the gaps are meant to be the blurred desktop.
   return (
     <div className="flex h-full flex-col text-content">
       {error && (
@@ -113,23 +105,16 @@ export function AppLayout() {
         </div>
       )}
 
-      {/* CRITICAL: every grid child carries `min-h-0`. Grid and flex items
-          default to `min-height: auto`, which refuses to shrink below content
-          height — so a tall pane overflows the row and the `overflow-y-auto`
-          inside it never becomes scrollable. Symptom is content cropped at the
-          window's bottom edge with no scrollbar. */}
-      {/* The last track is `auto` so it follows the collapsing detail pane's own
-          width. That's deliberate: `width` interpolates everywhere, while
-          animating `grid-template-columns` directly depends on WebKit's
-          grid-track interpolation and would snap where it isn't supported. */}
+      {/* CRITICAL: every grid child carries `min-h-0`. Otherwise a tall pane overflows, its
+          `overflow-y-auto`
+          never scrolls, and content is cropped at the window's bottom. */}
+      {/* The last track is `auto` to follow the detail pane's width: animating
+          `grid-template-columns` snaps
+          where WebKit's grid-track interpolation isn't supported. */}
       <div className="grid min-h-0 flex-1 grid-cols-[200px_minmax(260px,1fr)_auto]">
-        {/* No border here — it lives on `Sidebar`'s own `<nav>`, beside the
-            `bg-sidebar` it has to composite over. `--border-subtle` is
-            `rgb(255 255 255 / 0.05)`, so a border on THIS element (which paints
-            nothing) is 5% white over raw blurred desktop: a 1px window straight
-            through the app, brighter than either pane it divides. An element's
-            background paints under its own border and no further, so the two
-            have to sit together. */}
+        {/* No border here: it lives on `Sidebar`'s `<nav>` over `bg-sidebar`. An alpha border on an
+            element with no
+            background is a hairline window to the blurred desktop. */}
         <div className="min-h-0 overflow-hidden">
           <Sidebar />
         </div>
@@ -138,21 +123,16 @@ export function AppLayout() {
             the content pane, and it is the only thing that should be painting
             the content colour. */}
         <main className="flex min-h-0 min-w-0 flex-col bg-base">
-          {/* `deep`, not a bare attribute: bare means "only a DIRECT click on
-              this exact element drags" (drag.js compares against
-              `composedPath[0]`), which would leave the heading and the task
-              count as dead spots. Buttons and inputs inside still block the
-              drag — Tauri's `isClickableElement` excludes them automatically,
-              so they need no opt-out of their own. */}
+          {/* `deep`, not a bare attribute: bare drags only on a direct click, leaving the heading
+              and count dead.
+              Buttons and inputs are excluded from dragging automatically. */}
           <header
             data-tauri-drag-region="deep"
             className="flex shrink-0 items-center gap-3 border-b border-border-subtle px-3 pb-2"
             style={{ paddingTop: "var(--titlebar-height)" }}
           >
-            {/* In Mission Control the secondary slot carries the SCOPE rather
-                than a count — the dashboard's "Your queue" is the selected
-                view's tasks, and without saying so the panel reads as if it
-                were showing everything. */}
+            {/* In Mission Control the secondary slot shows the SCOPE, so "Your queue" doesn't read
+                as everything. */}
             <h1 className="shrink-0 text-[15px] font-semibold">
               {ask ? "Ask" : mission ? "Mission Control" : heading}
             </h1>
@@ -181,11 +161,8 @@ export function AppLayout() {
 
             {!ask && (
               <>
-                {/* A lens, not a destination — so it's a toolbar toggle next to the
-                    other two, not a sidebar entry. Its active state is filled
-                    rather than merely tinted: the pane it swaps in is unlike
-                    anything else in the app, and "why is my list gone" should be
-                    answerable from the chrome. */}
+                {/* A lens, so a toolbar toggle. The active state is filled so "why is my list gone"
+                    is answerable from the chrome. */}
                 <button
                   type="button"
                   aria-label={mission ? "Hide Mission Control" : "Show Mission Control"}
@@ -204,15 +181,9 @@ export function AppLayout() {
               </>
             )}
 
-            {/* Shows the theme you'd get by clicking, not the one you're in —
-                a sun while dark reads as "go light". The icon is the whole
-                affordance, so the label has to carry the direction too.
-
-                Stays in the header rather than moving into the settings sheet
-                with the other appearance controls: this one gets toggled, not
-                configured, and a switch you flip through the day does not
-                belong two clicks deep. Transparency is the opposite — set once
-                and lived with — which is what the gear beside it is for. */}
+            {/* Shows the theme you'd get by clicking, so the label carries the direction too.
+                It stays in the header because it gets toggled often, unlike transparency, which
+                sits behind the gear. */}
             <button
               type="button"
               aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
@@ -278,48 +249,27 @@ export function AppLayout() {
           </div>
         </main>
 
-        {/* The pane keeps its full width inside a clipping wrapper, so its
-            fields slide out intact instead of reflowing as it narrows. The
-            border goes with it — a 1px rule on a 0-width pane would otherwise
-            stay behind as a stray line. */}
+        {/* The pane keeps full width inside a clipping wrapper so fields don't reflow; the border
+            goes too,
+            or a 0-width pane leaves a stray line. */}
         <div
           className={cn(
-            // `bg-surface` sits HERE, on the element carrying the border, for the
-            // reason the sidebar note above gives — an alpha border over no
-            // background is a hairline of desktop. It moved up from the inner
-            // column rather than the border moving down, because the border is
-            // conditional on `collapsed` (a 1px rule on a 0-width pane would
-            // stay behind as a stray line) and that logic is better left alone.
-            // This element still contains the drag headroom, so it keeps
-            // covering both of `TaskDetail`'s branches.
+            // `bg-surface` sits on the element with the border, since an alpha border over no
+            // background is a hairline
+            // of desktop. The border is conditional on `collapsed`, and this element still
+            // contains the drag headroom.
             "min-h-0 min-w-0 overflow-hidden bg-surface transition-[width] duration-200 ease-out",
             collapsed ? "border-l-0" : "border-l border-border-subtle"
           )}
           style={{ width: collapsed ? 0 : DETAIL_WIDTH }}
         >
-          {/* The traffic-light headroom lives here rather than inside
-              `TaskDetail` so it covers both of that component's branches (form
-              and the "No task selected" placeholder) and, critically, sits
-              OUTSIDE its scroller — a drag region inside `overflow-y-auto`
-              scrolls away, leaving the pane draggable only at scroll-top. */}
-          {/* `bg-surface` belongs HERE, on the column that holds both the
-              headroom and the pane — not on `TaskDetail`'s scroller, where it
-              used to be. There it was a SIBLING of the drag strip rather than
-              its parent, so the strip painted nothing and the top ~28px of the
-              pane was raw blurred desktop with the traffic lights over it.
-              The empty state was the same bug, larger: the "No task selected"
-              branch carries no background either, so with nothing selected the
-              whole pane went transparent.
-
-              Same shape as `Sidebar`, whose `bg-sidebar` sits on the `<nav>`
-              that contains its headroom — and the same reason the headroom
-              lives out here at all (see below): a thing that must cover both
-              of `TaskDetail`'s branches cannot live inside either one.
-
-              It must MOVE rather than be added in both places. Two layers of
-              the same alpha composite twice, which at Glass would make the
-              detail pane quietly denser than the surface token asks for —
-              gotcha #22's "no pane may sit on another pane's background". */}
+          {/* Traffic-light headroom lives here to cover both `TaskDetail` branches and to sit
+              OUTSIDE its scroller,
+              where a drag region would scroll away. */}
+          {/* `bg-surface` belongs HERE, on the column holding both headroom and pane, or the
+              headroom and empty state
+              are raw blurred desktop. MOVE it rather than add it twice: stacked alpha composites
+              denser (gotcha #22). */}
           <div
             className="flex h-full min-h-0 flex-col"
             style={{ width: DETAIL_WIDTH }}

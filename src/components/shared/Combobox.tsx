@@ -22,20 +22,10 @@ interface ComboboxProps extends InputProps {
 }
 
 /**
- * A free-text field with suggestions — the replacement for `<input list>`.
- *
- * **Why not a `<datalist>`:** WKWebView draws its popup natively, and in our
- * transparent window it lands at the far LEFT edge of the screen, outside the
- * app entirely, in system blue. Like `<select>` (see `Select.tsx`) there is no
- * CSS for it, so the list has to be ours. It borrows `Select`'s panel, row
- * metrics, tick and highlight so every popup in the app reads as one thing.
- *
- * Behaves like the datalist it replaces, and nothing more: picking a
- * suggestion SETS the value and leaves focus in the field, so each caller's
- * existing commit (blur, Enter, comma) saves, unless the caller opts into
- * immediate suggestion commits with `onSelectOption`. Rows are
- * picked on `mousedown` with the default prevented — a `click` would blur the
- * input first and commit whatever half-word was typed.
+ * Replaces `<input list>`: WKWebView draws a `<datalist>` popup at the far left of the screen in
+ * our window.
+ * Picking only sets the value and keeps focus, unless `onSelectOption`.
+ * Rows use `mousedown` with default prevented, since `click` blurs first and commits a half-word.
  */
 export const Combobox = forwardRef<HTMLInputElement, ComboboxProps>(function Combobox(
   { value, onValueChange, options, onSelectOption, panelClassName, onKeyDown, onFocus, onBlur, onMouseDown, className, ...rest },

@@ -1,17 +1,5 @@
-//! Deciding whether two databases may be joined.
-//!
-//! # The refusal is the feature
-//!
-//! Merging two independently-grown CXTasks databases is a data-loss generator,
-//! and not a subtle one: both issued T-numbers from 1, so a merge either
-//! collides — two tasks answering to "T42" — or renumbers, which breaks every
-//! reference already written into a commit message, a note or this repo's own
-//! history. Invariant 14 says a T-number is permanent, and there is no repair
-//! afterwards, only a choice between two kinds of wrong.
-//!
-//! So the interesting path here is the one that says no. Recovery from "I
-//! paired the wrong machine" is wipe and re-seed, thirty seconds. Recovery from
-//! a silent merge is nothing.
+//!  *The refusal is the feature.** Two independent databases both issued T-numbers from 1; merging
+//! *them collides or renumbers (invariant 14), with no repair. Wipe and re-seed instead.
 
 use rusqlite::Connection;
 
@@ -45,19 +33,11 @@ pub trait Peer {
     /// Replay intents onto the peer. Returns what it accepted and what it did not.
     fn push(&self, intents: &[crate::sync::outbox::Intent]) -> Result<crate::sync::outbox::PushResult, AppError>;
 
-    // ── attachment bytes ────────────────────────────────────────────────────
-    //
-    // On the trait rather than in a second one, because a peer that could
-    // replicate rows but not bytes is a peer that syncs an image's name and
-    // not the image. Splitting them would let that half-configured state
-    // compile.
+    // Attachment bytes are on the same trait, so a peer can't sync an image's name without the
+    // image.
 
-    /// Managed filenames the peer has a ROW for and no FILE for.
-    ///
-    /// The peer decides, rather than this end guessing from its own inventory.
-    /// That is what makes "never store bytes for a row we do not have" true on
-    /// the receiving side: it can only ever ask for what it already knows
-    /// about. See `sync::blobs` for the ordering argument behind it.
+    /// Filenames the peer has a row but no file for. The peer decides, so it never stores bytes for
+    /// unknown rows (see `sync::blobs`).
     fn wanted_blobs(&self) -> Result<Vec<String>, AppError>;
 
     fn get_blob(&self, stored_name: &str) -> Result<Vec<u8>, AppError>;
@@ -77,22 +57,14 @@ pub enum Paired {
     Joined { peer: String, lease: Lease },
 }
 
-/// Has this database got anything worth protecting?
-///
-/// Deliberately counts LIVE and trashed tasks alike. A trashed task is
-/// recoverable for thirty days and is exactly the kind of thing somebody would
-/// be upset to lose to a pairing they thought was empty.
+/// Counts trashed tasks too: they are recoverable for thirty days.
 fn has_local_data(conn: &Connection) -> Result<bool, AppError> {
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?;
     Ok(n > 0)
 }
 
-/// Pair this database with `peer`.
-///
-/// Four outcomes, and only one of them is an error — but that one is the
-/// reason the function exists.
-/// `peer_token` is persisted on success — `None` for tests, and for a caller
-/// that has already stored it.
+/// Pair with `peer`. Of four outcomes only one is an error, and it is why this exists.
+/// `peer_token` is persisted on success; `None` for tests or if already stored.
 pub fn pair(
     conn: &mut Connection,
     peer_url: &str,
@@ -102,10 +74,8 @@ pub fn pair(
     let info = peer.info()?;
     let me = crate::host::host_id();
 
-    // Version skew first. Everything below assumes both ends agree on what a
-    // row IS, and whole-row sync cannot detect that they don't — columns simply
-    // stop travelling. Refusing with both numbers turns a silent failure into
-    // an answerable question.
+    // Version skew first: whole-row sync can't detect differing columns, which silently stop
+    // travelling.
     if info.schema_version != crate::db::schema::CURRENT_VERSION {
         return Err(AppError::Validation(format!(
             "that node is schema v{} and this one is v{}. Update the older one before pairing — \

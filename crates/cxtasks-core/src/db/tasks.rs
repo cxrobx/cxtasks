@@ -1,11 +1,5 @@
-//! Task CRUD + the view queries the sidebar is built from.
-//!
-//! **Timestamp discipline (cxmail gotcha #23).** Timestamps are stored as
-//! ISO-8601 with a trailing `Z` (what `Date.toISOString()` emits). SQLite
-//! compares TEXT columns byte-wise, and `T` (0x54) sorts *after* the space
-//! (0x20) that `datetime('now')` uses — so a raw `due_at <= datetime('now')`
-//! silently fires up to a day late. Every comparison in this file wraps **both**
-//! operands in `datetime()`. Do not "optimize" one of them away to hit an index.
+//! Timestamps are ISO-8601 with `Z`; SQLite compares TEXT byte-wise and `T` sorts after space, so
+//! wrap BOTH operands in `datetime()` (cxmail gotcha #23). Don't drop one to hit an index.
 
 use crate::error::AppError;
 use crate::executor::BackgroundExecutor;
@@ -22,11 +16,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub const PRIORITY_HIGHEST: i64 = 0;
 pub const PRIORITY_LOWEST: i64 = 3;
 
-/// Every status a task may hold, in lifecycle order.
-///
-/// **One axis: how far along is this work.** See [`crate::db::schema`]'s v12
-/// migration for why the old eight weren't mutually exclusive and what each of
-/// these means.
+/// Statuses in lifecycle order, one axis: how far along the work is (see the v12 migration in
+/// [`crate::db::schema`]).
 pub const STATUSES: [&str; 5] = [
     "todo",
     "queued",
@@ -35,13 +26,8 @@ pub const STATUSES: [&str; 5] = [
     "done",
 ];
 
-/// The subset a human is offered — [`STATUSES`] minus the machine-owned ones.
-///
-/// `queued` is set by "Run in Background" and cleared by the runner claiming the
-/// task; hand-setting it would put a task in the drain queue without any of the
-/// checks [`crate::commands::dispatch`] runs first. It stays a real status
-/// because it is the runner's atomic claim key (invariant 15) — it is just not a
-/// thing you pick.
+/// [`STATUSES`] minus machine-owned: `queued` is the runner's atomic claim key (invariant 15);
+/// hand-setting it would skip [`crate::commands::dispatch`]'s checks.
 pub const USER_STATUSES: [&str; 4] = [
     "todo",
     "in_progress",
@@ -55,18 +41,8 @@ pub const USER_STATUSES: [&str; 4] = [
 /// status — see the v12 migration.
 pub const CLOSED_STATUSES: [&str; 1] = ["done"];
 
-/// The status a task should hold, or `None` if the string names nothing.
-///
-/// Accepts the pre-v12 spellings and maps them forward. That is not politeness:
-/// three binaries share this database and don't upgrade in lockstep, so a
-/// leftover `cxtasks-mcp` will go on passing `"next"` after the app speaks
-/// `"todo"`. Rejecting it would make `/cxtasks:task` start failing on a
-/// vocabulary that was correct when that binary was built.
-///
-/// `cancelled` is deliberately NOT mapped. There is no honest target — `done`
-/// would claim the work finished and `todo` would silently put it back on the
-/// board — so the caller is told to archive instead. Rows written by a stale
-/// binary are cleaned up by [`heal_legacy_statuses`].
+/// Maps pre-v12 spellings forward since stale binaries still pass them. `cancelled` is deliberately
+/// unmapped (archive instead); [`heal_legacy_statuses`] cleans stale rows.
 pub fn normalize_status(raw: &str) -> Option<&'static str> {
     let s = raw.trim();
     if let Some(found) = STATUSES.iter().find(|k| k.eq_ignore_ascii_case(s)) {
@@ -75,16 +51,10 @@ pub fn normalize_status(raw: &str) -> Option<&'static str> {
     match s.to_ascii_lowercase().as_str() {
         "next" => Some("todo"),
         "needs_review" | "review" => Some("in_review"),
-        // v27: `blocked` is a HOLD (`blocked_reason`), not a status. A pre-v27
-        // client — the iOS app, an old plugin copy — still sends it alongside
-        // a reason; the reason is what it meant, and the status underneath is
+        // v27: `blocked` is a HOLD (`blocked_reason`), not a status; old clients sending it mean
         // open work.
         "blocked" => Some("todo"),
-        // 2026-11-14: `inbox` is not a status. "Untriaged" is DERIVED — the
-        // Inbox view is "no home, no date" — and nothing read the stored
-        // value, so 68 of 104 open tasks wore it while 52 of those already
-        // had a project. A pre-2026-11-14 client (the iOS app, an old plugin
-        // copy) still sends it; it meant open work, which is `todo`.
+        // `inbox` is not a status ("untriaged" is derived); old clients sending it mean `todo`.
         "inbox" => Some("todo"),
         _ => None,
     }
@@ -111,14 +81,7 @@ fn invalid_status(status: &str) -> AppError {
     ))
 }
 
-/// Convert any pre-v12 status left behind by a stale binary.
-///
-/// Runs on **every** `initialize`, outside the version gates, for the same
-/// reason [`backfill_short_ids`] does: the v12 remap and this heal are one code
-/// path, and a row a leftover `cxtasks-mcp` writes tomorrow needs it as much as
-/// a row that predates the migration. Converges even while a stale writer is
-/// still running — it writes `'next'`, the next `initialize` moves it to
-/// `'todo'`, and nothing loops because the heal never writes a legacy value.
+/// Heals pre-v12 statuses on every `initialize`, since stale binaries keep writing them.
 pub fn heal_legacy_statuses(conn: &Connection) -> Result<(), AppError> {
     // Same order and effect as the v12 migration: archive the cancelled, then
     // rename. Kept in step with it deliberately — a divergence here would mean a
@@ -152,21 +115,11 @@ pub fn heal_legacy_statuses(conn: &Connection) -> Result<(), AppError> {
 /// Days a trashed task survives before [`purge_expired`] destroys it for good.
 pub const RETENTION_DAYS: i64 = 30;
 
-/// **The board.** Not trashed, not archived — every query that hands a task to
-/// a human or to an agent must carry this.
-///
-/// It exists as one shared constant rather than fifteen hand-written clauses
-/// because that is precisely the failure mode this feature dies of: miss a
-/// single call site and a "deleted" task still fires a reminder, still gets
-/// counted in a sidebar badge, or — worst — still gets dispatched to an
-/// unattended background run. Grep for `LIVE` to audit the set.
+/// The board filter every query handing tasks to humans or agents must carry; missing it lets
+/// deleted tasks fire reminders, count or dispatch. Grep `LIVE` to audit.
 pub const LIVE: &str = "deleted_at IS NULL AND archived_at IS NULL";
 
-/// **Everything the user still considers real**, archived included.
-///
-/// Used only by search: archiving is supposed to keep a task retrievable while
-/// getting it off the board, and an archive you can't search is a black hole you
-/// can only browse. Trashed tasks are excluded here as everywhere else.
+/// Includes archived; used only by search.
 pub const NOT_DELETED: &str = "deleted_at IS NULL";
 
 /// One of the two hidden states. Both work identically and differ only in the
@@ -197,16 +150,8 @@ impl Hidden {
         }
     }
 
-    /// The expression two rows are compared by to decide whether they went
-    /// together, qualified with `prefix` (`"t."`, `"p."`, or `""`).
-    ///
-    /// The `COALESCE` is the binary-skew fallback, and it is why v8 needs no
-    /// ongoing backfill: three binaries share this DB and don't upgrade in
-    /// lockstep, so a leftover pre-v8 writer goes on stamping `deleted_at` with
-    /// a NULL batch. Keying on the batch column alone would put every one of
-    /// those rows in the same NULL batch — restoring any one of them would
-    /// empty the Trash. Falling back to the timestamp gives them exactly v5's
-    /// behaviour instead: correct except for a same-millisecond collision.
+    /// Batch key with `COALESCE` to timestamp: pre-v8 writers leave NULL batches, which would
+    /// otherwise form one giant batch where restoring anything restores everything.
     fn batch_key(self, prefix: &str) -> String {
         format!(
             "COALESCE({prefix}{}, {prefix}{})",
@@ -216,11 +161,8 @@ impl Hidden {
     }
 }
 
-/// The root rows of a trash/archive batch — a task whose parent did **not** go
-/// into the same batch. [`trash`] and [`archive`] stamp a whole subtree with one
-/// batch id, so without this the Trash view lists a deleted parent *and* each
-/// of its children as separate, individually-restorable entries, which reads as
-/// "deleting one task deleted five things".
+/// Batch roots only, so a deleted parent and its children don't list as separate restorable
+/// entries.
 pub(crate) fn batch_roots(hidden: Hidden) -> String {
     let (parent, own) = (hidden.batch_key("p."), hidden.batch_key("tasks."));
     format!(
@@ -247,14 +189,9 @@ pub struct Task {
     pub completed_at: Option<String>,
     pub repo_path: Option<String>,
     pub prompt: Option<String>,
-    /// **Computed, not a column.** True when this task is opted into unattended
-    /// runs *under the executor it names*.
-    ///
-    /// The flag is stored in a per-executor column (`bg_allowed` for Claude,
-    /// `bg_codex_allowed` for Codex) as a guard against a leftover pre-v8
-    /// runner claiming a Codex task and running it with Claude — see
-    /// [`crate::executor`]. Everything downstream of this struct sees one
-    /// boolean and never has to know that.
+    /// Computed: opted into unattended runs under the task's executor. Stored per executor
+    /// (`bg_allowed`, `bg_codex_allowed`) so a pre-v8 runner can't run a Codex task with Claude
+    /// (see [`crate::executor`]).
     pub bg_allowed: bool,
     /// Which background agent this task is dispatched to. Foreground dispatch
     /// is always Claude and ignores this.
@@ -273,18 +210,11 @@ pub struct Task {
     /// The speakable reference — rendered `T42`. `None` only for a row written
     /// by a pre-v6 binary and not yet healed by [`backfill_short_ids`].
     pub short_id: Option<i64>,
-    /// Grant a background run a shell, without granting `Edit`/`Write`.
-    ///
-    /// Ignored when `bg_writes_allowed` is set, which already implies a shell.
-    /// Like writes, this makes the run mutation-capable: it requires a git repo
-    /// and is checkpointed first ([`crate::runner::ToolTier`]).
+    /// Shell without `Edit`/`Write` (implied by `bg_writes_allowed`); still mutation-capable, so
+    /// needs a git repo and checkpoint ([`crate::runner::ToolTier`]).
     pub bg_shell_allowed: bool,
-    /// May this task run on a host that is not the machine holding its repo?
-    ///
-    /// Default false, and in a column no pre-v23 binary reads. That is the
-    /// point: standing up a remote host makes nothing newly claimable, because
-    /// every task that already existed says no. See [`crate::routing`] for the
-    /// other half — the host's own capability-generated drain SQL.
+    /// May run on a host without the repo. Default false in a column pre-v23 binaries don't read,
+    /// so adding a remote host claims nothing new. See [`crate::routing`].
     pub bg_remote_allowed: bool,
     /// The machine this task runs on, as a host id; `None` is whichever host
     /// takes unassigned work (`routing`'s module docs).
@@ -293,54 +223,27 @@ pub struct Task {
     /// ([`auto_archive_due`]) unless it needs Chris right then. `None` keeps it
     /// until somebody archives it by hand.
     pub archive_at: Option<String>,
-    /// Comma-separated MCP server NAMES a detached run of this task may reach,
-    /// validated against [`crate::mcp_registry::REGISTRY`].
-    ///
-    /// Empty or `None` grants nothing beyond the `cxtasks` write-back router,
-    /// and that is the design rather than an omission — see the registry's
-    /// module docs. Meaningless for a repo-bound run, which is bounded by its
-    /// repo.
+    /// Comma-separated MCP server names a detached run may reach, validated against
+    /// [`crate::mcp_registry::REGISTRY`]. Empty grants only the `cxtasks` router; meaningless for
+    /// repo-bound runs.
     pub bg_mcp_servers: Option<String>,
-    /// The hand-set HOLD: what this task is waiting on, outside CXTasks.
-    /// Non-NULL means held, and that is independent of `status` (v27) — a
-    /// task can be `in_progress` and waiting on a key at the same time. A held
-    /// task leaves every actionable view and lands in Waiting, exactly like a
-    /// defer date or an armed tripwire ([`not_held_sql`]).
-    ///
-    /// This is the manual/runner reason only. A task blocked by a *dependency*
-    /// is derived from `task_deps` (`deps::blocked_task_ids`), so the two never
-    /// fight over one column; [`blocked_sql`] unions them for the badge.
+    /// The hand-set HOLD (independent of `status`, v27): non-NULL moves the task to Waiting
+    /// ([`not_held_sql`]). Dependency blocks come from `task_deps`; [`blocked_sql`] unions them.
     pub blocked_reason: Option<String>,
-    /// What the **next** background dispatch of this task is for — do the work,
-    /// or audit the last run's handoff.
-    ///
-    /// A one-shot arming, not a durable preference: [`crate::runner`]'s
-    /// `finish_run` resets it to `Work` after a successful run, so nothing may
-    /// treat it as user state that persists across runs. Deliberately absent
-    /// from [`NewTask`] — a task that has never run has nothing to review.
+    /// What the next dispatch is for (work or review). One-shot: `finish_run` resets to `Work`, so
+    /// don't treat it as persistent.
     pub bg_intent: BackgroundIntent,
-    /// Wall clock for a background run of THIS task, in minutes. NULL = use the
-    /// global `timeout_minutes`.
-    ///
-    /// Read through [`crate::runner::timeout_for`], never directly — the
-    /// resolved value is also written onto the run row, because
-    /// [`crate::db::runs::sweep_abandoned`] has to know which clock a run in
-    /// flight was started with (invariant 20).
+    /// Per-task wall clock in minutes (NULL = global `timeout_minutes`). Read via
+    /// [`crate::runner::timeout_for`], which is also written to the run row for
+    /// [`crate::db::runs::sweep_abandoned`] (invariant 20).
     pub bg_timeout_minutes: Option<i64>,
-    /// Token ceiling for ONE background run of this task. NULL = use the global
-    /// `run_token_cap`; `0` disables the ceiling.
-    ///
-    /// Raised together with the clock in practice: a 60-minute Claude run under
-    /// the 25M default dies on tokens around minute 15, so a clock raised alone
-    /// buys almost nothing. Bounds the run, never the day — `daily_token_cap`
-    /// is untouched by this and stays the outer guard (invariant 6).
+    /// Per-run token ceiling (NULL = global `run_token_cap`, 0 disables). Raise with the clock: 25M
+    /// default dies around minute 15 of a 60-minute run. Never raises `daily_token_cap` (invariant
+    /// 6).
     pub bg_run_token_cap: Option<i64>,
-    /// The tripwire spec — `script:<name> [arg]` — or NULL for none.
-    ///
-    /// A CONDITION the task waits for, where `defer_until` is a date. While
-    /// `tripwire_state` is `armed` the task is hidden exactly where a deferred
-    /// one is (invariant 26). Stored normalized (`Tripwire::to_string`), so the
-    /// runner's lease can compare it byte-wise.
+    /// `script:<name> [arg]` or NULL; while `tripwire_state` is `armed` the task is hidden like a
+    /// deferred one (invariant 26). Stored normalized (`Tripwire::to_string`) for byte-wise lease
+    /// comparison.
     pub tripwire: Option<String>,
     /// Re-check cadence in minutes; NULL = manual (only on "check now").
     pub tripwire_every_minutes: Option<i64>,
@@ -359,15 +262,8 @@ pub struct Task {
 }
 
 impl Task {
-    /// True when the task carries an explicit, non-empty `repo_path`.
-    ///
-    /// NOT "can this be dispatched" — foreground dispatch works either way,
-    /// falling back to the user's home directory when this is false
-    /// (`dispatch::resolve_repo_or_home`). This gates project-scoped things
-    /// only: the "⎇ has repo" list marker, "Reveal Repo in Finder" (there's
-    /// nothing to reveal at a fallback root), and the background Queue action.
-    /// Queueing then persists `bg_allowed` as the runner's durable permission
-    /// gate; the button itself is the user's opt-in.
+    /// Has a non-empty `repo_path`. Not "can dispatch" (foreground falls back to home); gates the
+    /// repo marker, "Reveal Repo in Finder" and the background Queue action.
     pub fn is_dispatchable(&self) -> bool {
         self.repo_path
             .as_deref()
@@ -522,11 +418,7 @@ pub fn get_by_short_id(conn: &Connection, short_id: i64) -> Result<Option<Task>,
     }
 }
 
-/// Look a task up by **either** form of reference: `T42` or a raw UUID.
-///
-/// Unfiltered, exactly like [`get`] — restore has to be able to fetch a trashed
-/// task, and "T42" printed in a comment last month should still resolve to
-/// something after the task is archived.
+/// Look up by `T42` or UUID. Unfiltered so trashed or archived tasks still resolve.
 pub fn resolve_ref(conn: &Connection, raw: &str) -> Result<Option<Task>, AppError> {
     match parse_short_ref(raw) {
         Some(n) => get_by_short_id(conn, n),
@@ -534,18 +426,8 @@ pub fn resolve_ref(conn: &Connection, raw: &str) -> Result<Option<Task>, AppErro
     }
 }
 
-/// Give a T-number to every task that lacks one, oldest first.
-///
-/// Called from `schema::initialize` on **every** open, not from inside the v6
-/// gate — see the comment there. Two properties are load-bearing:
-///
-/// * the order is `datetime(created_at), rowid`, so the numbers a backfill hands
-///   out read in the order the tasks were actually captured rather than in
-///   SQLite's storage order;
-/// * the UPDATE is scoped to `short_id IS NULL`, so this can never renumber a
-///   row that already has one. A T-number that changes is worse than no
-///   T-number: every reference written down before the change now points
-///   somewhere else.
+/// Number unnumbered tasks, ordered by `datetime(created_at), rowid`; runs on every `initialize`.
+/// Scoped to `short_id IS NULL` so a T-number never changes.
 pub fn backfill_short_ids(conn: &Connection) -> Result<usize, AppError> {
     let pending: Vec<String> = {
         let mut stmt = conn.prepare(
@@ -559,10 +441,7 @@ pub fn backfill_short_ids(conn: &Connection) -> Result<usize, AppError> {
     };
     let mut assigned = 0usize;
     for id in &pending {
-        // Out of lease: stop, rather than asking again for every remaining row.
-        // This runs on every `initialize`, so a host that has exhausted its
-        // lease would otherwise re-ask once per unnumbered task on every single
-        // process start.
+        // Stop when the lease is exhausted, or every startup asks once per unnumbered task.
         let Some(short) = crate::db::meta::claim_short_id(conn)? else { break };
         assigned += conn.execute(
             "UPDATE tasks SET short_id = ?1 WHERE id = ?2 AND short_id IS NULL",
@@ -579,16 +458,8 @@ pub fn backfill_short_ids(conn: &Connection) -> Result<usize, AppError> {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct NewTask {
-    /// A client-generated id, for a task captured while offline.
-    ///
-    /// **This is what makes an offline capture idempotent**, and it has to come
-    /// from the client. A phone that queues a create and replays it after a
-    /// timeout has no way to know whether the first attempt landed; if the
-    /// server mints the id, the retry makes a duplicate and nothing can tell
-    /// the two apart afterwards. With the id supplied, a repeat create finds
-    /// the existing row and returns it.
-    ///
-    /// `None` means "you pick" — every existing caller.
+    /// Client-supplied id makes offline create idempotent: a retried create returns the existing
+    /// row instead of duplicating. None means the server picks.
     #[serde(default)]
     pub id: Option<String>,
     pub title: String,
@@ -621,10 +492,8 @@ pub struct NewTask {
     pub bg_timeout_minutes: Option<i64>,
     /// Per-task ceiling on ONE run's tokens; None = use the global setting.
     pub bg_run_token_cap: Option<i64>,
-    /// `script:<name> [arg]`. Filed ARMED — the task is hidden until the check
-    /// trips. Validated by grammar here; whether the script exists on this
-    /// host is the MCP's question, because a synced row may name a script only
-    /// one machine has.
+    /// `script:<name> [arg]`, filed ARMED. Grammar checked here; script existence is the MCP's job
+    /// since synced rows may name scripts only one host has.
     pub tripwire: Option<String>,
     /// Cadence in minutes; None = manual. Requires `tripwire`.
     pub tripwire_every_minutes: Option<i64>,
@@ -632,11 +501,8 @@ pub struct NewTask {
     pub tripwire_on_trip: Option<String>,
 }
 
-/// The tripwire fields of a create or an update, resolved TOGETHER.
-///
-/// Returned as the values to store, so `create` and `update` write the same
-/// normalized spec and the same refusals — a floor enforced here is enforced
-/// for the app, the MCP and the server at once.
+/// Tripwire fields resolved together so `create` and `update` enforce the same normalization and
+/// refusals everywhere.
 struct TripwireColumns {
     spec: String,
     every: Option<i64>,
@@ -675,11 +541,8 @@ fn resolve_tripwire(
     }))
 }
 
-/// A monitor re-arms itself when it is completed, so it can't also repeat:
-/// completing a recurring task materializes a NEW instance, and that instance
-/// carries no tripwire (one-shot across recurrence, invariant 26). The check
-/// would end on the first completion — the exact failure a monitor exists to
-/// prevent. Refused at write time, on create and update alike.
+/// Monitors can't recur: completion creates an instance with no tripwire (invariant 26), ending the
+/// check.
 fn refuse_recurring_monitor(on_trip: Option<&str>, recurrence: Option<&str>) -> Result<(), AppError> {
     let monitor = on_trip.is_some() && OnTrip::from_db(on_trip).is_standing();
     let repeats = recurrence.map(str::trim).is_some_and(|r| !r.is_empty());
@@ -693,10 +556,8 @@ fn refuse_recurring_monitor(on_trip: Option<&str>, recurrence: Option<&str>) -> 
     Ok(())
 }
 
-/// A run watch (`OnTrip::Run`) starts a background run on every trip, so it
-/// is refused on a task that could never run: one with no repo, or with
-/// background runs off. Refused at write time rather than discovered at the
-/// first trip, when the event it was meant to act on is already waiting.
+/// Refuse a run watch on a task that could never run (no repo or background off), rather than
+/// failing at first trip.
 fn refuse_unrunnable_watch(
     on_trip: Option<&str>,
     repo_path: Option<&str>,
@@ -723,13 +584,8 @@ fn refuse_unrunnable_watch(
     Ok(())
 }
 
-/// Clamp a per-task run budget to the same bounds the global settings use, or
-/// reject it as a named error.
-///
-/// Silently clamping is right for a *stored setting* the user can see and
-/// re-edit; it is wrong here, because the caller is usually an agent that will
-/// never look again. "60000 minutes was quietly stored as 120" reads exactly
-/// like it worked. So an out-of-range value is refused and says the range.
+/// Out-of-range run budgets are refused, not clamped: agents never look again, and clamping reads
+/// as success.
 fn validate_run_budget(
     timeout_minutes: Option<i64>,
     run_token_cap: Option<i64>,
@@ -793,10 +649,7 @@ pub fn create(conn: &Connection, new: &NewTask) -> Result<Task, AppError> {
         .priority
         .unwrap_or(PRIORITY_LOWEST)
         .clamp(PRIORITY_HIGHEST, PRIORITY_LOWEST);
-    // A client-supplied id makes this idempotent: if that row already exists,
-    // the caller is retrying a create whose response it never saw, and the
-    // right answer is the row it already made — not a second one. Returning
-    // early also skips the project/repo side effects, which have already run.
+    // An existing client-supplied id means a retry: return that row and skip side effects.
     if let Some(supplied) = new.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(existing) = get(conn, supplied)? {
             log::info!("create_task replayed for {supplied}; returning the existing row");
@@ -812,43 +665,21 @@ pub fn create(conn: &Connection, new: &NewTask) -> Result<Task, AppError> {
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let project = new.project.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    // Give the project independent existence the moment a task references it.
-    // The v4 migration backfilled `projects` once and nothing maintains it
-    // since, so without this a project created by the MCP — every `/task` and
-    // every `/breakdown` — has no sidebar entry and no row on the GSD board,
-    // while its tasks sit there filed under a name the app doesn't know about.
+    // Ensure the project row exists, or MCP-created projects get no sidebar entry or board row.
     if let Some(p) = project {
         crate::db::projects::ensure_exists(conn, p)?;
     }
 
-    // A task filed into a project INHERITS that project's primary repo.
-    //
-    // Resolution runs both directions (invariant 17), and until now only one of
-    // them was wired anywhere durable: path → project happens inside `file_task`,
-    // while project → path lived exclusively in the detail pane's project field.
-    // So a task that got its project any other way — the quick-add bar's
-    // `#pocketbuddy`, an explicit `project` on `file_task`, a subtask, a
-    // `/breakdown` phase — was created with a blank workspace even though the
-    // mapping to answer it was sitting in `project_repos`. The launch console
-    // then reads "Needs repo" for a project whose repo the app knows.
-    //
-    // Only ever fills a BLANK: an explicit `repo_path` is a deliberate choice
-    // (the iOS half of a project is picked on purpose) and outranks the default.
+    // A filed task inherits the project's primary repo when `repo_path` is blank (invariant 17);
+    // an explicit path wins.
     let explicit_repo = new.repo_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let repo_path = match (explicit_repo, project) {
         (None, Some(p)) => crate::db::projects::primary_repo(conn, p)?,
         _ => explicit_repo.map(str::to_string),
     };
 
-    // Claimed BEFORE the insert and outside any transaction. If the insert then
-    // fails the number is simply skipped — see `meta::claim_short_id` on why a
-    // gap is acceptable and a reuse is not.
-    //
-    // `None` means this host has burned its whole T-number lease while offline.
-    // It binds as NULL, the task is created anyway, and `backfill_short_ids`
-    // numbers it once a lease arrives. Refusing to create the task instead
-    // would let a lapsed lease block capture, which is a far worse failure than
-    // a task that is briefly unaddressable as "T42".
+    // Claim before insert, outside any transaction: gaps are fine, reuse isn't. `None` (lease
+    // exhausted offline) still creates the task; `backfill_short_ids` numbers it later.
     let short_id = crate::db::meta::claim_short_id(conn)?;
 
     // New tasks sort to the top of their bucket.
@@ -930,16 +761,8 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<Task>, AppError> {
     }
 }
 
-/// Subtasks of `parent_id`, **matching the parent's own trash/archive state**.
-///
-/// A live parent shows only live children. A parent sitting in the Trash shows
-/// the children that went in with it — which is what makes the detail pane an
-/// honest preview of what restoring will bring back. Filtering these to `LIVE`
-/// instead would render every trashed parent as childless and make a restore
-/// look like it resurrected work from nowhere.
-///
-/// `IS` rather than `=` because both sides are usually NULL, and `NULL = NULL`
-/// is NULL, not true — the null-safe comparison is the whole trick here.
+/// Children matching the parent's trash/archive state, so a trashed parent previews what restore
+/// brings back. `IS` because batch values are usually NULL.
 pub fn list_children(conn: &Connection, parent_id: &str) -> Result<Vec<Task>, AppError> {
     let sql = format!(
         "SELECT {COLUMNS} FROM tasks
@@ -959,45 +782,19 @@ pub fn list_children(conn: &Connection, parent_id: &str) -> Result<Vec<Task>, Ap
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
-    /// **What is left to file**: open work with no home and no date — no
-    /// project, no view section, no due date — that is not held, not in
-    /// flight and not a decision. Deliberately NOT `status = 'inbox'`.
-    ///
-    /// Triage is *"give it a home or a date"*, and either one takes a task out.
-    /// A home is a project or one of the view-level sections (Personal,
-    /// Backlog); a date is a due date. Filed-but-undated work is not lost by
-    /// leaving: it is actionable, so Open lists it, and so does its project.
-    ///
-    /// This used to be "every unscheduled task", with the badge counting only
-    /// the project-less subset — two definitions of "triaged" (a date, for the
-    /// list; a project, for the badge), so the header read 7 over a badge of 4
-    /// and three filed tasks sat in the Inbox forever. One predicate now, and
-    /// the badge is its length (see [`view_counts`]).
-    ///
-    /// `inbox` → `todo` still buys nothing: no view and no query that hands out
-    /// work distinguishes the two — see [`next_task`].
+    /// Open work with no home and no date (not held, running or a decision); NOT `status =
+    /// 'inbox'`. A project, a view section (Personal, Backlog) or due date triages it. The badge is
+    /// its length ([`view_counts`]).
     Inbox,
     /// Due (or overdue) by end of the local day, not deferred, not closed.
     Today,
-    /// Held back by something that has to HAPPEN first: a start date, an
-    /// armed tripwire, an open blocker, or a hand-set `blocked` status. The
-    /// question this view answers is "what am I waiting on, and since when" —
-    /// which no other view asks, and since Upcoming was retired it is the ONE
-    /// "not yet" list. Gate: [`waiting_sql`]. Ordered oldest-first, because
-    /// age is the thing to read here.
-    ///
-    /// The `upcoming` alias is wire compatibility, not a second name: three
-    /// binaries, a server and a phone don't upgrade in lockstep, so an
-    /// un-updated client asking for the retired view gets these rows instead
-    /// of a deserialize error.
+    /// Held by a start date, armed tripwire, open blocker or hand-set block; oldest-first. Gate:
+    /// [`waiting_sql`].
+    /// The `upcoming` alias keeps un-updated clients from failing to deserialize.
     #[serde(alias = "upcoming")]
     Waiting,
-    /// Open and actionable RIGHT NOW: not closed and not HELD — nothing has to
-    /// happen before it can be started. The sidebar's "Open" view. A future
-    /// due date does not disqualify a task: a deadline says when work is due,
-    /// not when it may begin, and hiding deadline work until the day it lands
-    /// is how a due date turns into a surprise. The whole difference from
-    /// [`View::All`] is the hold, which is what [`View::Waiting`] lists.
+    /// Open and not HELD; a future due date doesn't disqualify, since it's a deadline.
+    /// [`View::All`] minus the hold.
     Open,
     /// Everything open, held rows included. No sidebar row since the Open
     /// split — this is what a project drill-down and the GSD board query,
@@ -1012,13 +809,8 @@ pub enum View {
     Trash,
     /// Deliberately set aside. Never purged, always restorable.
     Archive,
-    /// Every STANDING tripwire ([`MONITOR_SQL`]) on the board, done ones
-    /// included, because a handled monitor is still being checked. Its own
-    /// view because a monitor is standing infrastructure, not a todo: a fired
-    /// one asks "read the report and decide", every day or every week, and
-    /// mixed into the Inbox it taught Chris to skim past both kinds. Fired
-    /// rows (tripped or errored) float to the top by the shared armed-sinks
-    /// rule; the badge counts only those (see [`ViewCounts::monitors`]).
+    /// All standing tripwires ([`MONITOR_SQL`]), done ones included since they're still checked.
+    /// Separate from Inbox so fired reports aren't skimmed; badge counts fired ones only.
     Monitors,
 }
 
@@ -1050,10 +842,8 @@ pub struct ListFilters {
 /// naive local wall-clock so it compares against `datetime(col,'localtime')`.
 pub(crate) const TOMORROW_LOCAL: &str = "datetime(date('now','localtime'), '+1 day')";
 
-/// The DATE half of the waiting predicate: the start date has passed (or was
-/// never set). Both operands wrapped per invariant 1. The runner's `list_due`
-/// uses this half alone, because a tripwire is not evaluated until its date
-/// passes — the date gate comes first.
+/// Date half of waiting. `list_due` uses it alone since tripwires aren't evaluated before their
+/// date.
 pub const DEFER_PASSED: &str = "(defer_until IS NULL OR datetime(defer_until) <= datetime('now'))";
 
 /// The CONDITION half: no tripwire, or one that has already tripped or broken.
@@ -1061,23 +851,12 @@ pub const DEFER_PASSED: &str = "(defer_until IS NULL OR datetime(defer_until) <=
 /// task, because a check that cannot run must never keep work out of sight.
 pub const TRIPWIRE_NOT_ARMED: &str = "(tripwire_state IS NULL OR tripwire_state <> 'armed')";
 
-/// The tag that marks a task as a DECISION — a question only Chris can
-/// answer, not work an agent can do. A convention on `tags`, not a column
-/// (invariant 29): it needs no migration, it syncs with the row, an agent can
-/// set it with `tag_task`, and removing the tag is the whole undo. What the
-/// tag CHANGES is behaviour: Today shows it, Inbox does not, `next_task` and
-/// both runner claim paths skip it, and the background queue refuses it.
+/// Tag marking a DECISION only Chris can answer (convention, not column, invariant 29). Today shows
+/// it, Inbox doesn't; `next_task` and runner claims skip it, and background queueing refuses it.
 pub const DECISION_TAG: &str = "decision";
 
-/// The tag that keeps a fired MONITOR fired until Chris completes it. Same
-/// convention as [`DECISION_TAG`]: a tag, not a column (invariant 29).
-///
-/// Without it a tripped monitor keeps being checked and clears itself the
-/// first time its check comes back false — right for a STATE check (disk
-/// space, a version, a service running), where false means "fixed". Wrong for
-/// an EVENT check (a new email, a nightly report), where the next check is
-/// false because nothing NEW happened, and clearing would hide the finding
-/// before anyone read it. Those carry this tag.
+/// Keeps a fired MONITOR fired until completed. For EVENT checks (email, nightly report), where the
+/// next false only means nothing new and would hide unread findings.
 pub const STICKY_TAG: &str = "sticky";
 
 /// Row-side predicate: the task carries [`STICKY_TAG`].
@@ -1103,20 +882,10 @@ pub fn not_decision_sql() -> String {
     format!("NOT {}", is_decision_sql())
 }
 
-/// **Waiting**: held back by something other than a lack of time — a start
-/// date, an armed tripwire, an open blocker, or a hand-set `blocked` status.
-/// [`View::Waiting`]'s gate and `FilterSpec.waiting`'s, shared so the sidebar
-/// row and the MCP facet cannot disagree about what "waiting" means.
-///
-/// Distinct from [`planned_sql`]: a task due next week is planned, not
-/// waiting — nothing has to happen before it can start. The blocker half
-/// follows `deps`' rule (invariant 10): a trashed or archived blocker no
-/// longer holds anything.
-///
-/// `COALESCE` on the tripwire state is load-bearing: this predicate is also
-/// used NEGATED (`FilterSpec.waiting = false`), and `NULL = 'armed'` is NULL,
-/// not false — so `NOT (… OR NULL …)` is NULL and a task with no tripwire
-/// would vanish from "not waiting". The test for the false direction found it.
+/// Held by date, tripwire, open blocker or written block, shared by [`View::Waiting`] and
+/// `FilterSpec.waiting`. Unlike [`planned_sql`] includes blockers (invariant 10).
+/// `COALESCE` on tripwire state is required because this is negated; NULL would drop tasks without
+/// tripwires.
 pub fn waiting_sql() -> String {
     format!(
         "({} OR ({TRIPWIRE_ARMED} AND NOT {HEALTH_WARNING_SQL}) OR {})",
@@ -1125,10 +894,7 @@ pub fn waiting_sql() -> String {
     )
 }
 
-/// **Unfiled**: no project and no view-level section — the half of the
-/// Inbox predicate that says "has no home". A project counts whatever its
-/// state; a section counts only if it exists and groups a VIEW, because that
-/// is the only kind of section a project-less row can be seen under.
+/// No project and no view-level section (the only section a project-less row is seen under).
 pub const UNFILED_SQL: &str = "(COALESCE(TRIM(project), '') = '' \
      AND NOT EXISTS (SELECT 1 FROM sections cxu_s \
                       WHERE cxu_s.id = tasks.section_id AND cxu_s.project IS NULL))";
@@ -1139,15 +905,8 @@ pub const UNFILED_SQL: &str = "(COALESCE(TRIM(project), '') = '' \
 pub const DEFERRED_SQL: &str =
     "(defer_until IS NOT NULL AND datetime(defer_until) > datetime('now'))";
 
-/// The CONDITION half: a tripwire still waiting on its condition. The
-/// `COALESCE` is load-bearing for the same reason it always was — this is used
-/// NEGATED (`waiting: false`, and now `exclude_waiting`), and `NULL = 'armed'`
-/// is NULL, so a task with no tripwire would vanish from "not waiting".
-///
-/// An armed check holds a task only while its work has not started: a task
-/// that is queued, running or waiting for review is past the "not yet" the
-/// check stands for. That is what keeps a run watch's result on Today while
-/// its tripwire is already watching for the next event (`OnTrip::Run`).
+/// Armed tripwire holding a task whose work hasn't started; queued, running or review tasks are
+/// past it, so run-watch results stay on Today. `COALESCE` matters because this is negated.
 pub const TRIPWIRE_ARMED: &str = "(COALESCE(tripwire_state, '') = 'armed' \
      AND status NOT IN ('in_progress', 'queued', 'in_review'))";
 
@@ -1156,18 +915,13 @@ pub const TRIPWIRE_ARMED: &str = "(COALESCE(tripwire_state, '') = 'armed' \
 pub const MONITOR_SQL: &str =
     "(tripwire IS NOT NULL AND COALESCE(tripwire_on_trip, '') IN ('monitor', 'run'))";
 
-/// **A surfaced tripwire**: ANY tripwire — monitor or one-shot — whose check
-/// tripped or broke. Today lists these and the Inbox leaves them out. A trip
-/// is the moment the task asked to come back, so it belongs where Chris looks
-/// for what needs him now, not in the pile still waiting to be filed; an
-/// undated one-shot (T682, a P1 security patch) otherwise landed in the Inbox.
+/// Any tripped or errored tripwire: Today lists it and Inbox leaves it out, since a trip asks for
+/// attention now.
 pub const SURFACED_TRIPWIRE_SQL: &str = "(tripwire IS NOT NULL \
      AND COALESCE(tripwire_state, '') IN ('tripped', 'error'))";
 
-/// The BLOCKER half: held by a written reason or by an open dependency. Both,
-/// because both draw the row's blocked badge — a "Blocked" filter that matched
-/// only one of them would disagree with what is on screen. Follows deps' rule
-/// (invariant 10): a trashed or archived blocker holds nothing.
+/// Held by written reason or open dependency; both draw the blocked badge. Trashed or archived
+/// blockers hold nothing (invariant 10).
 pub fn blocked_sql() -> String {
     format!("(blocked_reason IS NOT NULL OR {})", dep_blocked_sql())
 }
@@ -1185,26 +939,14 @@ fn dep_blocked_sql() -> String {
     )
 }
 
-/// **Not deferred**: the date has passed AND no tripwire is armed. The literal
-/// is the conjunction of [`DEFER_PASSED`] and [`TRIPWIRE_NOT_ARMED`] (a `const`
-/// cannot `format!`); `not_deferred_is_the_two_halves` pins that.
-///
-/// Since v27 this is only HALF of "allowed to be worked" — [`not_held_sql`] is
-/// the whole of it. Reach for this one only where a blocker genuinely does not
-/// apply (the tripwire lane's own gate).
+/// Date passed AND no tripwire armed (literal pinned by `not_deferred_is_the_two_halves`). Only
+/// HALF of workable; use [`not_held_sql`] unless a blocker doesn't apply (tripwire lane).
 pub const NOT_DEFERRED: &str = "((defer_until IS NULL OR datetime(defer_until) <= datetime('now')) \
      AND (tripwire_state IS NULL OR tripwire_state <> 'armed' \
           OR status IN ('in_progress', 'queued', 'in_review')))";
 
-/// **Not held**: the exact complement of [`waiting_sql`], and the one predicate
-/// every actionable surface carries — Inbox, Today, Open, `next_task`, the
-/// decision strip, the board. No hold of any kind: the date has passed, no
-/// tripwire is armed, no reason is written, and nothing open is in the way.
-///
-/// That last clause is what v27 added. Dependency-blocking used to be subtracted
-/// in Rust by `next_task` and the runner alone, so Open and Today still listed
-/// a task whose blocker was open and merely painted a badge on it. A hold is a
-/// hold: a task you cannot start does not belong in the list of things to start.
+/// Exact complement of [`waiting_sql`], carried by every actionable surface: no date, tripwire,
+/// reason or open blocker hold (blockers since v27).
 pub fn not_held_sql() -> String {
     format!(
         "(({NOT_DEFERRED} OR ({DEFER_PASSED} AND {HEALTH_WARNING_SQL})) AND blocked_reason IS NULL AND NOT {})",
@@ -1212,30 +954,14 @@ pub fn not_held_sql() -> String {
     )
 }
 
-/// **Actionable right now**: not held. [`View::Open`]'s gate, exported so
-/// `projects::board` counts the same thing the sidebar shows — two
-/// hand-written copies would let the board and the view disagree about one
-/// project, which is exactly the kind of drift that reads as a broken count
-/// rather than as two queries.
-///
-/// It used to carry a date gate too (`not_due_later_sql`, now deleted), which
-/// hid every future-dated task from the one list that answers "what could I
-/// pick up". A due date is a DEADLINE, not a start date — the thing that says
-/// "not yet" is `defer_until`, and `next_task` never honoured the date gate in
-/// the first place. Open now agrees with it.
+/// Actionable: not held. Shared by [`View::Open`] and `projects::board` so counts agree. No
+/// due-date gate: `defer_until` says "not yet".
 pub fn actionable_sql() -> String {
     not_held_sql()
 }
 
-/// **Planned**: deferred into the future, or waiting on an armed tripwire —
-/// the board's "planned" count, and the only surviving caller of this
-/// predicate now that the `Upcoming` view is gone.
-///
-/// It used to include "due on a later day", which is what made the retired
-/// view overlap Waiting almost exactly while hiding deadline work from Open.
-/// What remains is [`waiting_sql`] minus its blocker half — a blocker is
-/// something to chase, not something planned. It kept its own name because the
-/// board's `planned_count` field is decoded non-optionally by the iOS client.
+/// Deferred or armed: [`waiting_sql`] minus blockers. Name kept because iOS decodes `planned_count`
+/// non-optionally.
 pub fn planned_sql() -> String {
     format!("({DEFERRED_SQL} OR ({TRIPWIRE_ARMED} AND NOT {HEALTH_WARNING_SQL}))")
 }
@@ -1248,18 +974,9 @@ pub(crate) fn closed_list() -> String {
         .join(", ")
 }
 
-/// **The task gets a row of its own** in a list, instead of rendering nested in
-/// its parent's detail pane: it is top-level, or it is still OPEN and its
-/// parent no longer is (done, archived or trashed).
-///
-/// The second half is not a nicety. An open step under a finished parent used
-/// to be on no list at all, while the board went on counting it: 21 tasks sat
-/// unseen that way, and a project read "1" over an empty list. Finished steps
-/// stay nested, so Done does not fill up with them.
-///
-/// The one spelling of the rule. The list, the project and tag badges, the
-/// board's counts and `next_task` all use it, so a badge cannot count a row its
-/// list hides. `table` is the name or alias `tasks` has in the calling query.
+/// A task gets its own row if top-level, or open with a parent that's done, archived or trashed
+/// (else it appears on no list). Used by list, badges, board counts and `next_task`. `table` is the
+/// query's `tasks` alias.
 pub fn own_row_sql(table: &str) -> String {
     let closed = closed_list();
     format!(
@@ -1273,14 +990,8 @@ pub fn own_row_sql(table: &str) -> String {
     )
 }
 
-/// The WHERE fragments that ARE this view — its identity, and nothing a chip
-/// could sensibly remove.
-///
-/// Deliberately does **not** include the `status NOT IN ('done')` that six of
-/// these views used to carry inline. That was never part of what "Today" means;
-/// it is a default the caller applies and the filter strip renders as a
-/// removable chip (invariant 21). `Done` and `InReview` keep their status
-/// predicate, because there the status IS the view.
+/// Fragments that ARE the view. No `status NOT IN ('done')` default: callers apply it as a
+/// removable chip (invariant 21); `Done`/`InReview` keep status predicates.
 pub(crate) fn view_where(view: View) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     // Trashed and archived tasks are invisible to every view but their own.
@@ -1302,10 +1013,8 @@ pub(crate) fn view_where(view: View) -> Vec<String> {
             // of sight until released; same rule as Today, same `datetime()` on
             // both operands (invariant 1).
             parts.push(not_held_sql());
-            // A dated task has been triaged — that is what a date IS — so it
-            // belongs to Today or Open, not to the list of things still to
-            // think about. A null test, not a comparison, so invariant 1
-            // doesn't apply.
+            // A dated task is triaged, so it leaves Inbox. A null test, so invariant 1 doesn't
+            // apply.
             parts.push("due_at IS NULL".into());
             // …and so has a task with a HOME: a project, or one of the
             // view-level sections (`sections.project IS NULL` — Personal,
@@ -1326,12 +1035,8 @@ pub(crate) fn view_where(view: View) -> Vec<String> {
         View::Today => {
             // Not held — deferred, armed, or blocked…
             parts.push(not_held_sql());
-            // …and due before tomorrow's local midnight (overdue included), or
-            // already actively in flight.
-            // …or a decision awaiting Chris (`DECISION_TAG`): undated, but
-            // "today" in the sense that matters — nothing else can move it.
-            // …or any tripwire that tripped or broke (a fired monitor, or a
-            // one-shot whose condition came true): it is waiting on him now.
+            // Due before tomorrow's local midnight (overdue included) or in flight, a decision
+            // awaiting Chris (`DECISION_TAG`), or any tripped/broken tripwire.
             parts.push(format!(
                 "((due_at IS NOT NULL AND datetime(due_at,'localtime') < {TOMORROW_LOCAL})
                   OR status IN ('in_progress','queued','in_review')
@@ -1367,10 +1072,7 @@ pub(crate) fn view_where(view: View) -> Vec<String> {
     parts
 }
 
-/// True for the views whose own status predicate IS the view, so a caller must
-/// not add the "leave finished work out" default on top — `status IN ('done')`
-/// AND `status NOT IN ('done')` is an empty list with nothing on screen to
-/// explain it.
+/// Views whose status predicate IS the view: adding the closed-work default would empty them.
 pub(crate) fn view_owns_status(view: View) -> bool {
     matches!(
         view,
@@ -1378,12 +1080,8 @@ pub(crate) fn view_owns_status(view: View) -> bool {
     )
 }
 
-/// This view's sort keys, minus the section grouping (which the caller
-/// prepends, and only under the default sort).
-///
-/// Trash and Archive sort by when they were set aside, newest first — the
-/// question there is "what did I just delete", never "what's most urgent".
-/// Both operands of a datetime comparison get wrapped per the module rule.
+/// View sort keys without section grouping. Trash and Archive sort newest set aside first; wrap
+/// both datetime operands.
 pub(crate) fn view_default_order(view: Option<View>) -> &'static str {
     match view {
         Some(View::Trash) => "datetime(deleted_at) DESC, datetime(created_at) DESC",
@@ -1403,13 +1101,8 @@ pub(crate) fn view_default_order(view: Option<View>) -> &'static str {
 pub(crate) const SECTION_ORDER: &str = "(section_id IS NULL) ASC, \
      COALESCE((SELECT sort_order FROM sections s WHERE s.id = tasks.section_id), 0) ASC";
 
-/// A view's task list.
-///
-/// **An adapter over [`db::search::filtered`], which is the one query builder**
-/// (invariant 21). It exists because the view/project/tag shape is what the
-/// MCP, `view_counts` and the older callers already speak; everything it does
-/// is expressed as a `FilterSpec`, so a facet can never mean one thing here and
-/// another in the filter strip.
+/// A view's task list, an adapter over [`db::search::filtered`], the one query builder (invariant
+/// 21).
 pub fn list(conn: &Connection, filters: &ListFilters) -> Result<Vec<Task>, AppError> {
     let view = filters.view.unwrap_or(View::All);
     let spec = crate::db::search::FilterSpec {
@@ -1442,18 +1135,9 @@ pub fn list(conn: &Connection, filters: &ListFilters) -> Result<Vec<Task>, AppEr
 /// order. Deferred, blocked, closed and review-pending tasks are excluded.
 pub fn next_task(conn: &Connection, project: Option<&str>) -> Result<Option<Task>, AppError> {
     let closed = closed_list();
-    // A held task — blocked by a dependency, by a written reason, by a date or
-    // a tripwire — is not actionable, so handing it back as "what to work on"
-    // is actively wrong: you'd start it and immediately discover you can't.
-    // Open also surfaces independent health warnings, so retain the strict
-    // armed gate here: showing a broken watcher is not permission to do work.
-    //
-    // `in_review` is the same wrongness from the other end: the work is DONE
-    // and waiting on a human, so a picker handed one either redoes finished
-    // work or flips it to in_progress and destroys the review state. It stays
-    // OUT of CLOSED_STATUSES, which is deliberately one member (see the v12
-    // migration) and feeds every count and view — this is a statement about
-    // what is actionable, which is this query's business alone.
+    // Skip held tasks, keeping the strict armed gate (a broken watcher isn't permission to work).
+    // Skip `in_review` too (done, awaiting a human), but it stays out of CLOSED_STATUSES, which
+    // feeds counts and views.
     let mut sql = format!(
         "SELECT {COLUMNS} FROM tasks
          WHERE {LIVE}
@@ -1495,10 +1179,8 @@ pub fn next_task(conn: &Connection, project: Option<&str>) -> Result<Option<Task
     }
 }
 
-/// Every open decision awaiting a human: live, not closed, not deferred, and
-/// carrying [`DECISION_TAG`]. What the MCP's `next_task` appends when it hands
-/// an agent something else, so a session that asks "what next" also learns
-/// what only Chris can move.
+/// Open decisions (live, not closed or deferred, [`DECISION_TAG`]), appended by MCP `next_task` so
+/// agents learn what only Chris can move.
 pub fn open_decisions(conn: &Connection) -> Result<Vec<Task>, AppError> {
     let closed = closed_list();
     let sql = format!(
@@ -1549,12 +1231,8 @@ pub fn list_projects(conn: &Connection) -> Result<Vec<ProjectSummary>, AppError>
 pub struct ViewCounts {
     pub inbox: i64,
     pub today: i64,
-    /// **Legacy, and kept on the wire on purpose.** The Upcoming view is gone;
-    /// this field is now a copy of `waiting`. The iOS client decodes it
-    /// non-optionally, so dropping the key would make every `view_counts`
-    /// response fail to parse there — freezing its Today screen and making
-    /// Settings report the Mac unreachable, with nothing erroring on this
-    /// side. Remove it once the phone has shipped without it.
+    /// Legacy copy of `waiting`: iOS decodes `upcoming` non-optionally, so dropping it breaks
+    /// `view_counts` there. Remove once the phone ships without it.
     pub upcoming: i64,
     pub waiting: i64,
     pub in_review: i64,
@@ -1598,12 +1276,7 @@ pub fn view_counts(conn: &Connection) -> Result<ViewCounts, AppError> {
         }
     }
     Ok(ViewCounts {
-        // The Inbox view's length, like every other badge. It used to filter
-        // the view's rows down to the project-less ones, because the view held
-        // every UNDATED task and a badge counting that never reached zero. The
-        // view now holds only what is left to file (see `View::Inbox`), so the
-        // badge and the header are one number and draining the Inbox means
-        // exactly what the badge says: give each row a home or a date.
+        // The Inbox view's length, so badge and header agree (see `View::Inbox`).
         inbox: count(View::Inbox)?,
         today: today_rows.len() as i64,
         overdue,
@@ -1634,16 +1307,9 @@ where
     Deserialize::deserialize(de).map(Some)
 }
 
-/// **Absent = leave alone, explicit `null` = clear.** That distinction is the
-/// entire contract of this type, and it survives serialization only because
-/// every field carries `skip_serializing_if`.
-///
-/// Without it a derived `Serialize` emits `null` for `None`, which the
-/// deserializer reads back as `Some(None)` — "clear this column". A patch
-/// round-tripped through JSON would then wipe every field the caller did not
-/// set. `api::dispatch` round-trips patches by construction, so this is not
-/// hypothetical; `a_patch_survives_a_json_round_trip_without_clearing_anything`
-/// is what keeps it honest.
+/// Absent = leave alone, explicit `null` = clear. `skip_serializing_if` on every field is required:
+/// otherwise a JSON round trip (as `api::dispatch` does) sends `null` and wipes unset fields. See
+/// `a_patch_survives_a_json_round_trip_without_clearing_anything`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TaskPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1670,23 +1336,15 @@ pub struct TaskPatch {
     pub prompt: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bg_allowed: Option<bool>,
-    /// Switch which agent runs this task in the background.
-    ///
-    /// Not independent of `bg_allowed` or `model`: see [`update`], where all
-    /// three are resolved together because the enabled flag lives in an
-    /// executor-specific column and a model name is only meaningful to the
-    /// executor it was chosen for.
+    /// Background executor. Resolved with `bg_allowed` and `model` in [`update`], since the flag
+    /// column and model are executor-specific.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bg_executor: Option<BackgroundExecutor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bg_writes_allowed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bg_shell_allowed: Option<bool>,
-    /// May this task leave the machine that holds its repo?
-    ///
-    /// A plain `Option<bool>` and not `Option<Option<bool>>`: the column is
-    /// `NOT NULL DEFAULT 0`, so there is no "clear it" state distinct from
-    /// setting it false.
+    /// Plain `Option<bool>`: the column is `NOT NULL DEFAULT 0`, so there's no clear state.
     pub bg_remote_allowed: Option<bool>,
     /// `Some("")` clears the list; absent leaves it alone.
     pub bg_mcp_servers: Option<String>,
@@ -1701,28 +1359,15 @@ pub struct TaskPatch {
     pub model: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
     pub section_id: Option<Option<String>>,
-    /// The hand-set hold: what the task is waiting on. `Some(Some(reason))`
-    /// holds it, `Some(None)` (or an empty string) releases it, absent leaves
-    /// it alone. Independent of `status` since v27, with two exceptions
-    /// [`update`] applies for the caller: entering `done` releases it (a closed
-    /// task holds nothing), and entering `queued` releases it, because the
-    /// runner is what writes most of these ("Background run refused: …") and
-    /// re-queueing IS the un-park gesture — a reason left behind would keep the
-    /// task out of the drain forever.
+    /// Hand-set hold: `Some(Some(reason))` holds, `Some(None)` or empty releases, absent leaves it.
+    /// [`update`] releases it on `done` (nothing held) and `queued` (re-queueing un-parks).
     #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<Option<String>>,
-    /// Arm the next background dispatch as work or as a review.
-    ///
-    /// A plain `Option`, not a `double_option`: the column is `NOT NULL`, so
-    /// there is no "clear it" state to express — same as `bg_executor`.
-    /// Resolved on its own in [`update`], deliberately NOT swept into the joint
-    /// executor/flag/model block; see the comment there.
+    /// Work or review. Plain `Option` since `NOT NULL`; resolved alone in [`update`], not in the
+    /// executor block.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bg_intent: Option<BackgroundIntent>,
-    /// Per-task wall clock in minutes. Explicit `null` clears the override and
-    /// returns the task to the global setting, so this is a `double_option`
-    /// like `model` — "leave it alone" and "put it back on the default" are
-    /// different requests and a plain `Option` cannot say the second.
+    /// Per-task wall clock; `double_option` so `null` returns to the global default.
     #[serde(default, deserialize_with = "double_option", skip_serializing_if = "Option::is_none")]
     pub bg_timeout_minutes: Option<Option<i64>>,
     /// Per-task ceiling on ONE run's tokens. `double_option` for the reason
@@ -1795,11 +1440,7 @@ impl TaskPatch {
     }
 }
 
-/// Two project names that mean the same project.
-///
-/// Matches how the database compares them — `project_repos` and `sections` both
-/// join `COLLATE NOCASE`, and `projects::normalize` collapses inner whitespace —
-/// so "Artist  Advisory" and "artist advisory" can't be read as a move.
+/// Compare project names as the database does (NOCASE, inner whitespace collapsed).
 fn eq_name(a: &str, b: &str) -> bool {
     crate::db::projects::normalize(a).to_lowercase()
         == crate::db::projects::normalize(b).to_lowercase()
@@ -1839,11 +1480,8 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
         }
     };
 
-    // The same shape for nullable INTEGER columns. A separate closure rather
-    // than a generic one because the text version's "empty string → NULL"
-    // cleaning is exactly wrong here: `0` is a meaningful value for
-    // `bg_run_token_cap` (it disables the ceiling) and must never be treated as
-    // absent.
+    // Separate from the text version: its empty-to-NULL cleaning is wrong here, since `0` disables
+    // `bg_run_token_cap`.
     let push_opt_i64 = |sql: &'static str,
                         value: &Option<Option<i64>>,
                         sets: &mut Vec<&str>,
@@ -1862,16 +1500,8 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
         binds.push(Box::new(title.to_string()));
     }
     push_opt("body = ?", &patch.body, &mut sets, &mut binds);
-    // ── status, and the hold that rides beside it ──────────────────────────
-    //
-    // Since v27 `blocked_reason` is a HOLD, not the written half of a status:
-    // it is set and cleared on its own, and `status` says how far along the
-    // work is regardless. Two transitions still release it for the caller,
-    // because leaving it behind produces a state nobody meant: `done` (a
-    // closed task waits on nothing — and a recurrence's next instance must
-    // not inherit the hold) and `queued` (most reasons are the runner's own
-    // "Background run refused: …"; re-queueing is the un-park gesture, and a
-    // reason left in place would keep the task out of the drain forever).
+    // `blocked_reason` is a HOLD (v27) set and cleared independently of `status`, except `done`
+    // releases it (recurrence mustn't inherit it) and `queued` releases it (re-queueing un-parks).
     let mut closing = false;
     if let Some(raw) = patch.status.as_deref() {
         let status = normalize_status(raw).ok_or_else(|| invalid_status(raw))?;
@@ -1905,16 +1535,8 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
         binds.push(Box::new(priority.clamp(PRIORITY_HIGHEST, PRIORITY_LOWEST)));
     }
     push_opt("project = ?", &patch.project, &mut sets, &mut binds);
-    // ── project → workspace, the other half of invariant 17 ──────────────────
-    //
-    // Setting a project inherits its primary repo, exactly as `create` does, so
-    // every route that files a task into a project agrees: the quick-add bar, a
-    // row dragged onto a project group in `TaskList`, `update_task`, and the
-    // detail pane's project field (which no longer resolves this itself).
-    //
-    // Skipped entirely when the same patch carries `repo_path` — an explicit
-    // workspace is the caller's decision, and it would also mean two
-    // `repo_path = ?` fragments in one SET list.
+    // Setting a project inherits its primary repo like `create` (invariant 17), skipped when the
+    // patch carries `repo_path`.
     if patch.repo_path.is_none() {
         if let Some(Some(raw)) = &patch.project {
             let new_project = raw.trim();
@@ -1926,14 +1548,10 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
                 // re-committing the project on a repo-less task resolves it.
                 !new_project.is_empty()
             } else if moved && !new_project.is_empty() && !old_project.is_empty() {
-                // The workspace is only REPLACED when it belongs to the project
-                // being left — moving a task to cxventures while it goes on
-                // pointing at `finance-app` is a live dispatch footgun, and a
-                // stale repo is the one case where leaving it alone is worse
-                // than changing it. A repo owned by neither project (deliberate
-                // cross-project work) survives untouched, and so does the iOS
-                // half of a project you are NOT leaving, which is why this is
-                // gated on `moved` rather than running on every project write.
+                // The workspace is only REPLACED when it belongs to the project being left,
+                // because a stale repo is a live dispatch footgun. A repo owned by neither project
+                // (deliberate cross-project work) survives, and so does the iOS half of a project
+                // you are NOT leaving, which is why this is gated on `moved`.
                 crate::db::projects::for_repo_path(conn, current_repo)?
                     .is_some_and(|owner| eq_name(&owner, old_project))
             } else {
@@ -1966,20 +1584,12 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
         &mut sets,
         &mut binds,
     );
-    // ── tripwire: spec, cadence, policy, state, request — resolved TOGETHER ──
-    //
-    // Same shape as `status + blocked_reason` above, and for the same reason:
-    // these are five columns describing ONE thing. The effective `(spec,
-    // every, on_trip)` is patch ∪ current, so the floor is checked against the
-    // kind the task will actually have, not against whichever half the caller
-    // happened to send. A new or changed spec re-arms and resets the runtime
-    // row; clearing the spec clears every sibling column. `tripwire_state` is
-    // writable only as `armed`, and only from `tripped`/`error` — the runner
-    // owns the other transitions (invariant 26).
-    //
-    // The runtime row is touched AFTER the task UPDATE below, through the
-    // three flags — `db::tripwires` is a separate table on purpose, because a
-    // whole-row post-image of `tasks` must never carry attempt bookkeeping.
+    // Tripwire columns resolve TOGETHER (patch ∪ current), so the floor is checked against the
+    // kind the task will actually have. A new or changed spec re-arms and resets the runtime row;
+    // clearing the spec clears every sibling; `tripwire_state` is writable only as `armed`, from
+    // `tripped`/`error` (invariant 26).
+    // The runtime row is touched AFTER the task UPDATE, because a whole-row post-image of `tasks`
+    // must never carry attempt bookkeeping.
     let mut runtime_reset = false;
     let mut runtime_ensure = false;
     let mut request_check = false;
@@ -2000,10 +1610,8 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
             Some(v) => v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             None => current.tripwire_on_trip.clone(),
         };
-        // An explicit clear takes everything with it — including a cadence
-        // the row still carries, which the resolver would otherwise refuse
-        // as "a cadence with no spec". Clearing is the caller's answer to
-        // that, not a contradiction.
+        // An explicit clear takes everything with it, including a cadence the row still carries,
+        // which the resolver would otherwise refuse as "a cadence with no spec".
         let resolved = if clearing {
             None
         } else {
@@ -2011,10 +1619,9 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
         };
         match resolved {
             None => {
-                // `resolve_tripwire` already refused a cadence or policy with
-                // no spec to hang it on, so reaching here with no spec means
-                // either an explicit clear or a state/request write on a task
-                // that has nothing to arm.
+                // `resolve_tripwire` already refused a cadence or policy with no spec, so no spec
+                // here means an explicit clear or a state/request write on a task with nothing to
+                // arm.
                 if !clearing {
                     return Err(AppError::Validation(
                         "this task has no tripwire — set `tripwire` (e.g. script:<name>) \
@@ -2075,10 +1682,8 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
                     state_written = true;
                 }
                 if state.is_none() {
-                    // A spec with no state is a row this build has never
-                    // touched (written by hand, or by a client that knew the
-                    // column and not the rule). Arm it: hidden-with-a-reason is
-                    // what the spec asked for.
+                    // A spec with no state is a row this build has never touched (written by hand,
+                    // or by a client that knew the column and not the rule). Arm it.
                     state = Some(TripwireState::Armed);
                     sets.push("tripwire_state = 'armed'");
                     runtime_ensure = true;
@@ -2091,11 +1696,9 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
                             state.map(|s| s.as_str()).unwrap_or("unset")
                         )));
                     }
-                    // The date gate comes first (invariant 26): a check on a
-                    // deferred task would be refused by the runner anyway, and
-                    // an accepted request that nothing honours is the worse
-                    // outcome. The effective date is patch ∪ current, like
-                    // everything else in this block.
+                    // The date gate comes first (invariant 26): the runner would refuse a check on
+                    // a deferred task, and an accepted request that nothing honours is worse. The
+                    // date is patch ∪ current.
                     let defer = match &patch.defer_until {
                         Some(v) => v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
                         None => current.defer_until.clone(),
@@ -2119,19 +1722,10 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
             }
         }
     }
-    // ── a monitor: Complete means "handled" ─────────────────────────────────
-    //
-    // Closing a tripped or errored monitor re-arms it — the same write the
-    // Re-arm button makes — and resets the runtime row, so its `checked_at` is
-    // gone and the runner checks again on its next tick. A fix that missed
-    // something reopens the task within seconds rather than a cadence later.
-    // Everything is patch ∪ current, like the tripwire block above: the policy
-    // or the recurrence may arrive in this very patch.
-    //
-    // This is the fast path, not the guarantee. A done row can also arrive by
-    // sync from a build that doesn't know the rule; the runner re-arms those
-    // (`db::tripwires::rearm_handled_monitors`) and keeps checking a done
-    // monitor either way.
+    // Closing a tripped or errored monitor re-arms it and resets the runtime row, so the runner
+    // checks again on its next tick. Everything is patch ∪ current.
+    // This is the fast path, not the guarantee: a done row can arrive by sync from a build without
+    // the rule, and `db::tripwires::rearm_handled_monitors` covers that.
     let eff_spec_present = match &patch.tripwire {
         Some(v) => v.as_deref().is_some_and(|v| !v.trim().is_empty()),
         None => current.tripwire.is_some(),
@@ -2183,17 +1777,10 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
         sets.push("sort_order = ?");
         binds.push(Box::new(sort_order));
     }
-    // executor + enabled flag: written TOGETHER, never separately
-    //
-    // `bg_allowed` is not a column on its own any more; it is whichever of
-    // `bg_allowed` / `bg_codex_allowed` belongs to the task's executor (see
-    // `crate::executor`). So flipping the executor has to *move* the flag, and
-    // setting the flag has to know the executor. Handling them independently
-    // produces the two failure modes this replaces: switching Claude → Codex on
-    // an enabled task would leave the flag in the Claude column, where the task
-    // reads as disabled in the UI while a pre-v8 runner still sees it as work;
-    // and enabling a Codex task would write the Claude column, which is exactly
-    // the mis-dispatch the split exists to prevent.
+    // `bg_allowed` is whichever of `bg_allowed` / `bg_codex_allowed` belongs to the task's
+    // executor (see `crate::executor`), so executor and flag are written TOGETHER. Otherwise a
+    // switch to Codex reads as disabled while a pre-v8 runner still sees work, and enabling a
+    // Codex task writes the Claude column and mis-dispatches it.
     if patch.bg_allowed.is_some() || patch.bg_executor.is_some() {
         let executor = patch.bg_executor.unwrap_or(current.bg_executor);
         let enabled = patch.bg_allowed.unwrap_or(current.bg_allowed);
@@ -2208,27 +1795,17 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
             enabled && executor == BackgroundExecutor::Codex,
         )));
 
-        // A model name belongs to one vendor. Carrying `claude-sonnet-5` across
-        // a switch to Codex hands the Codex CLI a model it doesn't have, and the
-        // run fails at spawn for a reason that has nothing to do with the task.
-        // Clearing falls back to the new executor's own default, which is the
-        // only value guaranteed to be valid. An explicit `model` in the same
-        // patch wins — that's the caller replacing it deliberately.
+        // A model name belongs to one vendor, so switching executor clears it; otherwise the run
+        // fails at spawn. An explicit `model` in the same patch wins.
         if executor != current.bg_executor && patch.model.is_none() {
             sets.push("model = NULL");
         }
     }
-    // **Standalone, and that is deliberate** — note it sits OUTSIDE the joint
-    // executor/flag/model block above, unlike the three fields it neighbours.
-    // Switching the executor while a review is armed is the *intended* gesture:
-    // arming a review preselects the OTHER agent, so sweeping intent into that
-    // resolution would disarm the review at the exact moment the user set it up.
-    // Nothing about intent constrains, or is constrained by, which agent runs it.
+    // Deliberately OUTSIDE the joint executor/flag/model block above: arming a review preselects
+    // the OTHER agent, so folding intent in would disarm the review at the moment it is set up.
     if let Some(v) = patch.bg_intent {
-        // `check` and `interpret` live on `task_runs.intent` only. A task armed
-        // as either would be a queued run of a kind the drain has no framing
-        // for; the tripwire lane records the intent itself, on the run row, at
-        // the moment it starts one (see `crate::intent`).
+        // `check` and `interpret` live on `task_runs.intent` only. A task armed as either would be
+        // a queued run the drain has no framing for (see `crate::intent`).
         if v.is_tripwire_run() {
             return Err(AppError::Validation(format!(
                 "bg_intent '{v}' is machine-only — the runner records it on a tripwire run's \
@@ -2308,13 +1885,10 @@ pub fn complete(conn: &Connection, id: &str) -> Result<Task, AppError> {
     )
 }
 
-/// **Permanent, irreversible destruction.** Cascades to subtasks, runs, tags,
-/// dependency edges, comments and the FTS row.
-///
-/// Reachable from exactly two places by design: [`purge_expired`] once the
-/// retention window has run out, and an explicit "Delete Permanently" inside the
-/// Trash. Everything a user or an agent reaches for goes through [`trash`]
-/// instead. If you are adding a third caller, that is the thing to reconsider.
+///  *Permanent, irreversible destruction**, cascading to subtasks, runs, tags, dependency edges,
+/// *comments and the FTS row.
+/// Reachable from exactly two places by design: [`purge_expired`] and "Delete Permanently" inside
+/// the Trash. Everything else goes through [`trash`]; reconsider before adding a third caller.
 pub fn delete(conn: &Connection, id: &str) -> Result<(), AppError> {
     let n = conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
     if n == 0 {
@@ -2327,20 +1901,13 @@ pub fn delete(conn: &Connection, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-// ── trash / archive ───────────────────────────────────────────────────────
-//
-// Both work the same way and differ only in which column they stamp and whether
-// a purge clock is attached, so the subtree mechanics live in one pair of
-// helpers rather than being written twice and drifting.
+// Trash and archive differ only in which column they stamp and whether a purge clock is attached,
+// so they share one pair of subtree helpers.
 
-/// One millisecond-precision instant, produced by SQLite so the format matches
-/// what `datetime()` and the purge comparison expect.
-///
-/// This is a **timestamp only**. It used to double as the batch key, which is
-/// the bug v8 fixed: two `trash()` calls in the same millisecond produced the
-/// same string and merged into one restore batch. Identity now comes from
-/// [`new_batch`], and nothing about correctness depends on this value being
-/// distinct from any other.
+/// One millisecond-precision instant from SQLite, so the format matches what `datetime()` and the
+/// purge comparison expect.
+/// A **timestamp only**, never the batch key: two `trash()` calls in the same millisecond would
+/// merge. Identity comes from [`new_batch`].
 fn now_ms(conn: &Connection) -> Result<String, AppError> {
     Ok(conn.query_row("SELECT strftime('%Y-%m-%d %H:%M:%f','now')", [], |r| r.get(0))?)
 }
@@ -2352,16 +1919,9 @@ fn new_batch() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Stamp `id` and every descendant that isn't already hidden with one timestamp
-/// and one batch id.
-///
-/// `UNION` (not `UNION ALL`) dedupes the walk, so a hand-edited `parent_id`
-/// cycle terminates instead of hanging — the same defence `deps::reaches` needs
-/// for its `seen` set.
-///
-/// The `IS NULL` guard is what keeps a separately-trashed descendant in its own
-/// batch: it was stamped earlier, so it is skipped here and keeps the batch id
-/// it went in with.
+/// `UNION` (not `UNION ALL`) dedupes the walk, so a hand-edited `parent_id` cycle terminates
+/// instead of hanging.
+/// The `IS NULL` guard keeps a separately-trashed descendant in its own batch.
 fn stamp_subtree(
     conn: &Connection,
     id: &str,
@@ -2382,12 +1942,8 @@ fn stamp_subtree(
     Ok(conn.execute(&sql, params![id, stamp, batch])?)
 }
 
-/// Clear both columns on every row of the batch `id` belongs to.
-///
-/// Restores from the **top** of the batch: it walks up to the highest ancestor
-/// sharing the batch before walking back down. Restoring a child otherwise
-/// resurrects it under a parent that is still in the Trash — visible nowhere,
-/// since a live view lists batch roots and this task's root isn't live.
+/// Clears both columns on the whole batch `id` belongs to, starting from the **top**: restoring
+/// only a child would put it under a parent still in the Trash, visible nowhere.
 fn unstamp_batch(conn: &Connection, id: &str, hidden: Hidden) -> Result<usize, AppError> {
     let (stamp_col, batch_col) = (hidden.stamp_col(), hidden.batch_col());
     let (own, t, p) = (
@@ -2436,12 +1992,9 @@ fn unstamp_batch(conn: &Connection, id: &str, hidden: Hidden) -> Result<usize, A
     Ok(conn.execute(&sql, params![id, batch])?)
 }
 
-/// Move a task and its subtree to the Trash. Recoverable for
-/// [`RETENTION_DAYS`]; `status`, tags, comments, runs and dependency edges are
-/// all left untouched so restore is exact rather than approximate.
-///
-/// Returns the timestamp written, purely as information — the batch's identity
-/// is the id generated here, not the instant.
+/// Moves a task and its subtree to the Trash, recoverable for [`RETENTION_DAYS`]. `status`, tags,
+/// comments, runs and dependency edges are untouched so restore is exact.
+/// The returned timestamp is only information; the batch's identity is the id generated here.
 pub fn trash(conn: &Connection, id: &str) -> Result<String, AppError> {
     if get(conn, id)?.is_none() {
         return Err(AppError::NotFound(format!("task {id} not found")));
@@ -2481,25 +2034,11 @@ pub struct AutoArchive {
 /// retire date, not on every 20-second tick.
 const HELD_PREFIX: &str = "Not auto-archived yet";
 
-/// Archive every task whose `archive_at` has passed — unless it needs Chris.
-///
-/// **The retire date.** A watch that should stop on a date (T654: "if still
-/// quiet on 2026-11-22, archive it") used to need someone to remember the
-/// date, and nothing surfaced it, because an armed tripwire keeps its task in
-/// Waiting. This is that someone.
-///
-/// **Held, not archived,** when the task needs attention at that moment: its
-/// tripwire has fired, it is `in_review`, it is an open decision, or a run is
-/// in flight. Archiving then would hide the one thing the task exists to show.
-/// The task stays where it is (each of those already surfaces it), gets one
-/// comment saying why, and is archived on a later pass once the reason clears —
-/// completing it, re-arming its tripwire, or finishing the run.
-///
-/// **One claimant.** A clock-driven write that two replicas both make is a
-/// conflict sync resolves arbitrarily, so only the host the task belongs to
-/// ([`HostCapability::is_mine`] on `run_on`) acts; every other host skips it.
-/// Like every other runner write, the change travels by the sync sweep.
-///
+/// Archives every task whose `archive_at` has passed. A task needing attention (tripwire fired,
+/// `in_review`, open decision, run in flight) is held with one comment and archived on a later
+/// pass.
+/// Only the host the task belongs to ([`HostCapability::is_mine`] on `run_on`) acts, because two
+/// replicas making a clock-driven write conflict.
 /// [`HostCapability::is_mine`]: crate::routing::HostCapability::is_mine
 pub fn auto_archive_due(
     conn: &Connection,
@@ -2594,25 +2133,13 @@ pub fn unarchive(conn: &Connection, id: &str) -> Result<Task, AppError> {
     get(conn, id)?.ok_or_else(|| AppError::NotFound(format!("task {id} not found")))
 }
 
-/// Destroy trashed tasks whose retention window has closed. Returns how many
-/// went. **The only automatic caller of [`delete`] in the codebase.**
-///
-/// Both operands wrapped in `datetime()` per the module rule — a byte-wise
-/// comparison here would be the same class of bug as the reminder scan, except
-/// the failure mode is destroying data early rather than notifying late.
+/// Destroys trashed tasks past retention and returns the count. **The only automatic caller of
+/// [`delete`].**
+/// Both operands must be wrapped in `datetime()`: a byte-wise comparison would destroy data early.
 pub fn purge_expired(conn: &Connection) -> Result<usize, AppError> {
-    // **Canonical role only, once sync is on.**
-    //
-    // This is a hard delete that nothing records: it is driven by the clock
-    // rather than by a person, so no intent describes it and the sweep cannot
-    // see it — a swept table reports rows that EXIST, and the whole point of a
-    // purge is that they stop existing. Run on a local host, its deletions
-    // would apply here, never push, and be undone by the next snapshot: the
-    // trash would refill itself, on a timer, with no explanation.
-    //
-    // The canonical node has no such problem, because everyone else converges
-    // onto it. Refusing here rather than silently skipping, so a caller that
-    // starts purging on the wrong node learns immediately.
+    //  *Canonical role only, once sync is on.** A purge is a clock-driven hard delete the sweep
+    // *cannot see, so on a local host it would never push and the next snapshot would undo it.
+    // Refuses rather than silently skipping, so a wrong-node caller learns immediately.
     if crate::sync::state::enabled(conn) && !crate::sync::state::is_canonical(conn) {
         return Err(AppError::Validation(
             "purging expired trash is the canonical node's job — a hard delete here \
@@ -2654,11 +2181,8 @@ pub fn days_until_purge(conn: &Connection, id: &str) -> Result<Option<i64>, AppE
 
 // due / reminder scans (gotcha #23 territory)
 
-/// Tasks whose `due_at` has passed and that haven't been reminded about yet.
-///
-/// Both operands are wrapped in `datetime()`. A raw comparison here is the
-/// exact shape of cxmail gotcha #23 and defers every same-day reminder to UTC
-/// midnight. The regression test below pins it.
+/// Both operands are wrapped in `datetime()`: a raw comparison defers every same-day reminder to
+/// UTC midnight (cxmail gotcha #23).
 pub fn list_due_for_reminder(conn: &Connection) -> Result<Vec<Task>, AppError> {
     let closed = closed_list();
     let sql = format!(
@@ -2705,12 +2229,7 @@ pub fn list_undeferred(conn: &Connection) -> Result<Vec<Task>, AppError> {
 
 // background queue
 
-/// The capability the local Mac has always had, for tests about the QUEUE
-/// rather than about routing.
-///
-/// Named for what it means at the call site — "this host, here" — because the
-/// alternative reading of a bare `cap()` in a drain test is "some capability",
-/// and the whole point of these tests is that they assert the unchanged
+/// The local Mac's capability, for tests about the QUEUE rather than routing: they assert unchanged
 /// single-host behaviour.
 #[cfg(test)]
 pub(crate) fn here() -> crate::routing::HostCapability {
@@ -2718,19 +2237,10 @@ pub(crate) fn here() -> crate::routing::HostCapability {
 }
 
 
-/// The runner's drain query: queued, dispatchable, and within THIS host's
-/// declared capability.
-///
-/// The capability half is generated by [`crate::routing::queue_sql`] rather
-/// than written here, so a host can never claim beyond what it declares — see
-/// that function for why generated beats hand-written. What stays local to this
-/// query is everything that is about the *task list* rather than the host:
-/// liveness, status, blocked dependencies and ordering.
-///
-/// This query and [`claim_for_background`] must use the same capability clause.
-/// One listing a task the other cannot claim is a queue that spins forever,
-/// with nothing on screen to explain it — which is why both take the same
-/// `cap` and neither builds its own.
+/// The runner's drain query. The capability clause is generated by [`crate::routing::queue_sql`],
+/// so a host can never claim beyond what it declares.
+/// This and [`claim_for_background`] must use the same clause and `cap`, or a task listed but
+/// unclaimable spins the queue forever.
 pub fn list_queued_for_background(
     conn: &Connection,
     cap: &crate::routing::HostCapability,
@@ -2771,21 +2281,17 @@ pub fn list_queued_for_background(
     Ok(rows)
 }
 
-/// Atomically claim a queued task for a background run. Returns false if
-/// another runner tick — on this host or any other — already moved it.
-///
-/// Prefer [`crate::db::runs::claim_and_start`], which does this inside the same
-/// write transaction as the run row. This is the bare claim, kept public
-/// because the dry-run path claims and rolls back without ever writing a run.
+/// Atomically claims a queued task; false if another tick, on any host, already moved it.
+/// Prefer [`crate::db::runs::claim_and_start`], which claims in the same transaction as the run
+/// row. This bare claim is public for the dry-run path.
 pub fn claim_for_background(
     conn: &Connection,
     cap: &crate::routing::HostCapability,
     id: &str,
 ) -> Result<bool, AppError> {
-    // `LIVE` and the capability clause are repeated here rather than trusted
-    // from the drain query: this is the last gate before an unattended agent
-    // actually starts, and a task can be trashed — or have its remote opt-in
-    // revoked — in the window between being listed and being claimed.
+    // `LIVE` and the capability clause are repeated because this is the last gate before an
+    // unattended agent starts: a task can be trashed or have its remote opt-in revoked after being
+    // listed.
     let capable = crate::routing::queue_sql(cap);
     let sql = format!(
         "UPDATE tasks SET status = 'in_progress', updated_at = datetime('now')
@@ -2800,21 +2306,15 @@ pub fn claim_for_background(
 
 #[cfg(test)]
 mod remote_skew_tests {
-    //! What a runner that predates v23 can and cannot see.
-    //!
-    //! These two tests are a PAIR and neither means anything alone. The first
-    //! says the guard works; the second says it is not simply blocking
-    //! everything, which is the way a fail-closed guard passes its own test
-    //! while being useless.
+    //! What a pre-v23 runner can and cannot see. The two tests are a PAIR: one shows the guard
+    //! works, the other that it isn't blocking everything.
 
     use super::*;
     use crate::db::schema::test_conn;
     use crate::routing::{HostCapability, WorkspaceKind};
 
-    /// The exact drain predicate a pre-v23 binary compiles. Written out as a
-    /// literal rather than generated, because the whole question is what SQL
-    /// that OTHER binary contains — generating it from today's code would test
-    /// this build against itself.
+    /// The exact drain predicate a pre-v23 binary compiles, as a literal: generating it from
+    /// today's code would test this build against itself.
     fn legacy_drain(conn: &Connection) -> Vec<String> {
         let sql = "SELECT id FROM tasks
                     WHERE deleted_at IS NULL AND archived_at IS NULL
@@ -2851,10 +2351,9 @@ mod remote_skew_tests {
         t
     }
 
-    /// A task meant only for the NAS is INVISIBLE to a leftover runner on the
-    /// Mac. That runner would execute it against the live tree, under the
-    /// user's own `~/.claude/settings.json` — which is exactly the reach the
-    /// remote tier ceiling exists to withhold.
+    /// A NAS-only task is INVISIBLE to a leftover runner on the Mac, which would run it against the
+    /// live tree under the user's own `~/.claude/settings.json`, the reach the remote tier ceiling
+    /// withholds.
     #[test]
     fn a_legacy_runner_query_cannot_claim_a_remote_only_task() {
         let conn = test_conn();
@@ -2874,10 +2373,9 @@ mod remote_skew_tests {
         assert_eq!(seen[0].id, t.id);
     }
 
-    /// The deliberate opposite, and the reason the guard is not simply "deny
-    /// everything". A task marked eligible BOTH ways is claimable by the old
-    /// runner too — it runs against the live tree, which is what a current
-    /// local runner does anyway, since Live beats Mirror.
+    /// A task eligible BOTH ways is claimable by the old runner too, so the guard is not "deny
+    /// everything". It runs against the live tree, as a current local runner would (Live beats
+    /// Mirror).
     #[test]
     fn a_legacy_runner_still_claims_a_dual_eligible_task() {
         let conn = test_conn();
@@ -2928,10 +2426,8 @@ mod remote_skew_tests {
         );
     }
 
-    /// **The front door.** The routing machinery was complete for a while with
-    /// no way to reach it: every task said "this Mac only" and nothing could
-    /// say otherwise, so a second host could be running and correctly claim
-    /// nothing at all. A patch has to actually land in the column.
+    /// A routing patch must actually land in the column; with no way to set it, a second host could
+    /// run and claim nothing.
     #[test]
     fn a_patch_can_mark_a_task_remote_eligible_and_take_it_back() {
         let conn = test_conn();
@@ -3189,14 +2685,9 @@ mod executor_tests {
         assert_eq!(raw_gates(&conn, &t.id), (false, true));
     }
 
-    /// **Intent must NOT be swept into the joint executor/flag/model
-    /// resolution**, however much it looks like it belongs beside three fields
-    /// that are resolved together.
-    ///
-    /// Arming a review preselects the OTHER agent, so the executor switch and
-    /// the intent write arrive in the same gesture — and folding intent into
-    /// that block would disarm the review at the exact moment the user set it
-    /// up, silently, with the control still reading "Review".
+    ///  *Intent must NOT be swept into the joint executor/flag/model resolution**: arming a review
+    ///  switches executor and writes intent in one gesture, and folding them would silently disarm
+    /// *the review.
     #[test]
     fn switching_the_executor_leaves_the_queued_intent_alone() {
         let conn = test_conn();
@@ -3409,26 +2900,10 @@ mod tests {
 
     static TRACED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    /// The exact `UPDATE tasks SET …` a patch produces, pinned.
-    ///
-    /// # Why the STRING and not just the resulting row
-    ///
-    /// `update` writes fields the caller never asked for — `status` and
-    /// `blocked_reason` resolve together, a `project` change can prefill
-    /// `repo_path`, a `bg_executor` change writes three columns and clears
-    /// `model`, a `due_at` change nulls `reminded_at`. All of those are pushed
-    /// onto one `Vec` and joined, so the ORDER of the pushes decides what a
-    /// duplicated assignment ends up as.
-    ///
-    /// Tests that assert on the resulting row only catch reorderings in the
-    /// combinations somebody thought to write a test for. This catches any
-    /// reordering at all, including in combinations that do not exist yet —
-    /// which is the point, because the ones that do not exist yet are exactly
-    /// the ones nobody will think to check.
-    ///
-    /// If this fails and the change was deliberate, read the new string and
-    /// make sure a later assignment did not just silently win over an earlier
-    /// one, then update the expectation.
+    /// Pins the exact `UPDATE tasks SET …` string. `update` pushes assignments the caller never
+    /// asked for onto one `Vec`, so push ORDER decides which duplicated assignment wins.
+    /// If this fails after a deliberate change, check that no later assignment silently wins over
+    /// an earlier one, then update the expectation.
     #[test]
     fn the_update_statement_keeps_its_assignment_order() {
         let mut conn = test_conn();
@@ -3545,10 +3020,8 @@ mod tests {
         let conn = test_conn();
         seed_portfolio(&conn);
 
-        // The quick-add bar's `#pocketbuddy` — a project and nothing else. This
-        // is the case that shipped blank: the mapping existed and nothing read
-        // it, so the launch console said "Needs repo" for a project whose repo
-        // the app knew.
+        // The quick-add bar's `#pocketbuddy`, a project and nothing else. This shipped blank, with
+        // the launch console saying "Needs repo".
         let t = filed(&conn, "explore creatify for UGC", "pocketbuddy", None);
         assert_eq!(t.repo_path.as_deref(), Some("/tmp/cx-repo/finance-app"));
 
@@ -3637,19 +3110,10 @@ mod tests {
         );
     }
 
-    /// The same rule as `an_explicit_repo_in_the_same_patch_still_wins` above,
-    /// on the other branch of `inherit` — that one starts from an UNFILED task,
-    /// so it exercises the fill-a-blank path. This is the **replace** path, and
-    /// it is the one ⌘Z traverses.
-    ///
-    /// `taskStore::inversePatch` sends the old `project` AND the old
-    /// `repo_path` together, because the move rewrote the workspace as a side
-    /// effect. Both land in one `UPDATE`: the prefill pushes `repo_path = ?`
-    /// from inside the project branch, and `push_opt` pushes the caller's own
-    /// afterwards. SQLite takes the LAST assignment, so the explicit value
-    /// wins — which is what lets undo restore a SECONDARY repo the prefill
-    /// would never have chosen. Reorder those two pushes and undo silently
-    /// starts snapping tasks onto whichever repo the project calls primary.
+    /// The **replace** path of `inherit`, which ⌘Z traverses: `taskStore::inversePatch` sends the
+    /// old `project` AND `repo_path` together.
+    /// SQLite takes the LAST assignment, so the caller's `push_opt` must stay after the prefill's
+    /// push, or undo snaps tasks onto the project's primary repo.
     #[test]
     fn an_explicit_repo_in_the_same_patch_beats_the_project_prefill() {
         let conn = test_conn();
@@ -3730,10 +3194,8 @@ mod tests {
         .unwrap();
         assert_eq!(after.repo_path.as_deref(), Some("/tmp/cx-repo/unmapped"));
 
-        // (c) Re-committing the SAME project must not re-point anything — this
-        // is the whole reason the replace is gated on the project changing. The
-        // detail pane's project field writes on blur, so without the gate the
-        // iOS half would snap back to the web repo on every glance at it.
+        // (c) Re-committing the SAME project must not re-point anything: the detail pane's project
+        // field writes on blur, so the iOS half would snap back to the web repo.
         let t = filed(
             &conn,
             "widget work",
@@ -3855,11 +3317,8 @@ mod tests {
 
     // status vocabulary (v12)
 
-    /// The pre-v12 spellings must keep resolving. Three binaries share this DB
-    /// and don't upgrade together, so a leftover `cxtasks-mcp` goes on sending
-    /// `"next"` after the app speaks `"todo"` — rejecting it would make
-    /// `/cxtasks:task` start failing on a vocabulary that was correct when that
-    /// binary was built.
+    /// Pre-v12 spellings must keep resolving: the binaries sharing this DB don't upgrade together,
+    /// so a leftover `cxtasks-mcp` still sends `"next"`.
     #[test]
     fn the_pre_v12_status_spellings_map_forward() {
         assert_eq!(normalize_status("next"), Some("todo"));
@@ -3870,11 +3329,8 @@ mod tests {
         assert_eq!(normalize_status("nonsense"), None);
     }
 
-    /// `inbox` left the axis on 2026-11-14 ("untriaged" is the Inbox VIEW's
-    /// derived predicate). Every route it can still arrive by — a stale
-    /// client's argument, a stale writer's row, a peer's pull read before the
-    /// next heal, the v1 column DEFAULT — must land on `todo`, and a new task
-    /// must default there.
+    /// `inbox` is no longer a status. Every route it can still arrive by (stale client, stale
+    /// writer, peer pull, v1 column DEFAULT) must land on `todo`, and new tasks default there.
     #[test]
     fn inbox_is_not_a_status_and_every_route_lands_on_todo() {
         assert!(!STATUSES.contains(&"inbox"));
@@ -3926,10 +3382,9 @@ mod tests {
         );
     }
 
-    /// v27: a hold is written or it isn't, and the status underneath is
-    /// untouched. The old `blocked` status is accepted from a pre-v27 client
-    /// and folded to `todo`, reason intact — nothing sent by the iOS app or an
-    /// old plugin copy may bounce.
+    /// v27: a hold leaves the status untouched. The old `blocked` status from a pre-v27 client
+    /// folds to `todo` with the reason intact; nothing from the iOS app or an old plugin copy may
+    /// bounce.
     #[test]
     fn a_hold_is_independent_of_status() {
         let conn = test_conn();
@@ -3976,10 +3431,8 @@ mod tests {
         assert!(!STATUSES.contains(&"blocked"), "blocked is not a status any more");
     }
 
-    /// The two transitions that release a hold for the caller: closing (a done
-    /// task waits on nothing, and a recurrence's next instance must not inherit
-    /// it) and queueing (re-queueing IS the un-park gesture for the runner's
-    /// own "Background run refused" holds).
+    /// The two transitions that release a hold: closing (a recurrence's next instance must not
+    /// inherit it) and queueing (the un-park gesture for "Background run refused" holds).
     #[test]
     fn done_and_queued_release_the_hold_but_progress_does_not() {
         let conn = test_conn();
@@ -4044,11 +3497,8 @@ mod tests {
         assert_eq!(renamed.blocked_reason.as_deref(), Some("waiting on legal"));
     }
 
-    /// `queued` stays a real status — it is the runner's atomic claim key, and
-    /// invariant 15 turns on old and new binaries agreeing about that query — so
-    /// the *only* thing separating it from the rest is that it is not offered.
-    /// If it ever appears in `USER_STATUSES`, a human can drop a task into the
-    /// drain queue past every check `queue_background` runs first.
+    /// `queued` is the runner's atomic claim key (invariant 15). If it appears in `USER_STATUSES`,
+    /// a human can drop a task into the drain queue past every `queue_background` check.
     #[test]
     fn queued_is_a_real_status_but_never_a_human_choice() {
         assert!(STATUSES.contains(&"queued"));
@@ -4060,14 +3510,8 @@ mod tests {
 
     // trash / archive
 
-    /// **The test this whole feature lives or dies by.**
-    ///
-    /// Soft delete fails one call site at a time: forget the filter in the
-    /// reminder scan and a deleted task still notifies you; forget it in the
-    /// background drain and a deleted task gets handed to an unattended agent.
-    /// So this asserts absence from *every* function that hands a task to a
-    /// human or an agent, in one place. A new listing query belongs in this
-    /// list — if it isn't here, nothing stops it leaking trashed work.
+    /// Soft delete fails one call site at a time, so this asserts absence from *every* function
+    /// that hands a task to a human or an agent. A new listing query belongs in this list.
     #[test]
     fn a_trashed_task_disappears_from_every_path_that_hands_out_work() {
         let conn = test_conn();
@@ -4209,11 +3653,8 @@ mod tests {
         }
     }
 
-    /// Restore always works from the **top** of the batch, which is the only
-    /// reason `unstamp_batch` walks upward before walking down. Restoring just
-    /// the row you clicked would put a grandchild back underneath a parent
-    /// still in the Trash — visible in no view at all, since the board lists
-    /// batch roots and this one's root isn't on it.
+    /// Restore works from the **top** of the batch, or a grandchild goes back under a parent still
+    /// in the Trash, visible in no view.
     #[test]
     fn restoring_from_inside_a_batch_brings_back_the_whole_batch() {
         let conn = test_conn();
@@ -4255,16 +3696,9 @@ mod tests {
         assert_eq!(list(&conn, &ListFilters::default()).unwrap().len(), 1);
     }
 
-    /// The reason a batch has an id of its own rather than being keyed by when
-    /// it happened.
-    ///
-    /// This one trashes back to back and depends on the two calls actually
-    /// landing in the same instant to exercise the bug — which they did, ~4 runs
-    /// in 5, back when the key was the timestamp. That makes it a *sampling* of
-    /// the failure, so
-    /// `two_deletions_at_the_same_instant_are_still_two_batches` pins the same
-    /// property deterministically. Both are kept: this is the shape a user hits,
-    /// that one is the shape that can't rot.
+    /// Why a batch has its own id rather than a timestamp. This samples the same-instant failure as
+    /// a user hits it; `two_deletions_at_the_same_instant_are_still_two_batches` pins it
+    /// deterministically. Keep both.
     #[test]
     fn restoring_a_parent_does_not_resurrect_a_separately_trashed_child() {
         let conn = test_conn();
@@ -4300,15 +3734,10 @@ mod tests {
         );
     }
 
-    /// Build the shape the collision is actually reachable in: a parent with a
-    /// child that was already trashed on its own. Returns `(parent, keep, gone)`.
-    ///
-    /// Two *unrelated* deletions can never merge however identical their stamps
-    /// — the batch walk descends by `parent_id`, so a second root is never
-    /// reached. The merge needs a batch whose downward walk *passes through* a
-    /// row from an earlier one, which is what this sets up. Getting that wrong
-    /// is how you write a same-instant test that passes against the broken
-    /// mechanism.
+    /// A parent with a child already trashed on its own. Returns `(parent, keep, gone)`.
+    /// A collision is reachable only when a batch's downward `parent_id` walk *passes through* a
+    /// row from an earlier one; two unrelated deletions never merge, so such a test passes against
+    /// the broken mechanism.
     fn parent_over_a_separately_hidden_child(conn: &Connection) -> (Task, Task, Task) {
         let parent = seed(conn, "parent");
         let mut child = |title: &str| {
@@ -4325,14 +3754,8 @@ mod tests {
         (parent.clone(), child("still wanted"), child("deleted earlier"))
     }
 
-    /// Two deletions sharing one timestamp are still two batches.
-    ///
-    /// Forces the collision instead of racing for it: every row is rewritten to
-    /// one pinned instant, which is exactly what the clock produced on its own
-    /// whenever two `trash()` calls landed in the same millisecond — a loop over
-    /// the MCP, or a fast multi-delete. Under the v5 mechanism "same instant"
-    /// *was* "same batch", so restoring the parent swept the earlier deletion
-    /// back up with it.
+    /// Forces the collision by pinning every row to one instant, which two `trash()` calls in the
+    /// same millisecond produce on their own. They must stay two batches.
     #[test]
     fn two_deletions_at_the_same_instant_are_still_two_batches() {
         let conn = test_conn();
@@ -4385,17 +3808,11 @@ mod tests {
         );
     }
 
-    /// Rows written by a **pre-v8 binary** — timestamp set, batch id NULL — must
-    /// keep behaving the way they did before, not collapse into one NULL batch
-    /// where restoring anything empties the Trash. This is what the `COALESCE`
-    /// in `Hidden::batch_key` is for, and the DB is guaranteed to hold such rows
-    /// whenever a leftover `cxtasks-mcp` or `cxtasks-runner` is still installed.
-    ///
-    /// The bar here is v5's behaviour, not v8's: distinct stamps still separate
-    /// batches, and the same-millisecond case stays broken for these rows. It is
-    /// not repairable after the fact — nothing on disk records which deletion a
-    /// row belonged to — so the goal is that old rows are no *worse* than they
-    /// were, and that they don't drag the new mechanism down with them.
+    /// Rows from a **pre-v8 binary** (batch id NULL) must not collapse into one NULL batch; the
+    /// `COALESCE` in `Hidden::batch_key` handles it, and a leftover `cxtasks-mcp` or
+    /// `cxtasks-runner` can still write them.
+    /// The bar is v5's behaviour: the same-millisecond case stays broken for these rows, since
+    /// nothing on disk records which deletion a row belonged to.
     #[test]
     fn rows_from_a_pre_v8_writer_still_restore_as_their_own_batch() {
         let conn = test_conn();
@@ -4634,17 +4051,8 @@ mod tests {
         let t = seed(&conn, "x");
         trash(&conn, &t.id).unwrap();
 
-        // Rewind the stamp to an instant the clock cannot produce mid-test, so
-        // "did the second trash re-stamp it?" is answered without depending on
-        // wall-clock resolution at all.
-        //
-        // This used to trash twice back to back and assert the two returned
-        // stamps DIFFERED. `deleted_at` is millisecond-resolution, so both calls
-        // land in the same millisecond on any quick machine — it failed ~11 runs
-        // in 12 in isolation, and only passed under the full suite's scheduling
-        // jitter. It was also the weaker check twice over: no caller uses
-        // `trash`'s return value, and when the two stamps DID tie, the
-        // re-stamp assertion below became `first == first` and proved nothing.
+        // Pin the stamp to an instant the clock can't produce, because `deleted_at` is
+        // millisecond-resolution and back-to-back calls often tie.
         let pinned = "2020-01-01 00:00:00.001";
         conn.execute(
             "UPDATE tasks SET deleted_at = ?1 WHERE id = ?2",
@@ -4917,10 +4325,8 @@ mod tests {
         let titles: Vec<_> = today.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, vec!["overdue"]);
 
-        // "deferred" is due TODAY but deferred to 2099: hidden from Today by
-        // the defer, and the ONE list that has it is Waiting. "far future" is
-        // a deadline with no hold on it, so it is not waiting on anything —
-        // it is in Open, which is the whole point of retiring Upcoming.
+        // "deferred" is due TODAY but deferred to 2099, so only Waiting lists it. "far future" has
+        // a deadline and no hold, so it is in Open.
         let waiting = list(
             &conn,
             &ListFilters {
@@ -5017,10 +4423,8 @@ mod tests {
         assert_eq!(all.len(), 5, "All keeps everything open: {all:?}");
     }
 
-    /// Wire compatibility for the retired view. Three binaries, a server and a
-    /// phone do not upgrade in lockstep, so `"upcoming"` has to keep
-    /// deserializing — and has to land on Waiting, the list that inherited its
-    /// rows, rather than on an error a caller would read as "the Mac is down".
+    /// Binaries, server and phone don't upgrade in lockstep, so `"upcoming"` must keep
+    /// deserializing, to Waiting, not to an error a caller reads as "the Mac is down".
     #[test]
     fn the_retired_upcoming_spelling_still_deserializes_to_waiting() {
         assert_eq!(
@@ -5049,10 +4453,8 @@ mod tests {
         assert!(counts.today >= counts.overdue, "overdue is a subset of today");
     }
 
-    /// The legacy `upcoming` count key is a copy of `waiting`, not a second
-    /// number. iOS decodes it non-optionally, so it must be present AND must
-    /// not report something the phone's Upcoming page (now Waiting's rows)
-    /// would contradict.
+    /// The legacy `upcoming` count is a copy of `waiting`. iOS decodes it non-optionally, so it
+    /// must be present and match.
     #[test]
     fn the_legacy_upcoming_count_mirrors_waiting() {
         let conn = test_conn();
@@ -5509,13 +4911,8 @@ mod tests {
         assert_eq!(projects[0].open_count, 2);
     }
 
-    /// The Inbox view is every UNSCHEDULED open task, not `status = 'inbox'`.
-    ///
-    /// `inbox` and `todo` must sit in it identically. Nothing else in the app
-    /// tells them apart — not [`next_task`], not any other view — so a view
-    /// that did would put back the meaningless status move this shape exists to
-    /// remove, and triage would go back to being a hop between two labels
-    /// instead of "give it a project".
+    /// The Inbox view is every UNSCHEDULED open task, so `inbox` and `todo` must sit in it
+    /// identically. Nothing else, including [`next_task`], tells them apart.
     #[test]
     fn the_inbox_view_holds_unscheduled_work_whatever_its_status() {
         let conn = test_conn();
@@ -5580,13 +4977,8 @@ mod tests {
         assert_eq!(titles, vec!["captured", "triaged"]);
     }
 
-    /// **The Inbox is what is left to file, and its badge is its length.**
-    ///
-    /// The real DB had the Inbox header reading 7 over a badge of 4: the list
-    /// held every undated task while the badge counted only the project-less
-    /// ones — two definitions of "triaged". A home (a project, or a view-level
-    /// section) or a date now takes a task out, the badge counts the list, and
-    /// the filed rows are still reachable from Open.
+    ///  *The Inbox is what is left to file, and its badge is its length.** A project, a view-level
+    /// *section or a date takes a task out; filed rows stay reachable from Open.
     #[test]
     fn the_inbox_is_what_is_left_to_file_and_its_badge_is_its_length() {
         let conn = test_conn();
@@ -5709,10 +5101,8 @@ mod monitor_view_tests {
 
 #[cfg(test)]
 mod waiting_and_decision_tests {
-    //! The Waiting view, the `decision` tag, and the people facet — three
-    //! conventions that live on existing tables (invariant 29). What is pinned
-    //! here is the BEHAVIOUR each one changes, because a convention with no
-    //! behaviour is just a naming habit.
+    //! The Waiting view, the `decision` tag and the people facet are conventions on existing tables
+    //! (invariant 29); this pins the behaviour each changes.
 
     use super::*;
     use crate::db::schema::test_conn;
@@ -5794,11 +5184,9 @@ mod waiting_and_decision_tests {
             [&held.id],
         )
         .unwrap();
-        // `*` is the whole predicate — the MCP's `waiting: true`, and what the
-        // Waiting view is. The FALSE direction is the half that catches the
-        // three-valued-logic trap `TRIPWIRE_ARMED`'s COALESCE exists for: both
-        // rows here have a NULL `tripwire_state`, so a negation that isn't
-        // NULL-safe returns nothing at all. Keep it.
+        // `*` is the whole predicate. The FALSE direction catches the three-valued-logic trap
+        // `TRIPWIRE_ARMED`'s COALESCE exists for: `tripwire_state` is NULL here, so a
+        // non-NULL-safe negation returns nothing. Keep it.
         let spec = |waiting: bool| crate::db::search::FilterSpec {
             waiting: waiting.then(|| vec!["*".to_string()]),
             exclude_waiting: (!waiting).then(|| vec!["*".to_string()]),
