@@ -259,10 +259,10 @@ export function PropertyStrip({ task }: { task: Task }) {
 
   return (
     <div className="flex flex-wrap items-center gap-1.5 px-1" data-testid="property-strip">
-      {/* ── Status: the hint moved INTO the menu. It is the whole defence
-          against status drift (see `STATUS_HINTS`), and the moment of CHOOSING
-          is the one moment the question is live; at rest it was one more grey
-          line between the title and the notes. */}
+      {/* Status: the hint moved INTO the menu. It is the whole defence
+                    against status drift (see `STATUS_HINTS`), and the moment of CHOOSING
+                    is the one moment the question is live; at rest it was one more grey
+                    line between the title and the notes. */}
       <Dropdown.Root open={open === "status"} onOpenChange={onOpenChange("status")}>
         <Dropdown.Trigger asChild>
           <Chip label="Status" value={STATUS_LABELS[task.status]} className={statusClass(task.status)} />

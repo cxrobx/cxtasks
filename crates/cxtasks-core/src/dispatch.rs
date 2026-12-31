@@ -1477,7 +1477,7 @@ mod tests {
     use super::*;
     use crate::db::tasks::{create, NewTask};
 
-    // ── Run on ────────────────────────────────────────────────────────────
+    // Run on
 
     fn fleet(conn: &rusqlite::Connection) -> (String, String) {
         use crate::db::hosts::{register_self, set_default};
@@ -1571,7 +1571,7 @@ mod tests {
         assert!(drain("laptop", &pinned));
     }
 
-    // ── the CLI override ──────────────────────────────────────────────────
+    // the CLI override
 
     /// A set-but-missing override must NOT read as "unset".
     ///
@@ -1609,7 +1609,7 @@ mod tests {
         );
     }
 
-    // ── the one queue path ────────────────────────────────────────────────
+    // the one queue path
 
     /// The guards fire BEFORE anything is written. A task queued without the
     /// opt-in never matches the drain query (`enabled_sql` filters on it), so
@@ -2155,7 +2155,7 @@ mod tests {
         );
     }
 
-    // ── run intent: continuations and reviews ──────────────────────────
+    // run intent: continuations and reviews
 
     /// **The majority path, and the one nobody writes an absence assertion
     /// for.** `history` ends in `'\n'` (see `history_block`), so deriving
@@ -2425,7 +2425,7 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    // ── replaying the run's own handoff ────────────────────────────────
+    // replaying the run's own handoff
 
     fn finish_a_run(conn: &rusqlite::Connection, task_id: &str, text: &str) {
         finish_a_run_as(conn, task_id, text, BackgroundIntent::Work);

@@ -93,7 +93,7 @@ pub const ARG_MAX_CHARS: usize = 256;
 /// A condition is prose, but bounded: it is written into a prompt and a row.
 pub const CONDITION_MAX_CHARS: usize = 1000;
 
-// ── agent checks: what ONE check may spend ────────────────────────────────
+// agent checks: what ONE check may spend
 
 /// Turn ceiling for one agent check. A check that needs more turns than this
 /// is not a check; the floor of ~100k tokens a run already assumes a handful
@@ -104,7 +104,7 @@ pub const CHECK_MAX_TURNS: i64 = 12;
 pub const CHECK_TOKEN_CEILING: i64 = 3_000_000;
 /// Wall clock for one agent check, in minutes.
 pub const CHECK_TIMEOUT_MINUTES: i64 = 10;
-// ── the interpretation run: what ONE may spend ────────────────────────────
+// the interpretation run: what ONE may spend
 
 /// Turn ceiling for an interpretation. It has NO tools — not even `Read` — so
 /// it cannot do anything on a second turn but keep talking. Two, so a model
@@ -118,7 +118,7 @@ pub const INTERPRET_TOKEN_CEILING: i64 = 1_000_000;
 /// nothing to wait for: no tool call can be in flight.
 pub const INTERPRET_TIMEOUT_MINUTES: i64 = 5;
 
-// ── the brief: a trip in two lines, for a phone ───────────────────────────
+// the brief: a trip in two lines, for a phone
 
 /// Wall clock for one brief, in minutes. The phone's push waits for it
 /// (`push::BRIEF_WAIT` in the server), so it must stay well under that.
@@ -503,7 +503,7 @@ pub fn list_scripts_in(dir: &Path) -> Vec<String> {
     names
 }
 
-// ── cadence ───────────────────────────────────────────────────────────────
+// cadence
 
 /// `manual | 5m | 2h | 7d | 1w | daily | weekly | hourly | <minutes>` → minutes.
 /// `None` is manual: never evaluated on its own.
@@ -598,8 +598,6 @@ pub fn validate_cadence(kind: TripwireKind, every: Option<i64>) -> Result<(), St
     }
     Ok(())
 }
-
-// ── states ────────────────────────────────────────────────────────────────
 
 /// The stable state on `tasks.tripwire_state`. Only `Armed` hides the task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -821,7 +819,7 @@ impl OutcomeKind {
     }
 }
 
-// ── the verdict ───────────────────────────────────────────────────────────
+// the verdict
 
 /// What an agent check's final message says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -908,7 +906,7 @@ fn strip_marker<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
     }
 }
 
-// ── scheduling arithmetic ─────────────────────────────────────────────────
+// scheduling arithmetic
 
 /// Clip a note to [`NOTE_CHARS`], marking the cut.
 pub fn bound_note(raw: &str) -> String {
@@ -994,7 +992,7 @@ mod tests {
         parse_stamp(s).unwrap()
     }
 
-    // ── the spec ───────────────────────────────────────────────────────────
+    // the spec
 
     #[test]
     fn a_brief_needs_both_lines_and_round_trips() {
@@ -1110,7 +1108,7 @@ mod tests {
         assert!(Tripwire::parse("script:x a\tb").is_err());
     }
 
-    // ── the file ───────────────────────────────────────────────────────────
+    // the file
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cxtasks-tripwire-{tag}-{}", uuid::Uuid::new_v4()));
@@ -1162,7 +1160,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ── cadence ────────────────────────────────────────────────────────────
+    // cadence
 
     #[test]
     fn cadence_parses_the_documented_forms_and_prints_the_shortest_one() {
@@ -1201,7 +1199,7 @@ mod tests {
         assert!(validate_cadence(TripwireKind::Script, Some(MAX_MINUTES + 1)).is_err());
     }
 
-    // ── scheduling ─────────────────────────────────────────────────────────
+    // scheduling
 
     #[test]
     fn backoff_doubles_caps_at_a_day_and_never_undercuts_the_cadence() {
@@ -1239,7 +1237,7 @@ mod tests {
         assert_eq!(failure_threshold(Some(360)), 5);
     }
 
-    // ── the verdict ────────────────────────────────────────────────────────
+    // the verdict
 
     #[test]
     fn the_last_verdict_line_wins_and_the_evidence_follows_its_marker() {

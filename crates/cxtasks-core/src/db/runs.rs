@@ -2323,7 +2323,7 @@ mod tests {
         );
     }
 
-    // ---- self-healing ----
+    // self-healing
 
     /// Age a run's `started_at` by `minutes`, so the sweep's cutoff can be
     /// exercised without sleeping. Written through raw SQL because there is no
@@ -2399,7 +2399,7 @@ mod tests {
     /// binaries — including from `initialize` while the runner is mid-batch in
     /// another process — so being wrong here means recording a live run as dead
     /// and over-subscribing the machine.
-    // ── the sweep with more than one host ─────────────────────────────────
+    // the sweep with more than one host
 
     /// Pretend a run belongs to another machine, with a heartbeat `beats_ago`
     /// minutes old (or none at all).
@@ -2883,7 +2883,7 @@ mod tests {
             .unwrap();
         assert_eq!(get(&conn, &run.id).unwrap().unwrap().status, FOREGROUND_STATUS);
     }
-    // ── the atomic claim ───────────────────────────────────────────────────
+    // the atomic claim
 
     fn queued_task(conn: &Connection, title: &str, writes: bool) -> crate::db::tasks::Task {
         crate::db::tasks::create(

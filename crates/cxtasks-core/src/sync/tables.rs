@@ -29,7 +29,7 @@ pub enum TableClass {
 /// the rows that reference them, so an applier that enforces foreign keys can
 /// walk this list in order.
 pub const TABLES: &[(&str, TableClass)] = &[
-    // ── synced ──────────────────────────────────────────────────────────────
+    // synced
     // The host registry. It has to travel, because the whole point is that the
     // Mac can see what the NAS declares and the NAS can read its own row — and
     // they only ever meet through this database. Every host writes only its
@@ -58,7 +58,7 @@ pub const TABLES: &[(&str, TableClass)] = &[
     // where it ran.
     ("task_runs", TableClass::Synced),
 
-    // ── host-local ──────────────────────────────────────────────────────────
+    // host-local
     // 2120 rows and growing without bound, and only ever read when somebody
     // opens one run. Fetched on demand instead.
     ("run_events", TableClass::HostLocal),
@@ -67,7 +67,7 @@ pub const TABLES: &[(&str, TableClass)] = &[
     // `schema_version` across a version skew and rewind `next_short_id`.
     ("app_meta", TableClass::HostLocal),
 
-    // ── internal ────────────────────────────────────────────────────────────
+    // internal
     // Derived from `tasks` by trigger. Shipping it would mean shipping an index
     // that the receiving end rebuilds anyway, and invariant 2 says never write
     // it directly.

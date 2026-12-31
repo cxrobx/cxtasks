@@ -1929,7 +1929,7 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 }));
 
-// ── multi-select helpers ───────────────────────────────────────────────────
+// multi-select helpers
 
 type StoreGet = () => TaskState;
 type StoreSet = (partial: Partial<TaskState>) => void;
@@ -2207,7 +2207,7 @@ function describePatch(patch: TaskPatch): string {
   }
 }
 
-// ── quick-add parsing ──────────────────────────────────────────────────────
+// quick-add parsing
 
 /**
  * Minimal inline syntax for the quick-add bar:

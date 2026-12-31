@@ -888,7 +888,7 @@ mod tests {
             Some(crate::db::schema::CURRENT_VERSION.to_string().as_str())
         );
     }
-    // ── the budget window's timezone ───────────────────────────────────────
+    // the budget window's timezone
 
     /// **The multi-host property.** The window is decided by a value in the
     /// DATABASE, so two processes compute the same instant whatever their own

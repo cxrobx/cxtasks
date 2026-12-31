@@ -730,7 +730,7 @@ mod tests {
         assert!(!argv(&cmd).contains(&"--model".to_string()));
     }
 
-    // ── stream-json parsing ────────────────────────────────────────────
+    // stream-json parsing
 
     #[test]
     fn stream_extracts_result_session_and_tokens() {
@@ -950,7 +950,7 @@ mod tests {
         assert!(!format!("{events:?}").contains("secret output"));
     }
 
-    // ── prompt tail ────────────────────────────────────────────────────
+    // prompt tail
 
     fn task_with(shell: bool, writes: bool) -> Task {
         let conn = crate::db::schema::test_conn();

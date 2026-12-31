@@ -81,7 +81,6 @@ argv_after() { # flag — the value is one RS-delimited record, however many lin
   awk -v f="$1" 'BEGIN{RS="\036"} p{printf "%s", $0; exit} $0==f{p=1}' "$ROOT/argv.txt"
 }
 
-# ── the database ────────────────────────────────────────────────────────────
 say "migrating a throwaway database"
 OUT=$(runner --status 2>&1)
 expect "the runner opened it" "tripwires:"
@@ -96,7 +95,6 @@ q "INSERT INTO tasks (id, title, body, status, repo_path, bg_executor, model, sh
 OUT=$(runner --status 2>&1)
 expect "the runner sees it as due" "1 armed · 1 due now"
 
-# ── NOT_YET ─────────────────────────────────────────────────────────────────
 say "a NOT_YET verdict leaves the task armed and records the attempt"
 verdict $'Looked at CHANGELOG.md.\n\nVERDICT: NOT_YET\nEVIDENCE: CHANGELOG.md tops out at 1.9.3; no 2.0 anywhere.'
 OUT=$(runner --once 2>&1)
@@ -137,14 +135,13 @@ OUT=$(runner --status 2>&1)
 expect "the day's total includes the check" "tokens today:  41050 /"
 expect "and the sub-cap line shows the same slice" "check tokens:  41050 /"
 
-# ── backed off ──────────────────────────────────────────────────────────────
+# backed off
 say "just checked, so a second tick starts nothing"
 OUT=$(runner --once 2>&1)
 refute "no second check inside the hour" "agent check starting"
 OUT=$(q "SELECT COUNT(*) FROM task_runs;")
 expect "still one run row" "1"
 
-# ── TRIPPED ─────────────────────────────────────────────────────────────────
 say "a 'check now' request runs it again, and a TRIPPED verdict surfaces the task"
 printf 'v2.0.0 shipped\n' >> "$REPO/CHANGELOG.md"
 verdict $'VERDICT: TRIPPED\nEVIDENCE: CHANGELOG.md line 2 says v2.0.0 shipped.'
@@ -166,7 +163,6 @@ expect "and the brief is on the task" "Next: Open in Session to upgrade."
 OUT=$(q "SELECT COUNT(*) FROM tripwire_runtime WHERE lease_id IS NOT NULL;")
 expect "no lease left behind" "0"
 
-# ── the sub-cap ─────────────────────────────────────────────────────────────
 say "a spent sub-cap admits no check, and says so"
 q "UPDATE tasks SET tripwire_state='armed', tripwire_tripped_at=NULL WHERE id='sim-agent';"
 q "UPDATE tripwire_runtime SET requested_at = strftime('%Y-%m-%d %H:%M:%f','now') WHERE task_id='sim-agent';"
@@ -178,7 +174,6 @@ expect "no run row was written for a refused check" "3"
 OUT=$(q "SELECT COALESCE(requested_at,'none') FROM tripwire_runtime WHERE task_id='sim-agent';")
 refute "and the request is still pending for a later tick" "none"
 
-# ── UNSURE ──────────────────────────────────────────────────────────────────
 say "UNSURE is an error, not a not-yet"
 q "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('bg_tripwire_daily_token_cap', '0');"
 verdict $'VERDICT: UNSURE\nEVIDENCE: the repo has no changelog I can read.'

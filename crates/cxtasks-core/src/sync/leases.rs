@@ -58,7 +58,7 @@ impl Lease {
     }
 }
 
-// ── canonical side ──────────────────────────────────────────────────────────
+// canonical side
 
 /// Carve a range for `host` off the canonical cursor.
 ///
@@ -124,7 +124,7 @@ pub fn issued(conn: &Connection) -> Result<Vec<(Lease, String)>, AppError> {
     Ok(rows)
 }
 
-// ── local side ──────────────────────────────────────────────────────────────
+// local side
 
 /// Adopt a lease: point this host's cursor at `lo` and remember the ceiling.
 ///

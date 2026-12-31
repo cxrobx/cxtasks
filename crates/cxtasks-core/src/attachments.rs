@@ -610,7 +610,7 @@ mod tests {
         stored_name
     }
 
-    // ── the name is the boundary ────────────────────────────────────────────
+    // the name is the boundary
 
     /// Nothing that is not a plain filename may be joined onto the store.
     ///
@@ -641,7 +641,7 @@ mod tests {
         assert!(managed_path(real).unwrap().ends_with(real));
     }
 
-    // ── writing bytes ───────────────────────────────────────────────────────
+    // writing bytes
 
     /// **Verification happens before anything lands.** A body that is not what
     /// the row describes must leave no file at all — not a bad one, and not a
@@ -692,7 +692,7 @@ mod tests {
         );
     }
 
-    // ── pruning ─────────────────────────────────────────────────────────────
+    // pruning
 
     /// A tracked file is never touched, whatever the host's sync state.
     #[test]

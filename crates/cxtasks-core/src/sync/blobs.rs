@@ -162,7 +162,7 @@ pub fn reconcile_bytes_in(
     let mut report = BlobReport::default();
     let mut budget = BLOB_BUDGET_BYTES;
 
-    // ── out ─────────────────────────────────────────────────────────────────
+    // out
     // Uploads go first because they are the direction that can LOSE something:
     // a file only this machine holds is one power cut from being the only copy
     // that never existed anywhere else. A download is a cache refill and can
@@ -198,7 +198,7 @@ pub fn reconcile_bytes_in(
         }
     }
 
-    // ── in ──────────────────────────────────────────────────────────────────
+    // in
     let digests = digests_here(conn)?;
     for name in wanted_here_in(dir, conn)? {
         if report.downloaded >= BLOB_BATCH || budget == 0 {

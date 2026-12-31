@@ -38,7 +38,7 @@ mac_auth() { printf 'header = "Authorization: Bearer %s"\n' "$(tr -d '\n' < "$MA
 NAS_TOKEN=""
 nas_auth() { printf 'header = "Authorization: Bearer %s"\n' "$NAS_TOKEN"; }
 
-# ── 0. refuse to start from a state that cannot be reasoned about ────────────
+# 0. refuse to start from a state that cannot be reasoned about
 
 say "checking both ends agree before touching anything"
 [ -f "$DB" ] || fail "no database at $DB"
@@ -75,13 +75,13 @@ if [ "$(q "SELECT COUNT(*) FROM task_runs WHERE status='running';")" != "0" ]; t
   fail "a background run is in flight. Let it finish, or stop it, then run this again."
 fi
 
-# ── 1. stop the things that write ───────────────────────────────────────────
+# 1. stop the things that write
 
 say "stopping background runs (the kill switch, checked between spawns)"
 touch "$DATA/STOP_BACKGROUND"
 echo "    $DATA/STOP_BACKGROUND"
 
-# ── 2. the backup, OUTSIDE the app data dir ─────────────────────────────────
+# 2. the backup, OUTSIDE the app data dir
 
 say "backing up, outside the data directory"
 mkdir -p "$BACKUPS"
@@ -94,7 +94,7 @@ sqlite3 "$DB" ".backup '$BACKUP'"
 [ "$(sqlite3 "$BACKUP" 'PRAGMA integrity_check;')" = "ok" ] || fail "the backup failed its own integrity check"
 echo "    $BACKUP  ($(du -h "$BACKUP" | cut -f1), integrity ok)"
 
-# ── 3. record what must still be true afterwards ────────────────────────────
+# 3. record what must still be true afterwards
 
 say "recording the facts the gate will check"
 TABLES="tasks projects sections tags task_tags task_deps task_comments
@@ -105,7 +105,7 @@ for t in $TABLES; do printf '%s=%s\n' "$t" "$(q "SELECT COUNT(*) FROM $t;")" >> 
 MAXSHORT=$(q "SELECT MAX(short_id) FROM tasks;")
 echo "    $(grep -c . "$BEFORE") tables · $(q 'SELECT COUNT(*) FROM tasks;') tasks · highest T$MAXSHORT"
 
-# ── 4. pair, through the tested path ────────────────────────────────────────
+# 4. pair, through the tested path
 
 say "pairing"
 RESULT=$(mac_auth | curl -s -K - -m 120 -X POST "$MAC_NODE/sync/pair" \
@@ -127,7 +127,7 @@ for f in d["failed"]:
     print("      seq %s: %s" % (f["local_seq"], f["err"]))
 raise SystemExit(1 if d["failed"] or d["held_back"] else 0)' "$R" || fail "the first reconcile did not complete cleanly"
 
-# ── 5. the gate ─────────────────────────────────────────────────────────────
+# 5. the gate
 
 # Read the node's state through its OWN API rather than reaching into its
 # container: what matters is what it will serve, not what is on its disk.
@@ -166,7 +166,7 @@ print("    pushed=%d pulled=%s" % (d["pushed"], d["pulled"]))
 raise SystemExit(0 if quiet else 1)' "$R2" || fail \
   "a settled reconcile still reported movement — it would redraw the UI on a timer and discard in-progress edits"
 
-# ── 6. hand back the switch ─────────────────────────────────────────────────
+# 6. hand back the switch
 
 say "releasing the background kill switch"
 rm -f "$DATA/STOP_BACKGROUND"

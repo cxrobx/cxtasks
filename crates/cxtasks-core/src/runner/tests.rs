@@ -467,7 +467,7 @@ fn writes_outrank_shell_when_both_are_set() {
     assert_eq!(ToolTier::for_task(&t), ToolTier::Write);
 }
 
-// ── model resolution ──────────────────────────────────────────────────
+// model resolution
 
 #[test]
 fn claude_always_gets_an_explicit_model_and_codex_does_not() {
@@ -524,7 +524,7 @@ fn a_task_level_model_overrides_both_defaults() {
     }
 }
 
-// ── per-task run budget (v18) ─────────────────────────────────────────
+// per-task run budget (v18)
 
 /// The override wins; absent falls back to the global. Same shape as
 /// `model_for`, and the resolved number is what gets recorded on the run row.
@@ -609,7 +609,7 @@ fn an_out_of_range_budget_is_refused_rather_than_clamped() {
     assert_eq!(crate::db::meta::MAX_TIMEOUT_MINUTES, 120);
 }
 
-// ── the fake Codex CLI ────────────────────────────────────────────────
+// the fake Codex CLI
 
 /// How the fake should behave. Each maps to a failure the real CLI has.
 #[derive(Clone, Copy)]
@@ -1097,7 +1097,7 @@ fn a_codex_run_receives_the_codex_prompt() {
     std::fs::remove_dir_all(&repo).ok();
 }
 
-// ── what a finished run does to its task ───────────────────────────────
+// what a finished run does to its task
 
 /// **A one-shot arming, not a sticky preference.** Without the reset, every
 /// subsequent dispatch of the task is a review — so the second one audits the
@@ -1244,7 +1244,7 @@ fn an_empty_handoff_summarizes_to_nothing() {
 }
 
 
-// ── agent tripwire checks (Release 2) ─────────────────────────────────
+// agent tripwire checks (Release 2)
 
 /// A stand-in for `claude` that answers a tripwire check. Records its argv
 /// like `fake_codex`, then speaks stream-json: one assistant turn with usage,
@@ -1521,7 +1521,7 @@ fn a_check_needs_no_opt_in_and_no_git_but_refuses_a_writable_server() {
     std::fs::remove_dir_all(&repo).ok();
 }
 
-// ── interpretation runs: the repo-less, tool-less lane ───────────────────
+// interpretation runs: the repo-less, tool-less lane
 
 /// A repo-LESS task with a script tripwire whose trip asks to be interpreted —
 /// the T226 shape. Not a git repo, no repo at all.
@@ -1772,7 +1772,7 @@ fn the_interpretation_admission_asks_the_global_cap_before_its_own() {
     ));
 }
 
-// ── a scripts-only host ──────────────────────────────────────────────────
+// a scripts-only host
 
 /// What the Mac mini is: every other capability left as a normal Mac's, so
 /// only the empty workspace list can be what keeps work off it.
@@ -1841,7 +1841,7 @@ fn a_scripts_only_declaration_round_trips_through_the_registry() {
     assert!(db::hosts::local(&conn, &scripts_only_host()).unwrap().is_scripts_only());
 }
 
-// ── committing a finished run (invariant 31) ──────────────────────────────
+// committing a finished run (invariant 31)
 
 fn live_workspace() -> Workspace {
     Workspace {

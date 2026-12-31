@@ -188,7 +188,7 @@ pub fn normalize(raw: &str) -> String {
     raw.trim().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-// ── projects ──────────────────────────────────────────────────────────────
+// projects
 
 /// SQL that is true for a task belonging to `p` **or to any live node nested
 /// under it, at any depth** — [`expand_scope`]'s rule, expressed for a
@@ -355,7 +355,7 @@ pub fn create(
         .ok_or_else(|| AppError::NotFound("project vanished after insert".into()))
 }
 
-// ── PARA: kind, nesting, and ending ───────────────────────────────────────
+// PARA: kind, nesting, and ending
 
 /// Names of the live projects nested directly under `id`.
 fn children_of(conn: &Connection, id: &str) -> Result<Vec<String>, AppError> {
@@ -799,7 +799,7 @@ pub fn reorder(conn: &mut Connection, names: &[String]) -> Result<(), AppError> 
     Ok(())
 }
 
-// ── repos ─────────────────────────────────────────────────────────────────
+// repos
 //
 // The mapping that stops a project name and a directory name being derived from
 // each other. See the module docs and `schema::create_tables_v11`.
@@ -1083,8 +1083,6 @@ fn normalize_primary(conn: &Connection, raw_project: &str) -> Result<(), AppErro
     Ok(())
 }
 
-// ── sections ──────────────────────────────────────────────────────────────
-
 /// Sections for a project, or the view-level sections when `project` is None.
 pub fn list_sections(conn: &Connection, project: Option<&str>) -> Result<Vec<Section>, AppError> {
     let (sql, bind): (&str, Option<String>) = match project.map(normalize).filter(|p| !p.is_empty())
@@ -1318,7 +1316,7 @@ pub fn upsert_section(
     Ok(section)
 }
 
-// ── the GSD board ─────────────────────────────────────────────────────────
+// the GSD board
 
 /// The next dated, uncompleted section in a project, with its task counts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2047,7 +2045,7 @@ mod tests {
         );
     }
 
-    // ── repos ─────────────────────────────────────────────────────────────
+    // repos
 
     /// The whole point: a project name and its directory are different strings,
     /// and the directory is what an agent actually knows.
@@ -2212,7 +2210,7 @@ mod tests {
         assert_eq!(list(&conn, false).unwrap().len(), 1);
     }
 
-    // ── sections ──────────────────────────────────────────────────────────
+    // sections
 
     #[test]
     fn sections_are_scoped_to_their_project() {
@@ -2337,7 +2335,7 @@ mod tests {
         assert!(create_section(&conn, Some("p"), " ").is_err());
     }
 
-    // ── milestones & the board ────────────────────────────────────────────
+    // milestones & the board
 
     /// ISO-8601 UTC with a trailing Z, `days` from now — the format
     /// `target_date` stores, matching `tasks.due_at`.
@@ -2679,7 +2677,7 @@ mod tests {
         assert_eq!(names, vec!["c", "a", "b"]);
     }
 
-    // ── PARA: areas, projects and the roll-up (v19) ───────────────────────
+    // PARA: areas, projects and the roll-up (v19)
 
     /// A project created without a kind is an AREA — the direction the v19
     /// backfill took, and the direction that never invents a deadline.

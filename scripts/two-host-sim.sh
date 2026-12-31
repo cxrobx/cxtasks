@@ -143,7 +143,7 @@ expect "the NAS denies writes in its own SQL"  "bg_writes_allowed = 0"
 expect "the NAS denies a shell in its own SQL" "bg_shell_allowed = 0"
 expect "the NAS reads the remote opt-in column" "bg_remote_allowed = 1"
 
-# ── the tasks ───────────────────────────────────────────────────────────────
+# the tasks
 # Written with the sqlite3 CLI on purpose: it is the same skew a leftover
 # binary produces, and it is how these rows would look to a runner that has
 # never heard of the columns being tested.

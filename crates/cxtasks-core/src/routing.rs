@@ -186,7 +186,7 @@ impl RunRequirement {
 /// What a host says it can do, and what it last reported about itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCapability {
-    // ── declared: policy, set by Chris, never probed ────────────────────────
+    // declared: policy, set by Chris, never probed
     pub id: String,
     /// What to call it in a sentence. "the NAS", not a uuid — every refusal
     /// this module produces gets read by a human deciding what to fix.
@@ -212,7 +212,7 @@ pub struct HostCapability {
     #[serde(default)]
     pub takes_unassigned: bool,
 
-    // ── observed: what the host last said about itself ──────────────────────
+    // observed: what the host last said about itself
     pub last_seen_at: Option<String>,
     pub paused: bool,
     /// The host's last [`crate::runner::Gate`], as its debug string. Advisory:
@@ -624,7 +624,7 @@ fn workspace_fits(
 pub fn queue_sql(cap: &HostCapability) -> String {
     let mut clauses: Vec<String> = Vec::new();
 
-    // ── opt-in, per executor, in the column this host is entitled to read ───
+    // opt-in, per executor, in the column this host is entitled to read
     let enabled: Vec<String> = cap
         .effective_executors()
         .iter()
@@ -645,7 +645,6 @@ pub fn queue_sql(cap: &HostCapability) -> String {
         format!("({})", enabled.join(" OR "))
     });
 
-    // ── workspace ──────────────────────────────────────────────────────────
     let mut workspace: Vec<String> = cap
         .workspaces
         .iter()
@@ -667,7 +666,7 @@ pub fn queue_sql(cap: &HostCapability) -> String {
         ));
     }
 
-    // ── tier ceiling, and ONLY when it constrains ──────────────────────────
+    // tier ceiling, and ONLY when it constrains
     //
     // A `Write` host adds nothing, which is what keeps the local host's query
     // byte-identical to the one that predates this module.
@@ -675,7 +674,7 @@ pub fn queue_sql(cap: &HostCapability) -> String {
         clauses.push(tier);
     }
 
-    // ── ownership: a claim here is the claim, so two hosts can't both match ──
+    // ownership: a claim here is the claim, so two hosts can't both match
     let id = cap.id.replace('\'', "''");
     clauses.push(if cap.takes_unassigned {
         format!("(run_on IS NULL OR run_on = '{id}')")
@@ -964,7 +963,7 @@ mod tests {
         assert!(WorkspaceKind::parse("").is_err());
     }
 
-    // ── detached ───────────────────────────────────────────────────────────
+    // detached
 
     fn container() -> HostCapability {
         let mut c = nas();

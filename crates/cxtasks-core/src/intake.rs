@@ -1478,7 +1478,7 @@ mod tests {
         assert_eq!(first.task.id, second.task.id);
     }
 
-    // ── repos as destinations, and everything that hangs off that ─────────
+    // repos as destinations, and everything that hangs off that
 
     const TELLY: &str = "/Users/chris/Projects/telly";
 
@@ -1780,7 +1780,7 @@ mod tests {
         assert!(err.to_string().contains("absolute"), "{err}");
     }
 
-    // ── answering a question, and continuing a thread ─────────────────────
+    // answering a question, and continuing a thread
 
     /// An ANSWER is read by name, so "telly is the project" finds telly.
     #[test]

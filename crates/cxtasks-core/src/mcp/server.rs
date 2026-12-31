@@ -39,7 +39,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-// ─── How prose is written ─────────────────────────────────────────────────
+// How prose is written
 
 /// How to write text that renders in the app — carried by the notes fields'
 /// OWN descriptions, not the server instructions.
@@ -110,7 +110,7 @@ const UPDATE_TASK_BODY_DOC: &str = concat!(
     notes_format!()
 );
 
-// ─── Parameter structs ────────────────────────────────────────────────────
+// Parameter structs
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -708,7 +708,7 @@ pub struct FileFollowupParams {
     pub priority: Option<i64>,
 }
 
-// ─── Server ───────────────────────────────────────────────────────────────
+// Server
 
 /// [`CxTasksMcp::author`]'s decision, pure so it can be tested without a
 /// process environment. An unparseable declaration is ignored rather than
@@ -1686,7 +1686,7 @@ fn format_run_report(task: &db::tasks::Task, run: &db::runs::TaskRun) -> String 
     s
 }
 
-// ─── GSD board rendering ──────────────────────────────────────────────────
+// GSD board rendering
 
 /// How long ago a bookkeeping timestamp was, compactly: `3h`, `2d`, `5w`.
 ///
@@ -3830,7 +3830,7 @@ mod tests {
         .unwrap()
     }
 
-    // ── the background tool surface ───────────────────────────────────────
+    // the background tool surface
 
     fn tool_names(mode: McpMode) -> Vec<String> {
         CxTasksMcp::with_mode(":memory:".into(), mode)
@@ -4406,7 +4406,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // ── queueing through update_task ──────────────────────────────────────
+    // queueing through update_task
 
     fn test_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("cxtasks-{tag}-{}", uuid::Uuid::new_v4()));
@@ -4607,8 +4607,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // ── create_project ────────────────────────────────────────────────────
-
     fn create_project_params(name: &str, repo: Option<&str>) -> CreateProjectParams {
         CreateProjectParams {
             name: name.into(),
@@ -4709,7 +4707,7 @@ mod tests {
     ///
     /// The fixture uses a SUBDIRECTORY of the owned repo on purpose:
     /// `add_repo`'s own guard is the UNIQUE index on `repo_path`, so it sees
-    // ── update_project (PARA lifecycle) ───────────────────────────────────
+    // update_project (PARA lifecycle)
 
     fn update_project_params(project: &str) -> UpdateProjectParams {
         UpdateProjectParams {
@@ -5834,7 +5832,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // ── the comment channel: bounded on read AND on write ─────────────────
+    // the comment channel: bounded on read AND on write
 
     fn comment_params(task_id: &str, body: &str) -> CommentTaskParams {
         CommentTaskParams {

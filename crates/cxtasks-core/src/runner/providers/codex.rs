@@ -325,7 +325,7 @@ pub fn command(cli: &Path, req: &RunRequest) -> Command {
 fn command_with_writeback(cli: &Path, req: &RunRequest, writeback: Option<&Path>) -> Command {
     let mut cmd = Command::new(cli);
 
-    // ── GLOBAL flags: these must precede `exec` (see the module docs) ────
+    // GLOBAL flags: these must precede `exec` (see the module docs)
     cmd.arg("--ask-for-approval")
         // Never, not `on-request`: nobody is watching, and an unattended run
         // that stops to ask is a run that holds a concurrency slot until the
@@ -795,7 +795,7 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("do the thing"));
     }
 
-    // ── JSONL parsing ──────────────────────────────────────────────────
+    // JSONL parsing
 
     #[test]
     fn jsonl_extracts_thread_id_message_and_usage() {
@@ -957,7 +957,7 @@ mod tests {
         std::fs::remove_dir_all(&scratch).ok();
     }
 
-    // ── PATH repair for the node shim ──────────────────────────────────
+    // PATH repair for the node shim
 
     #[test]
     fn a_env_shebang_names_its_interpreter() {
@@ -1015,7 +1015,7 @@ mod tests {
         std::fs::remove_dir_all(home).ok();
     }
 
-    // ── prompt tail ────────────────────────────────────────────────────
+    // prompt tail
 
     fn task_with(shell: bool, writes: bool) -> Task {
         let conn = crate::db::schema::test_conn();

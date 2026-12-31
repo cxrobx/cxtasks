@@ -495,7 +495,7 @@ pub(crate) fn row_to_task(row: &Row) -> rusqlite::Result<Task> {
     })
 }
 
-// ── T-numbers ─────────────────────────────────────────────────────────────
+// T-numbers
 
 /// `T42` or `t42` → `Some(42)`.
 ///
@@ -575,7 +575,7 @@ pub fn backfill_short_ids(conn: &Connection) -> Result<usize, AppError> {
     Ok(assigned)
 }
 
-// ── create ────────────────────────────────────────────────────────────────
+// create
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct NewTask {
@@ -918,7 +918,7 @@ pub fn create(conn: &Connection, new: &NewTask) -> Result<Task, AppError> {
     get(conn, &id)?.ok_or_else(|| AppError::NotFound("task vanished after insert".into()))
 }
 
-// ── read ──────────────────────────────────────────────────────────────────
+// read
 
 pub fn get(conn: &Connection, id: &str) -> Result<Option<Task>, AppError> {
     let sql = format!("SELECT {COLUMNS} FROM tasks WHERE id = ?1");
@@ -1622,7 +1622,7 @@ pub fn view_counts(conn: &Connection) -> Result<ViewCounts, AppError> {
     })
 }
 
-// ── update ────────────────────────────────────────────────────────────────
+// update
 
 /// `None` = leave alone, `Some(None)` = clear the column, `Some(Some(v))` = set.
 /// JSON `null` clears; an absent key leaves the column untouched.
@@ -2183,7 +2183,7 @@ pub fn update(conn: &Connection, id: &str, patch: &TaskPatch) -> Result<Task, Ap
         sets.push("sort_order = ?");
         binds.push(Box::new(sort_order));
     }
-    // ── executor + enabled flag: written TOGETHER, never separately ──────
+    // executor + enabled flag: written TOGETHER, never separately
     //
     // `bg_allowed` is not a column on its own any more; it is whichever of
     // `bg_allowed` / `bg_codex_allowed` belongs to the task's executor (see
@@ -2652,7 +2652,7 @@ pub fn days_until_purge(conn: &Connection, id: &str) -> Result<Option<i64>, AppE
     Ok(days.map(|d| d.ceil().max(0.0) as i64))
 }
 
-// ── due / reminder scans (gotcha #23 territory) ───────────────────────────
+// due / reminder scans (gotcha #23 territory)
 
 /// Tasks whose `due_at` has passed and that haven't been reminded about yet.
 ///
@@ -2703,7 +2703,7 @@ pub fn list_undeferred(conn: &Connection) -> Result<Vec<Task>, AppError> {
     Ok(rows)
 }
 
-// ── background queue ──────────────────────────────────────────────────────
+// background queue
 
 /// The capability the local Mac has always had, for tests about the QUEUE
 /// rather than about routing.
@@ -3516,7 +3516,7 @@ mod tests {
         .unwrap()
     }
 
-    // ── project → workspace (invariant 17) ────────────────────────────────
+    // project → workspace (invariant 17)
 
     /// The real shape: a project whose name is nothing like its directory, and
     /// a second repo it also owns, so "the primary" is a real choice.
@@ -3779,7 +3779,7 @@ mod tests {
         );
     }
 
-    // ── T-numbers ─────────────────────────────────────────────────────────
+    // T-numbers
 
     #[test]
     fn resolve_ref_accepts_t_numbers_and_uuids() {
@@ -3853,7 +3853,7 @@ mod tests {
         assert_eq!(crate::db::projects::list(&conn, true).unwrap().len(), 1);
     }
 
-    // ── status vocabulary (v12) ───────────────────────────────────────────
+    // status vocabulary (v12)
 
     /// The pre-v12 spellings must keep resolving. Three binaries share this DB
     /// and don't upgrade together, so a leftover `cxtasks-mcp` goes on sending
@@ -4058,7 +4058,7 @@ mod tests {
         }
     }
 
-    // ── trash / archive ───────────────────────────────────────────────────
+    // trash / archive
 
     /// **The test this whole feature lives or dies by.**
     ///

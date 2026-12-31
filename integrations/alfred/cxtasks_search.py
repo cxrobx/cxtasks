@@ -81,7 +81,7 @@ STATUS_GLYPH = {
 }
 
 
-# ── database ────────────────────────────────────────────────────────────────
+# database
 
 
 def open_db() -> sqlite3.Connection:
@@ -144,7 +144,7 @@ def keyword_lane(conn, query: str) -> list[str]:
     return [r["id"] for r in rows]
 
 
-# ── semantic lane ───────────────────────────────────────────────────────────
+# semantic lane
 
 
 def embed(texts: list[str], timeout: float) -> list[list[float]] | None:
@@ -250,7 +250,7 @@ def semantic_lane(conn, query: str) -> tuple[list[str], int]:
     return [i for s, i in scored[:SEMANTIC_TOP] if s >= cutoff], pending
 
 
-# ── fusion ──────────────────────────────────────────────────────────────────
+# fusion
 
 
 def fuse(lanes: list[list[str]]) -> list[str]:
@@ -262,7 +262,7 @@ def fuse(lanes: list[list[str]]) -> list[str]:
     return sorted(score, key=lambda i: -score[i])
 
 
-# ── presentation ────────────────────────────────────────────────────────────
+# presentation
 
 
 def load_tasks(conn, ids: list[str]) -> dict[str, sqlite3.Row]:

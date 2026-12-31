@@ -124,7 +124,7 @@ print("    swept=%d pushed=%d pulled=%s" % (d["swept"], d["pushed"], d["pulled"]
 raise SystemExit(0 if quiet else 1)' "$R2" || fail \
   "a settled reconcile still reported movement — it would redraw the UI on a timer and discard in-progress edits (gotcha #24)"
 
-# ── the verification gate the real cutover uses ──────────────────────────────
+# the verification gate the real cutover uses
 
 say "gate 1/5 — integrity on both ends"
 for d in mac canon; do
@@ -186,7 +186,7 @@ reconcile >/dev/null
   || fail "a destroy did not reach the canonical node — a delete cannot travel as a post-image"
 echo "    push (delete): ok"
 
-# ── attachments: the row travels as state, the BYTES follow ──────────────────
+# attachments: the row travels as state, the BYTES follow
 #
 # The live database holds zero attachment rows, so this section MAKES one — a
 # file under the data root and a row naming it, exactly the pair the app writes.

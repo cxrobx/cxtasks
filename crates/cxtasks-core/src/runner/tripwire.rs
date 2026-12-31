@@ -267,7 +267,7 @@ pub fn script_pass(
     Ok(n)
 }
 
-// ── the agent lane ──────────────────────────────────────────────────────
+// the agent lane
 
 /// The bounds one check runs under: each the smaller of what the task or
 /// the global settings would give its WORK and the check constant.
@@ -698,7 +698,7 @@ pub fn run_claimed(
     (announced, pending)
 }
 
-// ── the interpretation lane ─────────────────────────────────────────────
+// the interpretation lane
 
 /// Why the lane declined to interpret — logged, never recorded. None of these
 /// is a fact about the evidence, and the evidence is already on the task.

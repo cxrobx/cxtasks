@@ -402,7 +402,7 @@ pub async fn run_queue_once() -> Result<String, AppError> {
     Ok("Draining the queue once.".into())
 }
 
-// ── background runner LaunchAgent ─────────────────────────────────────────
+// background runner LaunchAgent
 
 #[tauri::command]
 pub async fn is_runner_installed() -> bool {
@@ -454,7 +454,7 @@ pub async fn cancel_run(state: State<'_, AppState>, run_id: String) -> Result<bo
     Ok(true)
 }
 
-// ── checkpoints ───────────────────────────────────────────────────────────
+// checkpoints
 
 /// What a write-enabled background run changed, as a diff against the
 /// checkpoint taken immediately before it started.

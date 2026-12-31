@@ -243,7 +243,7 @@ pub struct FilterSpec {
     /// It yields to an explicit status facet — see [`filtered`].
     pub exclude_closed: Option<bool>,
 
-    // ── the view half (invariant 21) ───────────────────────────────────────
+    // the view half (invariant 21)
     /// The sidebar view this query is scoped to, or `None` for the search
     /// scope (every live task, archived included, no view).
     ///
@@ -660,7 +660,7 @@ fn where_clause(
         where_parts.push(format!("NOT {}", waiting_group_sql(kinds)?));
     }
 
-    // ── negatives ──────────────────────────────────────────────────────────
+    // negatives
     if let Some(statuses) = spec.exclude_statuses.as_ref().filter(|s| !s.is_empty()) {
         for st in statuses {
             if !crate::db::tasks::is_valid_status(st) {
@@ -1036,7 +1036,7 @@ mod tests {
         assert_eq!(search(&conn, "orphaned", 10).unwrap().len(), 1);
     }
 
-    // ---- the filter bar ----
+    // the filter bar
 
     fn seed_full(
         conn: &Connection,
@@ -1061,7 +1061,7 @@ mod tests {
         t.id
     }
 
-    // ── the one-builder fold (invariant 21) ────────────────────────────────
+    // the one-builder fold (invariant 21)
 
     /// **The parity test for the fold.** `db::tasks::list` is now an adapter
     /// over `filtered`, so for every view the two must return the same rows in

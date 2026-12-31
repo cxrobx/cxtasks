@@ -385,7 +385,7 @@ async fn deliver(push: &Push, devices: &[Device], notice: &Notice) {
     }
 }
 
-// ── pure parts, tested below ────────────────────────────────────────────────
+// pure parts, tested below
 
 /// Open tasks whose due date passed within [`WINDOW`] of `now`.
 ///

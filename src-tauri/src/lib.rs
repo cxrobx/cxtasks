@@ -12,7 +12,7 @@ pub mod links;
 pub mod notify_macos;
 pub mod vibrancy_macos;
 
-// ── moved to cxtasks-core, re-exported under their original paths ──────────
+// moved to cxtasks-core, re-exported under their original paths
 //
 // Re-exporting means every existing `crate::db::tasks::update(...)` and
 // `crate::runner::gate(...)` in this crate keeps resolving unchanged, so the
@@ -288,7 +288,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             dock_macos::install(&app.handle().clone());
 
-            // ── MCP/runner → app live bridge ───────────────────────────────
+            // MCP/runner → app live bridge
             // `cxtasks-mcp` writes one JSON Envelope per connection when it
             // mutates a task; we re-emit each as an `mcp-activity` frontend
             // event so the app live-refreshes without polling. This is what

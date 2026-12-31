@@ -144,7 +144,7 @@ pub fn is_host_local(cmd: &str) -> bool {
     HOST_LOCAL.contains(&cmd)
 }
 
-// ── argument plumbing ───────────────────────────────────────────────────────
+// argument plumbing
 
 /// A required argument. A missing key is a caller bug, so it says which one.
 fn arg<T: DeserializeOwned>(args: &Value, key: &str) -> Result<T, AppError> {
@@ -186,7 +186,7 @@ fn check_recurrence(rule: &str) -> Result<(), AppError> {
         .map_err(|e| AppError::Validation(format!("invalid recurrence '{rule}': {e}")))
 }
 
-// ── the table ───────────────────────────────────────────────────────────────
+// the table
 
 /// Execute one verb.
 ///
@@ -194,7 +194,6 @@ fn check_recurrence(rule: &str) -> Result<(), AppError> {
 /// `MutexGuard<Connection>` can pass `&mut *guard`.
 pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value, AppError> {
     match cmd {
-        // ── tasks ───────────────────────────────────────────────────────────
         "list_tasks" => ok(db::tasks::list(conn, &arg(args, "filters")?)?),
         // `resolve_ref`, not `get` — this is the one lookup that accepts a
         // T-number as well as a uuid, which is what makes `cxtasks://task/T42`
@@ -328,7 +327,7 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             ok(report)
         }
 
-        // ── Jev judgments ─────────────────────────────────────────────────
+        // Jev judgments
         "jev_status" => ok(crate::jev::status(conn)),
         "save_jev_settings" => ok(crate::jev::save_settings(
             conn,
@@ -345,7 +344,7 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             ok(crate::jev::assess_readiness(conn, &task)?)
         }
 
-        // ── runs & budget ───────────────────────────────────────────────────
+        // runs & budget
         "list_runs" => ok(db::runs::list_for_task(conn, &arg::<String>(args, "task_id")?)?),
         "pending_session_request_ids" => ok(db::runs::pending_session_requests(
             conn, &arg::<String>(args, "host")?,
@@ -480,7 +479,6 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             })
         }
 
-        // ── tags ────────────────────────────────────────────────────────────
         "list_tags" => ok(db::tags::list_with_counts(conn)?),
         "task_tags" => ok(db::tags::for_task(conn, &arg::<String>(args, "task_id")?)?),
         "set_task_tags" => {
@@ -498,7 +496,7 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
         "tag_usage_count" => ok(db::tags::usage_count(conn, &arg::<String>(args, "name")?)?),
         "delete_tag" => ok(db::tags::delete(conn, &arg::<String>(args, "name")?)?),
 
-        // ── dependencies ────────────────────────────────────────────────────
+        // dependencies
         "task_relations" => {
             let task_id: String = arg(args, "task_id")?;
             ok(TaskRelations {
@@ -535,14 +533,13 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             db::relations::RelationKind::parse(&arg::<String>(args, "kind")?)?,
         )?),
 
-        // ── tripwires ───────────────────────────────────────────────────────
+        // tripwires
         // Read-only: the volatile row for every live tripwire task, keyed by
         // task id — the `task_tag_map` shape, one call for the whole board.
         // Setting, re-arming and "check now" all go through `update_task`;
         // evaluating goes through the runner and nowhere else.
         "list_tripwire_runtime" => ok(db::tripwires::runtime_map(conn)?),
 
-        // ── comments ────────────────────────────────────────────────────────
         "list_comments" => ok(db::comments::for_task(conn, &arg::<String>(args, "task_id")?)?),
         "add_comment" => ok(db::comments::add(
             conn,
@@ -565,7 +562,7 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             ok(())
         }
 
-        // ── attachments (read/delete only; ADD is host-local) ────────────────
+        // attachments (read/delete only; ADD is host-local)
         "list_task_attachments" => ok(crate::attachments::list_task_attachments(
             conn,
             arg::<String>(args, "task_id")?,
@@ -575,7 +572,6 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             arg::<String>(args, "id")?,
         )?),
 
-        // ── projects ────────────────────────────────────────────────────────
         "list_all_projects" => ok(db::projects::list(
             conn,
             opt::<bool>(args, "include_archived")?.unwrap_or(false),
@@ -651,7 +647,6 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
         )?),
         "project_board" => ok(db::projects::board(conn)?),
 
-        // ── project repos ───────────────────────────────────────────────────
         "list_project_repos" => ok(db::projects::all_repos(conn)?),
         "add_project_repo" => ok(db::projects::add_repo(
             conn,
@@ -668,7 +663,6 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             &arg::<String>(args, "repo_path")?,
         )?),
 
-        // ── sections ────────────────────────────────────────────────────────
         "list_sections" => ok(db::projects::list_sections(
             conn,
             opt::<String>(args, "project")?.as_deref(),
@@ -705,7 +699,6 @@ pub fn dispatch(conn: &mut Connection, cmd: &str, args: &Value) -> Result<Value,
             opt::<String>(args, "section_id")?.as_deref(),
         )?),
 
-        // ── project updates ─────────────────────────────────────────────────
         "post_project_update" => ok(db::project_updates::post(
             conn,
             &arg::<String>(args, "project")?,
@@ -1362,7 +1355,7 @@ mod tests {
         call(&mut c, "reorder_projects", json!({ "names": ["solo"] })).unwrap();
     }
 
-    // ── sync wrapper ────────────────────────────────────────────────────────
+    // sync wrapper
 
     fn synced_conn() -> Connection {
         let conn = crate::db::schema::test_conn();

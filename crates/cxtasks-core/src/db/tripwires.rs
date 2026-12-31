@@ -864,7 +864,7 @@ mod tests {
         claim(conn, &t.id, lease, "mac", t.tripwire.as_deref().unwrap(), 5).unwrap()
     }
 
-    // ── claim ──────────────────────────────────────────────────────────────
+    // claim
 
     /// Two claimers, one lease. The second runner process — a hand-run
     /// `--once` beside the LaunchAgent — must find the row taken.
@@ -912,7 +912,7 @@ mod tests {
         assert!(list_due(&conn, 10).unwrap().is_empty());
     }
 
-    // ── record ─────────────────────────────────────────────────────────────
+    // record
 
     #[test]
     fn not_yet_records_the_attempt_and_moves_nothing_on_the_task() {
@@ -1164,7 +1164,7 @@ mod tests {
         assert!(rt.checked_at.is_none());
     }
 
-    // ── the runtime row's lifecycle ────────────────────────────────────────
+    // the runtime row's lifecycle
 
     #[test]
     fn clearing_a_tripwire_resets_the_runtime_row_and_never_deletes_it() {
@@ -1367,8 +1367,6 @@ mod tests {
         ran(&conn, &w, "succeeded", "2026-12-01 08:00:00");
         assert_eq!(watch_since(&conn, &w.id).unwrap().as_deref(), Some("2026-12-01T19:20:14Z"));
     }
-
-    // ── monitors ───────────────────────────────────────────────────────────
 
     fn monitor(conn: &Connection) -> Task {
         create(
