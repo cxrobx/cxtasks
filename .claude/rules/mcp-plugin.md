@@ -180,8 +180,9 @@ one level up. Three details:
   six left has to be told what it walked away from. Refusing would make the
   common case impossible to protect against the rare one.
 
-It does NOT rename — rename MERGES onto an existing name (invariant 17), which is
-a destructive-shaped operation that belongs behind a human's confirm.
+`rename_to` (2026-12-31) goes through `projects::rename_to_free_name`, which refuses a
+name already in use. The app's Rename MERGES onto an existing name (invariant 17), and
+that can't be undone, so merging stays in the app. The whole call is one transaction.
 
 `create_project` also carries `kind` and `parent` (v19, invariant 22). `kind` defaults to
 `area` when omitted, matching the schema default and for the same reason — a node

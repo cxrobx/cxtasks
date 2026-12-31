@@ -1244,6 +1244,8 @@ mod tests {
             // Canonical-node-only by `purge_expired`'s own guard; the hub has
             // no outbox and replicas learn of the purge by its absence.
             ("src-tauri/src/lib.rs", "db::tasks::purge_expired(", "canonical-only purge"),
+            // Only a merge removes rows, and this refuses to merge.
+            ("cxtasks-core/src/mcp/server.rs", "db::projects::rename_to_free_name(", "never merges"),
         ];
         // `db::<module>::<fn>(` where `<fn>` starts with a deleting word.
         const DELETING: &[&str] =

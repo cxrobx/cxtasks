@@ -477,8 +477,11 @@ pub fn rename(conn: &Connection, from: &str, to: &str) -> Result<Project, AppErr
 
     // All four name-keyed text joins must move together. Parents are keyed by row id on purpose
     // (see `schema::create_tables_v19`).
+    // The stamp is what carries a task to the peer (`sync::sweep`); without it the next pull puts
+    // the old name back. Rows already spelled `new` are left alone.
     conn.execute(
-        "UPDATE tasks SET project = ?1 WHERE project = ?2 COLLATE NOCASE",
+        "UPDATE tasks SET project = ?1, updated_at = datetime('now')
+          WHERE project = ?2 COLLATE NOCASE AND project <> ?1 COLLATE BINARY",
         params![new, old],
     )?;
     conn.execute(
@@ -528,6 +531,22 @@ pub fn rename(conn: &Connection, from: &str, to: &str) -> Result<Project, AppErr
 
     get_by_name(conn, &new)?
         .ok_or_else(|| AppError::NotFound("project vanished after rename".into()))
+}
+
+/// [`rename`], refusing a name already in use instead of merging. For agents: a merge can't be
+/// undone, so it stays behind the app's own Rename.
+pub fn rename_to_free_name(conn: &Connection, from: &str, to: &str) -> Result<Project, AppError> {
+    let new = normalize(to);
+    // Recasing a project is not a collision with itself.
+    if !normalize(from).eq_ignore_ascii_case(&new)
+        && (get_by_name(conn, &new)?.is_some() || name_is_referenced(conn, &new)?)
+    {
+        return Err(AppError::Validation(format!(
+            "'{new}' is already in use (closed, archived and trashed work counts). Renaming onto \
+             it would merge the two for good, so only Chris can do that, with Rename in the app"
+        )));
+    }
+    rename(conn, from, to)
 }
 
 /// Does any row anywhere still file work under this project name?

@@ -279,6 +279,10 @@ pub struct UpdateProjectParams {
     )]
     pub project: String,
     #[schemars(
+        description = "New name. Everything filed under the old one moves with it. Refused if the name is already in use: that would merge two projects, which only Chris does, in the app."
+    )]
+    pub rename_to: Option<String>,
+    #[schemars(
         description = "Switch between 'area' and 'project'. Promoting a project to an area CLEARS its target date and closed stamp — claims only a finite thing can make — and keeps its parent. Demoting an area that holds anything is refused; move it out first."
     )]
     pub kind: Option<String>,
@@ -2941,7 +2945,7 @@ impl CxTasksMcp {
 
     #[tool(
         name = "update_project",
-        description = "Change an area or project's SHAPE: close a finished project, move it to a different area, retype it, or set its target date. This is how a finite piece of work ENDS — create_project can only start one. Every change reports what it did, and closing a project with tasks still open says so rather than refusing: closing around unfinished work is a choice worth seeing, not an error. Does not rename (rename lives in the app, since it MERGES onto an existing name) and never touches tasks."
+        description = "Change an area or project: rename it, close it when finished, move it to a different area, retype it, or set its target date. This is how a finite piece of work ENDS — create_project can only start one. Every change reports what it did, and closing a project with tasks still open says so rather than refusing: closing around unfinished work is a choice worth seeing, not an error. Tasks are never changed, except to follow a rename."
     )]
     async fn update_project(
         &self,
@@ -2960,7 +2964,11 @@ impl CxTasksMcp {
         let internal = |e: crate::error::AppError| McpError::internal_error(format!("{e}"), None);
 
         let (before, after, still_open) = {
-            let conn = self.open_db()?;
+            let mut db = self.open_db()?;
+            // One transaction, so a refused field leaves nothing half-applied.
+            let conn = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| internal(e.into()))?;
             let Some(before) = db::projects::get_by_name(&conn, &name).map_err(internal)? else {
                 return Err(McpError::invalid_params(
                     format!(
@@ -2989,10 +2997,18 @@ impl CxTasksMcp {
             if let Some(closed) = params.closed {
                 db::projects::set_closed(&conn, &name, closed).map_err(bad)?;
             }
+            // Last, because every setter above finds the project by its old name.
+            let name = match params.rename_to.as_deref() {
+                Some(to) => {
+                    db::projects::rename_to_free_name(&conn, &name, to).map_err(bad)?.name
+                }
+                None => name,
+            };
 
             let after = db::projects::get_by_name(&conn, &name)
                 .map_err(internal)?
                 .ok_or_else(|| internal(crate::error::AppError::NotFound(name.clone())))?;
+            conn.commit().map_err(|e| internal(e.into()))?;
             // Counted through `expand_scope`, so closing an AREA-shaped mistake
             // reports the same number its badge does.
             let still_open = after.open_count;
@@ -3007,6 +3023,9 @@ impl CxTasksMcp {
         .await;
 
         let mut lines: Vec<String> = Vec::new();
+        if before.name != after.name {
+            lines.push(format!("renamed from '{}'", before.name));
+        }
         if before.kind != after.kind {
             lines.push(format!(
                 "now a {} (was a {})",
@@ -4640,6 +4659,7 @@ mod tests {
     fn update_project_params(project: &str) -> UpdateProjectParams {
         UpdateProjectParams {
             project: project.into(),
+            rename_to: None,
             kind: None,
             parent: None,
             target_date: None,
@@ -4730,6 +4750,65 @@ mod tests {
         let p = db::projects::get_by_name(&conn, "gov contracting").unwrap().unwrap();
         assert!(p.closed_at.is_some());
         assert!(p.archived, "closing files it away too");
+    }
+
+    /// An agent may rename onto a free name. Onto a taken one it would merge two projects for good,
+    /// so that is refused, and nothing else in the same call sticks either.
+    #[tokio::test]
+    async fn a_session_can_rename_a_project_but_never_merge_two() {
+        let (_dir, db) = test_db("mcp-projrename");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            for name in ["Acme", "Globex"] {
+                db::projects::create(&conn, name, db::projects::ProjectKind::Area, None).unwrap();
+            }
+            for project in ["Acme", "Initech"] {
+                let t = NewTask {
+                    title: "invoice".into(),
+                    project: Some(project.into()),
+                    ..Default::default()
+                };
+                create(&conn, &t).unwrap();
+            }
+            // Work filed under a name with no project row still owns that name.
+            conn.execute("DELETE FROM projects WHERE name = 'Initech'", []).unwrap();
+        }
+        let server = CxTasksMcp::with_mode(db.to_string_lossy().to_string(), McpMode::Interactive);
+        let projects = || -> String {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.query_row(
+                "SELECT (SELECT group_concat(name || ':' || kind) FROM (SELECT * FROM projects ORDER BY name))
+                     || ' / ' || (SELECT group_concat(project) FROM (SELECT * FROM tasks ORDER BY project))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        for taken in ["globex", "Initech"] {
+            let err = server
+                .update_project(Parameters(UpdateProjectParams {
+                    rename_to: Some(taken.into()),
+                    kind: Some("project".into()),
+                    ..update_project_params("Acme")
+                }))
+                .await
+                .unwrap_err();
+            assert!(format!("{err:?}").contains("already in use"), "{err:?}");
+            assert_eq!(projects(), "Acme:area,Globex:area / Acme,Initech");
+        }
+
+        for (from, to) in [("acme", "Umbrella"), ("Umbrella", "UMBRELLA")] {
+            let out = server
+                .update_project(Parameters(UpdateProjectParams {
+                    rename_to: Some(to.into()),
+                    ..update_project_params(from)
+                }))
+                .await
+                .unwrap();
+            assert!(text_of(&out).contains("renamed from"), "{}", text_of(&out));
+        }
+        assert_eq!(projects(), "Globex:area,UMBRELLA:area / Initech,UMBRELLA");
     }
 
     /// Closing around unfinished work is REPORTED, never refused — an agent

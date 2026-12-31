@@ -348,6 +348,35 @@ mod tests {
         assert_eq!(on_peer, 1);
     }
 
+    /// Post-images carry a task only when its `updated_at` moved. A rename that leaves the stamp
+    /// alone sends the new project row up without its tasks, and the pull puts the old name back
+    /// on them.
+    #[test]
+    fn a_project_rename_reaches_the_peer_with_its_tasks() {
+        let mut conn = local();
+        let peer = TwinPeer::new();
+        crate::api::dispatch_synced(&mut conn, "create_task", &serde_json::json!({ "task": { "title": "invoice", "project": "Acme" } })).unwrap();
+        reconcile(&mut conn, &peer).unwrap();
+        // Age both copies and the watermark: the sweep's `>=` would hide the bug within a second.
+        for db in [&conn, &*peer.db.borrow()] {
+            db.execute("UPDATE tasks SET updated_at = datetime('now', '-1 day')", []).unwrap();
+        }
+
+        crate::api::dispatch_synced(&mut conn, "rename_project", &serde_json::json!({ "from": "Acme", "to": "Globex" })).unwrap();
+        let report = reconcile(&mut conn, &peer).unwrap();
+        assert!(report.failed.is_empty(), "push failures: {:?}", report.failed);
+
+        for (side, db) in [("local", &conn), ("peer", &*peer.db.borrow())] {
+            let project: String =
+                db.query_row("SELECT project FROM tasks", [], |r| r.get(0)).unwrap();
+            assert_eq!(project, "Globex", "{side} task");
+            let names: String = db
+                .query_row("SELECT group_concat(name) FROM projects", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(names, "Globex", "{side} projects");
+        }
+    }
+
     /// **The ordering rule.** A failed push must stop the pull, or the pull
     /// reverts the change that failed to travel.
     #[test]

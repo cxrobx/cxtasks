@@ -273,7 +273,9 @@ Never compare either form byte-wise.
     in `db::projects::tests` — don't "simplify" them. (a) **`projects::rename`
     updates `tasks.project` AND `sections.project` in the same call**; those are
     text joins, so renaming only the `projects` row orphans every task in the
-    project, and a rename that loses its tasks is worse than no rename.
+    project, and a rename that loses its tasks is worse than no rename. It also
+    stamps `updated_at` on those tasks: the sweep only sends stamped rows, so
+    until 2026-12-31 a synced rename came back from the hub undone.
     (b) **`projects::delete` removes only the project record** — tasks keep their
     `project` text and simply stop appearing under a sidebar entry, with unfiling
     them an explicit second argument. Deleting a grouping must not delete the work
