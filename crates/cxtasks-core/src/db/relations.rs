@@ -231,15 +231,6 @@ pub fn is_superseded(conn: &Connection, task_id: &str) -> Result<bool, AppError>
     )?)
 }
 
-pub fn superseded_task_ids(conn: &Connection) -> Result<Vec<String>, AppError> {
-    Ok(conn
-        .prepare(
-            "SELECT DISTINCT to_task_id FROM task_relations WHERE kind = 'supersedes'",
-        )?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<Vec<_>, _>>()?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

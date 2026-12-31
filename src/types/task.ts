@@ -300,11 +300,6 @@ export const HEALTH_OPTIONS = [
  */
 export type ProjectKind = "area" | "project";
 
-export const KIND_OPTIONS = [
-  { value: "area", label: "Area", hint: "Ongoing — never finishes" },
-  { value: "project", label: "Project", hint: "Finite — has an end" },
-] as const satisfies readonly { value: ProjectKind; label: string; hint: string }[];
-
 export interface Project {
   id: string;
   name: string;
@@ -415,24 +410,6 @@ export interface BoardMilestone {
  * and the MCP start disagreeing about the same project.
  */
 export type ActivityState = "active" | "idle" | "dormant" | "empty";
-
-/**
- * The same `ActivityState` means different things on an area than on a project,
- * so it gets different words. A finite project untouched for a month is
- * stalled; an area untouched for a month is quiet, and there is nothing to fix.
- * The STATE is still resolved in Rust — this only picks the noun for it.
- */
-export function activityLabelFor(
-  state: ActivityState,
-  kind: ProjectKind,
-  idleDays: number | null,
-): string {
-  const days = (word: string) => (idleDays === null ? word : `${word} ${idleDays}d`);
-  if (state === "active") return "active";
-  if (state === "empty") return "nothing yet";
-  if (kind === "area") return days("quiet");
-  return state === "idle" ? days("idle") : days("stalled");
-}
 
 /** One row of the GSD board. Mirrors `db::projects::BoardRow`. */
 export interface BoardRow {
@@ -633,10 +610,6 @@ export type ViewName =
   | "done"
   | "trash"
   | "archive";
-
-/** Views that show tasks held back from the board. They get their own row
- * affordances (Put Back / Delete Permanently) and no quick-add. */
-export const HIDDEN_VIEWS: ViewName[] = ["trash", "archive"];
 
 /**
  * The views the **backend** knows about. `gsd` is deliberately excluded: it is a

@@ -72,21 +72,6 @@ impl BackgroundExecutor {
         }
     }
 
-    /// The name used inside an ACTION label — "Delegate to Claude".
-    ///
-    /// Shorter than [`label`] on purpose: the two dispatch actions sit next to
-    /// each other in the same menu, and "Open in Claude" / "Delegate to Claude
-    /// Code" would read as two different destinations when they are the same
-    /// agent. What still has to survive is naming the agent at all — reading
-    /// "Delegate to Codex" is how you catch the wrong executor while it's still
-    /// free to notice.
-    pub fn action_label(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude",
-            Self::Codex => "Codex",
-        }
-    }
-
     /// The column holding "this task may run unattended under this executor".
     ///
     /// See the module docs — the split is a skew guard, not a normalization

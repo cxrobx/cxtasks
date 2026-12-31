@@ -1,6 +1,5 @@
 import type {
   BackgroundExecutor,
-  BackgroundIntent,
   ProjectHealth,
   Task,
   TaskRun,
@@ -572,12 +571,6 @@ export const TIER_HINTS: Record<
     shell: "workspace-write sandbox. Told not to edit source, but commands can.",
     write: "workspace-write sandbox, editing expected.",
   },
-};
-
-export const INTENT_LABELS: Record<BackgroundIntent, string> = {
-  work: "Continue",
-  review: "Review",
-  check: "Check",
 };
 
 /**

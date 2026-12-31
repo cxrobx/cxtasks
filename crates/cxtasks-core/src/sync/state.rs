@@ -81,14 +81,6 @@ pub fn set_seeded_from(conn: &Connection, host: &str) -> Result<(), AppError> {
     meta::set(conn, KEY_SEEDED_FROM, host)
 }
 
-pub fn pushed_through(conn: &Connection) -> i64 {
-    meta::get(conn, KEY_PUSHED_THROUGH)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
-}
-
 pub fn set_pushed_through(conn: &Connection, seq: i64) -> Result<(), AppError> {
     meta::set(conn, KEY_PUSHED_THROUGH, &seq.to_string())
 }
