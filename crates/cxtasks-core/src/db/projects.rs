@@ -128,9 +128,9 @@ pub struct Project {
     /// The project is FINISHED. A different claim from `archived` ("hide it"),
     /// the way `sections.completed_at` is different from deleting the section.
     pub closed_at: Option<String>,
-    /// Open **top-level** tasks in this project — the sidebar badge.
+    /// Open tasks in this project that are ROWS — the sidebar badge.
     ///
-    /// `parent_id IS NULL` is not a detail: the badge is a claim about the list
+    /// [`crate::db::tasks::own_row_sql`] is not a detail: the badge is a claim about the list
     /// clicking it opens, and that list is [`crate::db::tasks::list`] with
     /// `include_subtasks` false, where subtasks render nested in the parent's
     /// detail pane rather than as rows. Counting them made a project with one
@@ -221,6 +221,7 @@ const IN_SCOPE_OF_P: &str = "(t.project = p.name COLLATE NOCASE
 
 pub fn list(conn: &Connection, include_archived: bool) -> Result<Vec<Project>, AppError> {
     let closed = closed();
+    let own_row = crate::db::tasks::own_row_sql("t");
     let archived_clause = if include_archived { "" } else { "WHERE p.archived = 0" };
     let sql = format!(
         "SELECT p.id, p.name, p.color, p.sort_order, p.archived, p.health,
@@ -232,7 +233,7 @@ pub fn list(conn: &Connection, include_archived: bool) -> Result<Vec<Project>, A
                              AND t.status NOT IN ({closed})
                              AND t.deleted_at IS NULL
                              AND t.archived_at IS NULL
-                             AND t.parent_id IS NULL), 0),
+                             AND {own_row}), 0),
                 p.icon
            FROM projects p
            {archived_clause}
@@ -1500,20 +1501,23 @@ pub fn board(conn: &Connection) -> Result<Vec<BoardRow>, AppError> {
         let placeholders = scope_placeholders(&scope);
         let counts_sql = format!(
             "SELECT
-               COALESCE(SUM(status NOT IN ({closed})), 0),
-               COALESCE(SUM(status NOT IN ({closed}) AND {blocked_clause}), 0),
+               COALESCE(SUM(status NOT IN ({closed}) AND {own_row}), 0),
+               COALESCE(SUM(status NOT IN ({closed}) AND {blocked_clause} AND {own_row}), 0),
                -- Both operands wrapped in datetime() per invariant 1: comparing
                -- these byte-wise would drift the week boundary by a day.
                COALESCE(SUM(status IN ({closed})
                             AND completed_at IS NOT NULL
                             AND datetime(completed_at) >= datetime('now','-7 days')), 0),
-               COALESCE(SUM(status NOT IN ({closed}) AND {actionable}), 0),
-               COALESCE(SUM(status NOT IN ({closed}) AND {planned}), 0),
-               COALESCE(SUM(status = 'in_review'), 0),
+               COALESCE(SUM(status NOT IN ({closed}) AND {actionable} AND {own_row}), 0),
+               COALESCE(SUM(status NOT IN ({closed}) AND {planned} AND {own_row}), 0),
+               COALESCE(SUM(status = 'in_review' AND {own_row}), 0),
                COALESCE(SUM(datetime(created_at) >= datetime('now','-7 days')), 0)
              FROM tasks
             WHERE project COLLATE NOCASE IN ({placeholders}) AND {live}",
             live = crate::db::tasks::LIVE,
+            // The same rows the list shows, or the phone's badge (this count)
+            // promises a task the list it opens does not have.
+            own_row = crate::db::tasks::own_row_sql("tasks"),
             actionable = crate::db::tasks::actionable_sql(),
             planned = crate::db::tasks::planned_sql(),
         );
@@ -1792,6 +1796,38 @@ mod tests {
         let p = get_by_name(&conn, "cxnotes").unwrap().unwrap();
         assert_eq!(listed.len(), 1, "subtasks render nested, not as rows");
         assert_eq!(p.open_count, listed.len() as i64);
+        let board_row = |conn: &Connection| {
+            board(conn).unwrap().into_iter().find(|r| r.project == "cxnotes").unwrap()
+        };
+        assert_eq!(board_row(&conn).open_count, 1, "the phone's badge is the board's");
+
+        // Finish the parent and one step: the step still open has no open pane
+        // left to nest in, so it is the row, and every count says so.
+        let steps = tasks::list_children(&conn, &parent).unwrap();
+        tasks::complete(&conn, &steps[0].id).unwrap();
+        tasks::complete(&conn, &parent).unwrap();
+        let rows = |view| {
+            let filters = tasks::ListFilters {
+                view: Some(view),
+                project: Some("cxnotes".into()),
+                ..Default::default()
+            };
+            let rows = tasks::list(&conn, &filters).unwrap();
+            rows.into_iter().map(|t| t.id).collect::<Vec<_>>()
+        };
+        assert_eq!(rows(tasks::View::All), vec![steps[1].id.clone()]);
+        assert_eq!(rows(tasks::View::Done), vec![parent.clone()], "a done step stays nested");
+        assert_eq!(get_by_name(&conn, "cxnotes").unwrap().unwrap().open_count, 1);
+        let row = board_row(&conn);
+        assert_eq!((row.open_count, row.actionable_count), (1, 1));
+        let next = tasks::next_task(&conn, Some("cxnotes")).unwrap().unwrap();
+        assert_eq!(next.id, steps[1].id);
+
+        // Reopening the parent nests it again.
+        let patch = tasks::TaskPatch { status: Some("todo".into()), ..Default::default() };
+        tasks::update(&conn, &parent, &patch).unwrap();
+        assert_eq!(rows(tasks::View::All), vec![parent.clone()]);
+        assert_eq!(board_row(&conn).open_count, 1);
     }
 
     #[test]

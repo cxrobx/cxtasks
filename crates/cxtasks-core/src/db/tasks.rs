@@ -1040,8 +1040,8 @@ pub struct ListFilters {
     /// Hide tasks with an open blocker. Off by default — you still want to SEE
     /// blocked work on the board, just not be handed it by `next_task`.
     pub hide_blocked: Option<bool>,
-    /// Include subtasks as top-level rows. Default false — they render nested
-    /// under their parent in the detail pane.
+    /// Include EVERY subtask as a row. Default false: [`own_row_sql`] decides,
+    /// so one whose parent is still open renders nested in the detail pane.
     pub include_subtasks: Option<bool>,
     pub limit: Option<u32>,
 }
@@ -1248,6 +1248,31 @@ pub(crate) fn closed_list() -> String {
         .join(", ")
 }
 
+/// **The task gets a row of its own** in a list, instead of rendering nested in
+/// its parent's detail pane: it is top-level, or it is still OPEN and its
+/// parent no longer is (done, archived or trashed).
+///
+/// The second half is not a nicety. An open step under a finished parent used
+/// to be on no list at all, while the board went on counting it: 21 tasks sat
+/// unseen that way, and a project read "1" over an empty list. Finished steps
+/// stay nested, so Done does not fill up with them.
+///
+/// The one spelling of the rule. The list, the project and tag badges, the
+/// board's counts and `next_task` all use it, so a badge cannot count a row its
+/// list hides. `table` is the name or alias `tasks` has in the calling query.
+pub fn own_row_sql(table: &str) -> String {
+    let closed = closed_list();
+    format!(
+        "({table}.parent_id IS NULL
+          OR ({table}.status NOT IN ({closed})
+              AND NOT EXISTS (SELECT 1 FROM tasks cxr_p
+                               WHERE cxr_p.id = {table}.parent_id
+                                 AND cxr_p.status NOT IN ({closed})
+                                 AND cxr_p.deleted_at IS NULL
+                                 AND cxr_p.archived_at IS NULL)))"
+    )
+}
+
 /// The WHERE fragments that ARE this view — its identity, and nothing a chip
 /// could sensibly remove.
 ///
@@ -1434,11 +1459,12 @@ pub fn next_task(conn: &Connection, project: Option<&str>) -> Result<Option<Task
          WHERE {LIVE}
            AND status NOT IN ({closed})
            AND status <> 'in_review'
-           AND parent_id IS NULL
            AND {TRIPWIRE_NOT_ARMED}
            AND {}
            AND {}
+           AND {}
            AND {}",
+        own_row_sql("tasks"),
         not_held_sql(),
         crate::db::relations::NOT_SUPERSEDED,
         not_decision_sql()
@@ -1499,10 +1525,11 @@ pub struct ProjectSummary {
 
 pub fn list_projects(conn: &Connection) -> Result<Vec<ProjectSummary>, AppError> {
     let closed = closed_list();
+    let own_row = own_row_sql("tasks");
     let sql = format!(
         "SELECT project, COUNT(*) FROM tasks
          WHERE {LIVE} AND project IS NOT NULL AND TRIM(project) <> ''
-           AND status NOT IN ({closed})
+           AND status NOT IN ({closed}) AND {own_row}
          GROUP BY project ORDER BY COUNT(*) DESC, project ASC"
     );
     let mut stmt = conn.prepare(&sql)?;

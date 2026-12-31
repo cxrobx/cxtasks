@@ -1389,14 +1389,17 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     // guessing something to show instead would be worse than doing nothing.
     if (!target) return;
 
-    // A subtask is never a top-level row: `list_tasks` leaves subtasks out
-    // (`include_subtasks` defaults false) because they render nested in the
-    // parent's pane. `list_due_for_reminder` has no such filter, though, so a
+    // A subtask is not a row while its parent is open: `list_tasks` leaves it
+    // out because it renders nested in the parent's pane. (Open under a parent
+    // that is finished, it IS a row — `own_row_sql` — and is revealed itself.) `list_due_for_reminder` has no such filter, though, so a
     // subtask with a due date really does fire a banner — and selecting it
     // would render nothing at all in any view. Reveal the parent instead;
     // that's the row that exists, and the subtask is listed inside it.
     if (target.parent_id) {
-      target = (await lookup(target.parent_id)) ?? target;
+      const parent = await lookup(target.parent_id);
+      const parentOpen =
+        !!parent && !isClosed(parent.status) && !parent.archived_at && !parent.deleted_at;
+      if (parent && (parentOpen || isClosed(target.status))) target = parent;
     }
 
     if (!get().tasks.some((t) => t.id === target!.id)) {

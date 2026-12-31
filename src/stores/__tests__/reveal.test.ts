@@ -245,6 +245,17 @@ describe("reveal", () => {
     expect(useTaskStore.getState().selectedId).toBe("parent");
   });
 
+  it("reveals an open subtask ITSELF once its parent is done", async () => {
+    // It has a row of its own then (`own_row_sql`), and the parent is only on Done.
+    ALL["parent"] = task("parent", { status: "done" });
+    const child = exists(task("child", { parent_id: "parent" }), "all");
+
+    await useTaskStore.getState().reveal(child.id);
+
+    expect(useTaskStore.getState().selectedId).toBe("child");
+    expect(useTaskStore.getState().tasks.map((t) => t.id)).toContain("child");
+  });
+
   it("leaves the view alone when the task is already on screen", async () => {
     // The other half of the feature. Yanking someone out of the view they chose
     // to show them a row they can already see is its own bug.

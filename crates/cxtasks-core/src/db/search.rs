@@ -749,9 +749,11 @@ fn where_clause(
     }
 
     // Subtasks render nested in the detail pane rather than as top-level rows
-    // — a VIEW rule. The view-less search scope has always returned them, and
-    // in Trash/Archive `batch_roots` does this job instead: a subtask trashed
-    // on its own is its own restorable entry.
+    // — a VIEW rule, and `own_row_sql` is what it says: an open step whose
+    // parent is finished has no open pane to nest in, so it is a row. The
+    // view-less search scope has always returned every one of them, and in
+    // Trash/Archive `batch_roots` does this job instead: a subtask trashed on
+    // its own is its own restorable entry.
     if let Some(view) = spec.view {
         if !spec.include_subtasks.unwrap_or(false) && !view.is_hidden_view() {
             if view == View::Today {
@@ -760,11 +762,12 @@ fn where_clause(
                 // it under its parent is exactly how three P1 decisions sat
                 // unseen for weeks. Today alone lets them through.
                 where_parts.push(format!(
-                    "(parent_id IS NULL OR {})",
+                    "({} OR {})",
+                    crate::db::tasks::own_row_sql("tasks"),
                     crate::db::tasks::is_decision_sql()
                 ));
             } else {
-                where_parts.push("parent_id IS NULL".into());
+                where_parts.push(crate::db::tasks::own_row_sql("tasks"));
             }
         }
     }

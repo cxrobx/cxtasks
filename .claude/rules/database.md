@@ -802,7 +802,8 @@ Never compare either form byte-wise.
     **The roll-up lives in exactly one function, `projects::expand_scope`.** An
     area's badge, the list clicking it opens, its board counts, its activity
     strip and `next_task` all route through it. The badge's contract is that the
-    number describes the list it opens (see `Project::open_count`), so a roll-up
+    number describes the list it opens (see `Project::open_count`), which is also
+    why both sides use `tasks::own_row_sql` for which subtasks are rows. A roll-up
     added to one side and not the other is a lie in both directions — pinned by
     `an_areas_badge_and_its_list_agree_after_nesting`. Archived children drop out
     of the scope, or closing a project would make its area look busier.
@@ -1150,7 +1151,7 @@ What makes a convention more than a naming habit is the behaviour it changes:
 - **A decision is on Today** (`View::Today` ORs `is_decision_sql()`) — **even
   when it is a subtask**, which is how older agent follow-ups were filed and
   how three P1 decisions sat unseen under their parents; Today alone relaxes
-  the `parent_id IS NULL` rule for them. **Off Inbox** (the same reason
+  `own_row_sql` (top-level, or open under a parent that no longer is) for them. **Off Inbox** (the same reason
   in-flight work is — one row must not read as two), still in Open, and
   **never handed to an agent**: `next_task`,
   `list_queued_for_background` and `claim_for_background` all carry

@@ -53,7 +53,8 @@ pub struct TagWithCount {
     /// [`Tag`] rides every task listing, and an inline image has no business
     /// there.
     pub icon: Option<String>,
-    /// Open tasks carrying this tag — what the sidebar badge shows.
+    /// Open tasks carrying this tag that its list shows as rows
+    /// ([`crate::db::tasks::own_row_sql`]) — the sidebar badge.
     pub open_count: i64,
 }
 
@@ -205,14 +206,16 @@ pub fn list_with_counts(conn: &Connection) -> Result<Vec<TagWithCount>, AppError
                 COALESCE(SUM(CASE WHEN t.status IS NOT NULL
                                    AND t.status NOT IN ({closed})
                                    AND t.deleted_at IS NULL
-                                   AND t.archived_at IS NULL THEN 1 ELSE 0 END), 0),
+                                   AND t.archived_at IS NULL
+                                   AND {own_row} THEN 1 ELSE 0 END), 0),
                 g.icon
            FROM tags g
            LEFT JOIN task_tags tt ON tt.tag_id = g.id
            LEFT JOIN tasks t      ON t.id = tt.task_id
           WHERE {VISIBLE}
           GROUP BY g.id
-          ORDER BY 4 DESC, g.name ASC"
+          ORDER BY 4 DESC, g.name ASC",
+        own_row = crate::db::tasks::own_row_sql("t"),
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
