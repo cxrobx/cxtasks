@@ -31,7 +31,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { Fragment, useRef, useState, type DragEventHandler } from "react";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { confirm, message } from "@tauri-apps/plugin-dialog";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/tauri";
 import {
@@ -76,6 +76,21 @@ type Renaming = { kind: "project" | "tag"; original: string };
 function nameKey(kind: Renaming["kind"], name: string): string {
   const bare = kind === "tag" ? name.trim().replace(/^#/, "") : name;
   return bare.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/**
+ * Ask before a merge. Return finishes a rename, so a double-tap reaches this dialog, and macOS
+ * gives Return to the first button. Putting Cancel there leaves Return doing nothing (a button
+ * titled "Cancel" takes Escape instead). `confirm` always puts the action first.
+ * Only an explicit "Merge" counts.
+ */
+async function confirmMerge(title: string, question: string): Promise<boolean> {
+  const pressed = await message(question, {
+    title,
+    kind: "warning",
+    buttons: { ok: "Cancel", cancel: "Merge" },
+  });
+  return pressed === "Merge";
 }
 
 type ViewRow = {
@@ -391,9 +406,9 @@ export function Sidebar() {
         allTags.some((t) => nameKey(kind, t.name) === key) ||
         (await api.tags.usage(value)) > 0;
       if (!taken) return true;
-      return confirm(
-        `Merge the tag "${original}" into "${key}"? That tag already exists. Every task tagged "${original}" will be tagged "${key}" instead. This can't be undone.`,
-        { title: "Merge Tags", kind: "warning", okLabel: "Merge" }
+      return confirmMerge(
+        "Merge Tags",
+        `Merge the tag "${original}" into "${key}"? That tag already exists. Every task tagged "${original}" will be tagged "${key}" instead. This can't be undone.`
       );
     }
 
@@ -408,9 +423,9 @@ export function Sidebar() {
     const exists = record?.archived
       ? "That name belongs to an archived project, which the sidebar doesn't show."
       : "That name is already in use.";
-    return confirm(
-      `Merge "${original}" into "${target}"? ${exists} Everything in "${original}" will move into "${target}". This can't be undone.`,
-      { title: "Merge Projects", kind: "warning", okLabel: "Merge" }
+    return confirmMerge(
+      "Merge Projects",
+      `Merge "${original}" into "${target}"? ${exists} Everything in "${original}" will move into "${target}". This can't be undone.`
     );
   }
 

@@ -4,7 +4,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { confirm } from "@tauri-apps/plugin-dialog";
+import { message } from "@tauri-apps/plugin-dialog";
 
 import { Sidebar } from "@/components/layout/Sidebar";
 import { api } from "@/lib/tauri";
@@ -23,7 +23,7 @@ vi.mock("@/lib/tauri", () => ({
   },
 }));
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: vi.fn(async () => false) }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ message: vi.fn(async () => "Cancel") }));
 
 function area(name: string, overrides: Partial<Project> = {}): Project {
   return {
@@ -90,31 +90,42 @@ describe("renaming onto a name already in use", () => {
     rename("Acme", typed);
 
     await waitFor(() => expect(screen.queryByDisplayValue(typed)).toBeNull());
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(confirm).mock.calls[0][0]).toContain(`Merge "Acme" into "${target}"?`);
+    expect(message).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(message).mock.calls[0][0]).toContain(`Merge "Acme" into "${target}"?`);
     expect(renameProject).not.toHaveBeenCalled();
   });
 
   it("merges once when confirmed, though the dialog blurs the field", async () => {
-    let answer = (_: boolean) => {};
-    vi.mocked(confirm).mockReturnValueOnce(new Promise((r) => (answer = r)));
+    let answer = (_: string) => {};
+    vi.mocked(message).mockReturnValueOnce(new Promise((r) => (answer = r)));
     render(<Sidebar />);
     const field = rename("Acme", "Globex");
-    await waitFor(() => expect(confirm).toHaveBeenCalled());
+    await waitFor(() => expect(message).toHaveBeenCalled());
     fireEvent.blur(field);
-    answer(true);
+    answer("Merge");
 
     await waitFor(() => expect(renameProject).toHaveBeenCalledWith("Acme", "Globex"));
     await waitFor(() => expect(screen.queryByDisplayValue("Globex")).toBeNull());
-    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(message).toHaveBeenCalledTimes(1);
     expect(renameProject).toHaveBeenCalledTimes(1);
+  });
+
+  it("never puts Merge where a second Return would press it", async () => {
+    render(<Sidebar />);
+    rename("Acme", "Globex");
+
+    await waitFor(() => expect(message).toHaveBeenCalled());
+    // `ok` is the first button, and macOS gives Return to the first button.
+    expect(vi.mocked(message).mock.calls[0][1]).toMatchObject({
+      buttons: { ok: "Cancel", cancel: "Merge" },
+    });
   });
 
   it("asks for tags too", async () => {
     render(<Sidebar />);
     rename("billable", "#Paid");
 
-    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(message).toHaveBeenCalledTimes(1));
     expect(renameTag).not.toHaveBeenCalled();
   });
 
@@ -133,5 +144,5 @@ it.each([["Hooli"], ["ACME"]])("renames Acme to %s without asking", async (to) =
   rename("Acme", to);
 
   await waitFor(() => expect(renameProject).toHaveBeenCalledWith("Acme", to));
-  expect(confirm).not.toHaveBeenCalled();
+  expect(message).not.toHaveBeenCalled();
 });
