@@ -685,11 +685,23 @@ const DELETES_ROWS: &[&str] = &[
     "remove_project_repo",
     // Replaces a task's whole tag set, so it removes the rows that fall out.
     "set_task_tags",
-    // Renaming onto an EXISTING tag merges them (invariant 17), which removes a
-    // row. Renaming onto a free name does not — but the verb is one verb, and a
-    // list that tried to tell those apart would be guessing at runtime.
+    // Renaming onto an EXISTING name merges the two (invariant 17), which removes rows.
     "rename_tag",
+    "rename_project",
 ];
+
+/// Verbs that remove rows only sometimes, recorded only when they did. A rename onto a free name
+/// travels as post-images; replayed as well, it finds the old name gone, and that one refusal
+/// holds back every later sync.
+const MAY_DELETE_ROWS: &[&str] = &["rename_tag", "rename_project"];
+
+/// Rows per synced table. Compared table by table, so a row added in one can't hide a row removed
+/// from another.
+fn synced_row_counts(conn: &Connection) -> Result<Vec<i64>, AppError> {
+    crate::sync::tables::synced_tables()
+        .map(|t| Ok(conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))?))
+        .collect()
+}
 
 fn is_read_only(cmd: &str) -> bool {
     READ_ONLY.contains(&cmd)
@@ -726,9 +738,17 @@ pub fn dispatch_synced(conn: &mut Connection, cmd: &str, args: &Value) -> Result
     // changing anything.
     let before = conn.total_changes();
 
-    let outcome = dispatch(conn, cmd, args);
-    let value = match outcome {
-        Ok(value) => value,
+    let outcome = (|| {
+        if !(sweeps && MAY_DELETE_ROWS.contains(&cmd)) {
+            return Ok((dispatch(conn, cmd, args)?, true));
+        }
+        let held = synced_row_counts(conn)?;
+        let value = dispatch(conn, cmd, args)?;
+        let removed = held.iter().zip(synced_row_counts(conn)?).any(|(was, now)| now < *was);
+        Ok((value, removed))
+    })();
+    let (value, replay) = match outcome {
+        Ok(done) => done,
         Err(e) => {
             // Roll back even though the verb reported failure: it may have
             // written something before failing, and half of a refused verb is
@@ -742,7 +762,7 @@ pub fn dispatch_synced(conn: &mut Connection, cmd: &str, args: &Value) -> Result
     // post-image through the sweep — see `DELETES_ROWS` for why replaying a
     // state-creating verb and sweeping its result cannot both happen.
     let changed = conn.total_changes() > before;
-    if sweeps && changed {
+    if sweeps && changed && replay {
         let host = crate::host::host_id();
         if let Err(e) = crate::sync::sweep::run(conn)
             .and_then(|_| crate::sync::outbox::append(conn, cmd, args, &host))
@@ -1178,6 +1198,7 @@ mod tests {
             )
             .unwrap();
             call(&mut c, "create_section", json!({ "project": "p", "name": "s" })).unwrap();
+            call(&mut c, "create_project", json!({ "name": "q" })).unwrap();
             call(&mut c, "add_project_repo", json!({ "project": "p", "repo_path": "/tmp/r" })).unwrap();
             call(&mut c, "trash_task", json!({ "id": &other_id })).unwrap();
             let section = call(&mut c, "list_sections", json!({ "project": "p" })).unwrap();
@@ -1198,10 +1219,11 @@ mod tests {
                       else if *cmd == "remove_project_repo" || *cmd == "set_primary_project_repo" { json!(repo_id) }
                       else { json!(id) },
                 "task_id": &id, "blocked_by_id": &other_id, "tags": [], "body": "x",
-                // Tag verbs need a real tag name; renaming onto an existing tag merges and removes
-                // a row (invariant 17), onto a free name only updates.
+                // Renames need two real names: onto an existing one they merge and remove a row
+                // (invariant 17), onto a free one they only update.
                 "name": if *cmd == "delete_tag" { json!("a") } else { json!("p") },
-                "project": "p", "from": "a", "to": "b", "ids": [&id],
+                "project": "p", "from": if *cmd == "rename_project" { "p" } else { "a" },
+                "to": if *cmd == "rename_project" { "q" } else { "b" }, "ids": [&id],
                 "names": ["p"], "repo_path": "/tmp/r", "section_id": json!(null),
                 "kind": "area", "closed": false, "archived": false, "done": false,
                 "health": json!(null), "target_date": json!(null),

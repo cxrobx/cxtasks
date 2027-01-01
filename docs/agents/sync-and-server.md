@@ -26,6 +26,9 @@ a task" would soon forget that completion creates the next recurrence instance, 
   and isn't in it never reaches the peer, and the next pull resurrects what it removed.
   The test is only as good as its fixture: `delete_task_attachment` was missed while the
   fixture had no attachment row to delete.
+- **A rename is replayed only when it merged** (`api::MAY_DELETE_ROWS`, 2027-01-01). Until
+  then a project merge came back undone, and a tag renamed onto a free name was replayed
+  too: the hub answered "not found", and every later sync from that Mac waited behind it.
 - **A patch round-trips through JSON**, so `TaskPatch` carries `skip_serializing_if` on
   every field. Without it an untouched field encodes as `null`, the server reads "clear
   this column", and a patch setting one thing wipes the rest of the task.

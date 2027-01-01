@@ -377,6 +377,78 @@ mod tests {
         }
     }
 
+    /// A merge removes rows, which no post-image can say, so the peer must replay the verb. Without
+    /// that the pull brings the merged-away project back empty.
+    #[test]
+    fn a_project_merge_reaches_the_peer_and_stays_merged() {
+        let mut conn = local();
+        let peer = TwinPeer::new();
+        let call = |conn: &mut Connection, cmd: &str, args: serde_json::Value| {
+            crate::api::dispatch_synced(conn, cmd, &args).unwrap()
+        };
+        for p in ["Acme", "Globex"] {
+            call(&mut conn, "create_project", serde_json::json!({ "name": p }));
+            call(&mut conn, "add_project_repo", serde_json::json!({ "project": p, "repo_path": format!("/tmp/{p}") }));
+            // Both hold a "phase 1", so the merge drops a section as well as the project.
+            let s = call(&mut conn, "create_section", serde_json::json!({ "project": p, "name": "phase 1" }));
+            call(&mut conn, "create_task", serde_json::json!({ "task": { "title": p, "project": p, "section_id": s["id"] } }));
+        }
+        reconcile(&mut conn, &peer).unwrap();
+        for db in [&conn, &*peer.db.borrow()] {
+            db.execute("UPDATE tasks SET updated_at = datetime('now', '-1 day')", []).unwrap();
+        }
+        // Filed on the phone, so only the peer knows it when the merge arrives.
+        crate::db::meta::set(&peer.db.borrow(), "next_short_id", "900").unwrap();
+        tasks::create(
+            &peer.db.borrow(),
+            &NewTask { title: "phone".into(), project: Some("Acme".into()), ..Default::default() },
+        )
+        .unwrap();
+
+        call(&mut conn, "rename_project", serde_json::json!({ "from": "Acme", "to": "Globex" }));
+        for pass in 1..=2 {
+            let report = reconcile(&mut conn, &peer).unwrap();
+            assert!(report.failed.is_empty(), "pass {pass}: {:?}", report.failed);
+            assert!(!report.held_back, "pass {pass}");
+        }
+
+        for (side, db) in [("local", &conn), ("peer", &*peer.db.borrow())] {
+            let got: String = db
+                .query_row(
+                    "SELECT (SELECT group_concat(name) FROM projects)
+                         || ' | ' || (SELECT group_concat(project || '/' || name) FROM sections)
+                         || ' | ' || (SELECT group_concat(title || '@' || project || CASE WHEN section_id IS NULL THEN '' ELSE '/' END)
+                                        FROM (SELECT * FROM tasks ORDER BY title))
+                         || ' | ' || (SELECT group_concat(DISTINCT project) || count(*) FROM project_repos)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(got, "Globex | Globex/phase 1 | Acme@Globex/,Globex@Globex/,phone@Globex | Globex2", "{side}");
+        }
+    }
+
+    /// A plain rename travels as post-images. Recorded as a verb too, its replay finds the old name
+    /// gone, and one refused intent holds back every later sync.
+    #[test]
+    fn a_rename_onto_a_free_name_never_jams_the_outbox() {
+        let mut conn = local();
+        let peer = TwinPeer::new();
+        let t = crate::api::dispatch_synced(&mut conn, "create_task", &serde_json::json!({ "task": { "title": "one", "project": "Acme" } })).unwrap();
+        crate::api::dispatch_synced(&mut conn, "set_task_tags", &serde_json::json!({ "task_id": t["id"], "tags": ["billable"] })).unwrap();
+        reconcile(&mut conn, &peer).unwrap();
+
+        for (cmd, from, to) in [("rename_project", "Acme", "Globex"), ("rename_tag", "billable", "paid")] {
+            crate::api::dispatch_synced(&mut conn, cmd, &serde_json::json!({ "from": from, "to": to })).unwrap();
+            let report = reconcile(&mut conn, &peer).unwrap();
+            assert!(report.failed.is_empty(), "{cmd}: {:?}", report.failed);
+            assert!(!report.held_back, "{cmd}");
+        }
+        let tag: String =
+            peer.db.borrow().query_row("SELECT name FROM tags", [], |r| r.get(0)).unwrap();
+        assert_eq!(tag, "paid");
+    }
+
     /// **The ordering rule.** A failed push must stop the pull, or the pull
     /// reverts the change that failed to travel.
     #[test]
