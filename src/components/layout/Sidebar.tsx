@@ -30,7 +30,7 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
-import { Fragment, useState, type DragEventHandler } from "react";
+import { Fragment, useRef, useState, type DragEventHandler } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/tauri";
@@ -71,6 +71,12 @@ import { IconPicker, type IconTarget } from "@/components/layout/IconPicker";
  * native right-click menu's "Rename" item (which can't do the rename itself,
  * so it emits `sidebar-rename-start` and this listens for it). */
 type Renaming = { kind: "project" | "tag"; original: string };
+
+/** A name as the backend compares it (`projects::normalize`, `tags::normalize`). */
+function nameKey(kind: Renaming["kind"], name: string): string {
+  const bare = kind === "tag" ? name.trim().replace(/^#/, "") : name;
+  return bare.trim().replace(/\s+/g, " ").toLowerCase();
+}
 
 type ViewRow = {
   key: ViewName;
@@ -147,6 +153,8 @@ export function Sidebar() {
   const [renaming, setRenaming] = useState<Renaming | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [renameError, setRenameError] = useState<string | null>(null);
+  /** One commit per rename: the merge dialog takes focus, and that blur would commit again. */
+  const committingRename = useRef(false);
   const [dragProject, setDragProject] = useState<string | null>(null);
   /**
    * Where a dragged sidebar row would land: an insertion line above or below
@@ -366,21 +374,70 @@ export function Sidebar() {
     setRenaming({ kind, original });
     setRenameValue(original);
     setRenameError(null);
+    committingRename.current = false;
+  }
+
+  /**
+   * True unless the name is taken and the merge is declined. Renaming onto a taken name merges the
+   * two for good (invariant 17). Asks the backend, because the sidebar doesn't hold archived
+   * projects, projects with no record, or unlisted tags.
+   */
+  async function mergeAllowed({ kind, original }: Renaming, value: string) {
+    const key = nameKey(kind, value);
+    if (key === nameKey(kind, original)) return true;
+
+    if (kind === "tag") {
+      const taken =
+        allTags.some((t) => nameKey(kind, t.name) === key) ||
+        (await api.tags.usage(value)) > 0;
+      if (!taken) return true;
+      return confirm(
+        `Merge the tag "${original}" into "${key}"? That tag already exists. Every task tagged "${original}" will be tagged "${key}" instead. This can't be undone.`,
+        { title: "Merge Tags", kind: "warning", okLabel: "Merge" }
+      );
+    }
+
+    const [records, used] = await Promise.all([
+      api.projects.list(true),
+      api.tasks.projects(),
+    ]);
+    const record = records.find((p) => nameKey(kind, p.name) === key);
+    const target =
+      record?.name ?? used.find((p) => nameKey(kind, p.project) === key)?.project;
+    if (!target) return true;
+    const exists = record?.archived
+      ? "That name belongs to an archived project, which the sidebar doesn't show."
+      : "That name is already in use.";
+    return confirm(
+      `Merge "${original}" into "${target}"? ${exists} Everything in "${original}" will move into "${target}". This can't be undone.`,
+      { title: "Merge Projects", kind: "warning", okLabel: "Merge" }
+    );
   }
 
   async function commitRename() {
-    if (!renaming) return;
+    if (!renaming || committingRename.current) return;
     const value = renameValue.trim();
     if (!value || value === renaming.original) {
       setRenaming(null);
       return;
     }
-    const err =
-      renaming.kind === "project"
-        ? await renameProject(renaming.original, value)
-        : await renameTag(renaming.original, value);
-    if (err) setRenameError(err);
-    else setRenaming(null);
+    committingRename.current = true;
+    let err: string | null = null;
+    try {
+      if (await mergeAllowed(renaming, value)) {
+        err =
+          renaming.kind === "project"
+            ? await renameProject(renaming.original, value)
+            : await renameTag(renaming.original, value);
+      }
+    } catch (e) {
+      // An unanswered "is it taken?" must not turn into a silent merge.
+      err = String(e);
+    }
+    if (err) {
+      setRenameError(err);
+      committingRename.current = false;
+    } else setRenaming(null);
   }
 
   function endProjectDrag() {
